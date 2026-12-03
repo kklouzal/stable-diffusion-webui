@@ -1,4 +1,3 @@
-import hashlib
 import importlib
 import os
 import tempfile
@@ -17,29 +16,59 @@ from scripts.cldm import PlugableControlModel  # noqa: E402
 import scripts.controlnet as controlnet_script  # noqa: E402
 from internal_controlnet.cache_contract import AtomicLRU  # noqa: E402
 from scripts.controlnet import Script  # noqa: E402
-from scripts.controlnet_model_guess import ControlModel  # noqa: E402
+from scripts.controlnet_model_guess import ControlModel, build_model_by_guess  # noqa: E402
 from scripts.enums import ControlModelType  # noqa: E402
 from scripts.hook import TorchCache, UnetHook, register_schedule  # noqa: E402
+from scripts import controlnet_model_guess  # noqa: E402
 
 
-def legacy_hash(key):
-    """TorchCache.hash before bfloat16 support (float16/float32 keys only)."""
-    v = key.detach().cpu().numpy().astype(np.float32)
-    v = np.ascontiguousarray((v * 1000.0).astype(np.int32).copy())
-    return hashlib.sha1(v).hexdigest()
+class TestControlVaeCache(unittest.TestCase):
+    """Keys must distinguish input values and encoder state while preserving exact repeats."""
 
+    def test_exact_key_distinguishes_sub_bucket_values_layout_and_dtype(self):
+        zeros = torch.zeros(1, 3, 4, 4, dtype=torch.bfloat16)
+        near = zeros.clone()
+        near[0, 0, 0, 0] = 2**-12
+        self.assertEqual(TorchCache.hash(zeros), TorchCache.hash(zeros.clone()))
+        self.assertNotEqual(TorchCache.hash(zeros), TorchCache.hash(near))
+        self.assertNotEqual(TorchCache.hash(zeros), TorchCache.hash(zeros.reshape(1, 3, 2, 8)))
+        self.assertNotEqual(TorchCache.hash(zeros), TorchCache.hash(zeros.contiguous(memory_format=torch.channels_last)))
+        self.assertNotEqual(TorchCache.hash(zeros), TorchCache.hash(zeros.float()))
 
-class TestTorchCacheBfloat16(unittest.TestCase):
-    """ControlNet's VAE cache keys are tensors in devices.dtype_vae, which is bfloat16 under --dtype bfloat16."""
+    def test_distinct_inputs_and_vae_reloads_encode_independently(self):
+        calls = []
 
-    def test_hash_matches_former_keys_and_accepts_bfloat16(self):
-        x = torch.rand(1, 3, 16, 16, generator=torch.Generator().manual_seed(0)) * 2 - 1
-        cache = TorchCache()
-        for dtype in (torch.float16, torch.float32):
-            self.assertEqual(cache.hash(x.to(dtype)), legacy_hash(x.to(dtype)))
-        with self.assertRaises(TypeError):
-            legacy_hash(x.bfloat16())
-        self.assertEqual(cache.hash(x.bfloat16()), legacy_hash(x.bfloat16().float()))
+        def encode(img):
+            calls.append(img.clone())
+            return img + len(calls)
+
+        model = types.SimpleNamespace(encode_first_stage=encode, get_first_stage_encoding=lambda z: z)
+        p = types.SimpleNamespace(sd_model=model)
+        first = torch.full((1, 3, 4, 4), 0.5)
+        close = first.clone()
+        close[0, 0, 0, 0] += 2**-14
+        with mock.patch.multiple(
+            devices, device=torch.device("cpu"), dtype_vae=torch.float32, dtype_unet=torch.float32,
+            autocast=lambda: torch.autocast("cpu", enabled=False),
+        ), mock.patch("scripts.hook.openclaw_cache_epochs.epoch_subset", return_value=()) as epochs:
+            a = UnetHook.call_vae_using_process(p, first)
+            b = UnetHook.call_vae_using_process(p, close)
+            self.assertTrue(torch.equal(a, UnetHook.call_vae_using_process(p, first)))
+            self.assertTrue(torch.equal(b, UnetHook.call_vae_using_process(p, close)))
+            self.assertEqual(len(calls), 2)
+
+            epochs.return_value = (("vae_bytes_epoch", 1),)
+            c = UnetHook.call_vae_using_process(p, first)
+            self.assertFalse(torch.equal(c, a))
+            self.assertEqual(len(calls), 3)
+
+            # Sampling a posterior makes identical image bytes insufficient.
+            model.is_sd3 = True
+            self.assertFalse(torch.equal(
+                UnetHook.call_vae_using_process(p, first),
+                UnetHook.call_vae_using_process(p, first),
+            ))
+            self.assertEqual(len(calls), 5)
 
     def test_vae_encode_with_a_bfloat16_vae(self):
         encoded = []
@@ -252,6 +281,29 @@ class TestModelCacheCheckpointDependence(unittest.TestCase):
     def test_difference_model_is_rebuilt_for_another_checkpoint(self):
         builds, _ = self.run_loads({"difference": torch.zeros(0), "w": torch.zeros(1)}, ["a", "a", "b", "b", "a"])
         self.assertEqual(len(builds), 3)  # a, b, then a again
+
+    def test_difference_model_uses_checkpoint_weights_despite_active_lora(self):
+        unet = torch.nn.Module()
+        unet.proj = torch.nn.Linear(2, 2)
+        base = torch.full_like(unet.proj.weight, 0.25)
+        with torch.no_grad():
+            unet.proj.weight.fill_(17)
+        unet.proj.network_current_names = ("prior-request-lora",)
+        unet.proj.network_weights_backup = base
+        unet.proj.network_bias_backup = None  # the prior request introduced a bias
+        sd = {
+            "difference": torch.tensor(1),
+            "input_hint_block.0.weight": torch.zeros(8, 3, 3, 3),
+            "input_blocks.5.1.transformer_blocks.0.attn2.to_k.weight": torch.zeros(16, 768),
+            "proj.weight": torch.full_like(base, 0.125),
+            "proj.bias": torch.ones(2),
+        }
+        with mock.patch.object(controlnet_model_guess, "PlugableControlModel") as construct:
+            build_model_by_guess(sd, unet, "difference.safetensors")
+        loaded = construct.call_args.args[1]
+        self.assertTrue(torch.equal(loaded["proj.weight"], torch.full_like(base, 0.375)))
+        self.assertTrue(torch.equal(loaded["proj.bias"], torch.ones(2)))
+        self.assertTrue(torch.equal(unet.proj.weight, torch.full_like(base, 17)))
 
     def test_other_models_survive_checkpoint_switches(self):
         builds, models = self.run_loads({"w": torch.zeros(1)}, ["a", "b", "a"])

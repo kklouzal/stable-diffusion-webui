@@ -210,26 +210,29 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
     if getattr(model, "requires_external_vae", False):
         validate_vae_selection(vae_file, True, model.sd_checkpoint_info)
     cache_enabled = shared.opts.sd_vae_checkpoint_cache > 0
+    vae_cache_key = None
 
     if vae_file:
         vae_cache_key = cache.file_cache_key(vae_file)
+        if vae_cache_key[1] is None:
+            raise FileNotFoundError(f"Could not read VAE {vae_source}: {vae_file}")
         cache.drop_stale_file_entries(checkpoints_loaded, vae_cache_key)
-        if cache_enabled and vae_cache_key in checkpoints_loaded:
+        cached = cache_enabled and vae_cache_key in checkpoints_loaded
+        if cached:
             # use vae checkpoint cache
             print(f"Loading VAE weights {vae_source}: cached {get_filename(vae_file)}")
-            store_base_vae(model)
-            _load_vae_dict(model, checkpoints_loaded[vae_cache_key])
+            vae_dict_1 = checkpoints_loaded[vae_cache_key]
         else:
-            assert os.path.isfile(vae_file), f"VAE {vae_source} doesn't exist: {vae_file}"
             print(f"Loading VAE weights {vae_source}: {vae_file}")
-            store_base_vae(model)
-
             vae_dict_1 = load_vae_dict(vae_file, map_location=shared.weight_load_location)
-            _load_vae_dict(model, vae_dict_1)
 
-            if cache_enabled:
-                # cache newly loaded vae
-                checkpoints_loaded[vae_cache_key] = vae_dict_1.copy()
+        # A replacement during the read must neither reach the live VAE nor be cached under the old revision.
+        if cache.file_cache_key(vae_file) != vae_cache_key:
+            raise RuntimeError(f"VAE source changed while loading weights: {vae_file}")
+        store_base_vae(model)
+        _load_vae_dict(model, vae_dict_1)
+        if cache_enabled and not cached:
+            checkpoints_loaded[vae_cache_key] = vae_dict_1.copy()
 
         # clean up cache if limit is reached
         if cache_enabled:
@@ -248,6 +251,7 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
     loaded_vae_file = vae_file
     model.base_vae = base_vae
     model.loaded_vae_file = loaded_vae_file
+    model.loaded_vae_file_key = vae_cache_key
     openclaw_cuda_graphs.note_vae_loaded(model)
     openclaw_lifecycle_epochs.note_vae_commit(model, bytes_changed=vae_file is not None, object_changed=True, publish=False)
 
@@ -279,7 +283,8 @@ def reload_vae_weights(sd_model=None, vae_file=unspecified):
         vae_source = "from function argument"
 
     validate_vae_selection(vae_file, getattr(sd_model, "requires_external_vae", False), checkpoint_info)
-    if loaded_vae_file == vae_file:
+    vae_file_key = cache.file_cache_key(vae_file) if vae_file else None
+    if loaded_vae_file == vae_file and getattr(sd_model, "loaded_vae_file_key", None) == vae_file_key:
         return
 
     reload_exc_info = None

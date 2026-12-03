@@ -7,7 +7,7 @@ import torch
 from sgm.modules.diffusionmodules.openaimodel import timestep_embedding
 
 from modules import headless_ui as gr
-from modules import processing, script_callbacks, scripts
+from modules import openclaw_cache_epochs, processing, script_callbacks, scripts, shared
 from modules.sd_hijack_unet import th
 from modules.sd_sampler_step import sampler_step
 from modules.sd_samplers_common import setup_img2img_steps
@@ -100,7 +100,7 @@ def sdxl_polynomial_distance(relative_distance: torch.Tensor, coeffs: torch.Tens
 def _tensor_signature(tensor: Optional[torch.Tensor]):
     if tensor is None:
         return None
-    return (tuple(tensor.shape), str(tensor.dtype), str(tensor.device))
+    return (tuple(tensor.shape), tensor.stride(), str(tensor.dtype), str(tensor.device))
 
 
 def _conditioning_change(stored: tuple, current: tuple):
@@ -225,6 +225,25 @@ class TeaCacheSession:
         # it, put those lanes (e.g. PAG's identical-input replay) out of refresh phase with lane 0.
         self.consecutive_hits: dict[tuple, int] = {}
         self.use_cache = True
+        self._unet = None
+        self._dependency_epochs = None
+
+    def refresh_dependencies(self, unet):
+        epochs = (
+            openclaw_cache_epochs.epoch_subset(("checkpoint_object_epoch", "lora_applied_epoch", "forward_hook_epoch")),
+            tuple(shared.loaded_hypernetworks),
+        )
+        if self._unet is unet and self._dependency_epochs == epochs:
+            return
+        self._unet = unet
+        self._dependency_epochs = epochs
+        # The first-block distance cannot detect a weight change downstream.
+        self.signature_calls.clear()
+        self.residuals.clear()
+        self.residual_conditioning.clear()
+        self.previous_fb.clear()
+        self.distances.clear()
+        self.consecutive_hits.clear()
 
     def _device_constant(
         self,
@@ -484,6 +503,7 @@ def _patched_forward_inner(
     h = self.input_blocks[1](h, emb, context)
     hs.append(h)
 
+    cache.refresh_dependencies(self)
     signature = _call_signature(h, timesteps, context, y)
     first_block_residual = h - original_h
     cache.update_condition(first_block_residual, signature, context, y)

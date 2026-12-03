@@ -118,6 +118,42 @@ def test_vector_conditioning_change_refreshes_lane(teacache):
     assert torch.equal(out, unet.reference(x, timesteps=timesteps, context=context, y=y.flip(0)))
 
 
+@pytest.mark.parametrize("changed", ["checkpoint", "lora", "hypernetwork"])
+def test_changed_deeper_weights_refresh_even_when_lane_inputs_are_unchanged(teacache, monkeypatch, changed):
+    unet = FakeUNet()
+    _patch(teacache, unet)
+    session = teacache.TeaCacheSession(threshold=1.0, max_consecutive=0, start=0.0, end=1.0, steps=10)
+    unet.session = session
+    teacache._set_cache(session)
+    # Binary-exact fixture for the retained residual's subtraction and addition.
+    x = torch.arange(32, dtype=torch.float32).reshape(2, 4, 2, 2) / 16
+    timesteps = torch.full((2,), 400.0)
+    y = torch.zeros(2, 4)
+    context = torch.zeros(2, 3, 8)
+    dependencies = {"checkpoint_object_epoch": 0, "lora_applied_epoch": 0, "forward_hook_epoch": 0}
+    monkeypatch.setattr(teacache.openclaw_cache_epochs, "epoch_subset", lambda dimensions: tuple(
+        (dimension, dependencies[dimension]) for dimension in dimensions
+    ))
+
+    _begin_step(teacache, 0)
+    before = unet.forward(x, timesteps=timesteps, context=context, y=y)
+    unet.middle_block = lambda h, emb, ctx: h * 3.0
+    if changed == "hypernetwork":
+        teacache.shared.loaded_hypernetworks[:] = [object()]
+    else:
+        dimension = {"checkpoint": "checkpoint_object_epoch", "lora": "lora_applied_epoch"}[changed]
+        dependencies[dimension] += 1
+    _begin_step(teacache, 1)
+    after = unet.forward(x, timesteps=timesteps, context=context, y=y)
+    _begin_step(teacache, 2)
+    repeated = unet.forward(x, timesteps=timesteps, context=context, y=y)
+
+    assert not torch.equal(before, after)
+    assert torch.equal(after, unet.reference(x, timesteps=timesteps, context=context, y=y))
+    assert torch.equal(after, repeated)
+    assert unet.deep_calls == [(1, 0), (2, 0)]
+
+
 def test_every_lane_is_bounded_by_max_consecutive_and_lanes_stay_coherent(teacache):
     """PAG's hidden pass replays the main call's inputs as its own lane: both lanes must refresh together."""
     unet = FakeUNet()
@@ -307,7 +343,7 @@ def test_step_window_counts_sampler_steps_not_denoiser_calls(teacache, calls_per
         _begin_step(teacache, call, steps=10, total_steps=10 * calls_per_step)
         unet.forward(x, timesteps=timesteps, context=context, y=y)
 
-    cached_steps = sorted({step for step in range(1, 11)} - {step for step, _ in unet.deep_calls})
+    cached_steps = sorted(set(range(1, 11)) - {step for step, _ in unet.deep_calls})
     assert cached_steps == [4, 5, 6]
 
 

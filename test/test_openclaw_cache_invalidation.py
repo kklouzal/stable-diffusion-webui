@@ -1,8 +1,10 @@
 import os
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
 from test.helpers import init_shared
@@ -246,27 +248,63 @@ def test_checkpoint_state_dict_cache_invalidates_when_checkpoint_file_changes(tm
     assert calls == [b"first", b"second-content"]
 
 
-def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkeypatch):
-    sd_vae.checkpoints_loaded.clear()
+@pytest.mark.parametrize("changes_during_read", [False, True])
+def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkeypatch, changes_during_read):
     vae_file = tmp_path / "model.vae.pt"
     vae_file.write_bytes(b"first")
     model = SimpleNamespace(
         sd_checkpoint_info=SimpleNamespace(filename="checkpoint.safetensors"),
         first_stage_model=SimpleNamespace(state_dict=lambda: {"base": "vae"}),
+        lowvram=False,
     )
+    reads = []
     loaded = []
 
     monkeypatch.setitem(sd_vae.shared.opts.data, "sd_vae_checkpoint_cache", 1)
     monkeypatch.setattr(sd_vae.shared, "weight_load_location", "cpu", raising=False)
     monkeypatch.setattr(sd_vae, "_load_vae_dict", lambda _model, vae_dict: loaded.append(dict(vae_dict)))
+    for name in ("loaded_vae_file", "base_vae", "checkpoint_info"):
+        monkeypatch.setattr(sd_vae, name, None)
+    monkeypatch.setattr(sd_vae, "checkpoints_loaded", OrderedDict())
+    monkeypatch.setattr(sd_vae, "vae_dict", {})
+    monkeypatch.setattr(sd_models, "weights_load_in_place_on_device", lambda _model: False)
+    monkeypatch.setattr(sd_models, "send_model_to_cpu", lambda _model: None)
+    monkeypatch.setattr(sd_models, "send_model_to_device", lambda _model: None)
+    monkeypatch.setattr(sd_vae.sd_hijack.model_hijack, "undo_hijack", lambda _model: None)
+    monkeypatch.setattr(sd_vae.sd_hijack.model_hijack, "hijack", lambda _model: None)
+    monkeypatch.setattr(sd_vae.script_callbacks, "model_loaded_callback", lambda _model: None)
 
     def load_vae_dict(filename, map_location):
-        return {"payload": Path(filename).read_bytes()}
+        payload = Path(filename).read_bytes()
+        reads.append(payload)
+        if changes_during_read and payload == b"newer":
+            Path(filename).write_bytes(b"changed during read")
+        return {"payload": payload}
 
     monkeypatch.setattr(sd_vae, "load_vae_dict", load_vae_dict)
 
     sd_vae.load_vae(model, str(vae_file), "test")
-    vae_file.write_bytes(b"second-content")
-    sd_vae.load_vae(model, str(vae_file), "test")
+    original_key = model.loaded_vae_file_key
+    assert sd_vae.reload_vae_weights(model, vae_file=str(vae_file)) is None
+    assert loaded == [{"payload": b"first"}]
+    assert reads == [b"first"]
 
-    assert loaded == [{"payload": b"first"}, {"payload": b"second-content"}]
+    stat = vae_file.stat()
+    replacement = tmp_path / "replacement.pt"
+    replacement.write_bytes(b"newer")
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(vae_file)
+
+    if changes_during_read:
+        with pytest.raises(RuntimeError, match="VAE source changed while loading weights"):
+            sd_vae.reload_vae_weights(model, vae_file=str(vae_file))
+        assert model.loaded_vae_file_key == original_key
+        assert loaded == [{"payload": b"first"}]
+        assert list(sd_vae.checkpoints_loaded) == []
+    else:
+        assert sd_vae.reload_vae_weights(model, vae_file=str(vae_file)) is model
+        assert model.loaded_vae_file_key != original_key
+        assert loaded == [{"payload": b"first"}, {"payload": b"newer"}]
+        assert list(sd_vae.checkpoints_loaded) == [model.loaded_vae_file_key]
+
+    assert reads == [b"first", b"newer"]

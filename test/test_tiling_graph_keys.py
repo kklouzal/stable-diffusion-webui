@@ -5,6 +5,7 @@ without touching a tensor. A graph captured with one padding must never replay f
 """
 
 import contextlib
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,7 +16,7 @@ from test.helpers import init_shared
 
 shared = init_shared()
 
-from modules import sd_models  # noqa: E402,F401  (imports sd_hijack in the order webui startup does)
+from modules import sd_models  # noqa: E402  (imports sd_hijack in the order webui startup does)
 from modules import openclaw_cuda_graphs, openclaw_vae_decode_graphs, sd_hijack  # noqa: E402
 
 
@@ -64,6 +65,27 @@ def test_vae_key_follows_apply_circular(hijacked):
 
     model_hijack.apply_circular(False)
     assert openclaw_vae_decode_graphs._key(model, x) == zeros
+
+
+def test_model_acceleration_boundary_serializes_vae_graph_access():
+    acquired = []
+    lock = openclaw_vae_decode_graphs._EXECUTION_LOCK
+
+    def attempt_replay_lock():
+        locked = lock.acquire(blocking=False)
+        acquired.append(locked)
+        if locked:
+            lock.release()
+
+    with sd_models._model_acceleration_boundary("test_device_mutation", TinyModel()):
+        worker = threading.Thread(target=attempt_replay_lock)
+        worker.start()
+        worker.join(5)
+        assert acquired == [False]
+    worker = threading.Thread(target=attempt_replay_lock)
+    worker.start()
+    worker.join(5)
+    assert acquired == [False, True]
 
 
 @contextlib.contextmanager
@@ -142,5 +164,80 @@ def test_vae_graph_preserves_eager_decode_layout(monkeypatch):
         assert after["captures"] - before["captures"] == 2
         assert after["replays"] - before["replays"] == 2
         assert after["bypass_reasons"].get("unsupported_input_layout", 0) - before["bypass_reasons"].get("unsupported_input_layout", 0) == 1
+    finally:
+        graphs.set_enabled(enabled, clear_cache=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="UNet graph capture requires CUDA")
+def test_unet_replay_uses_captured_model_and_autocast_dtype(monkeypatch):
+    class Wrapper(torch.nn.Module):
+        def __init__(self, gain):
+            super().__init__()
+            self.inner_model = torch.nn.Linear(8, 8, bias=False, device="cuda")
+            self.inner_model.sd_checkpoint_info = SimpleNamespace(filename="same-checkpoint.safetensors")
+            with torch.no_grad():
+                self.inner_model.weight.fill_(gain)
+
+        def forward(self, x, sigma, cond):
+            return self.inner_model(x) + cond["c"]
+
+    graphs = openclaw_cuda_graphs
+    enabled = graphs.status()["enabled"]
+    monkeypatch.setattr(graphs, "_MAX_CACHE_SIZE", 4)
+    graphs.set_enabled(True, clear=True)
+    try:
+        a, b = Wrapper(0.25), Wrapper(0.75)
+        cases = [(a, torch.bfloat16), (a, torch.float16), (b, torch.bfloat16)]
+        x = torch.arange(16, device="cuda", dtype=torch.float32).reshape(2, 8) / 8
+        cond = {"c": torch.arange(8, device="cuda", dtype=torch.float32)}
+        with torch.no_grad():
+            for shift in (0, 2):
+                for fn, dtype in cases:
+                    with torch.autocast("cuda", dtype=dtype, cache_enabled=False):
+                        expected = fn(x + shift, x, cond)
+                        assert torch.equal(graphs.run(fn, x + shift, x, cond), expected)
+            view = torch.arange(32, device="cuda", dtype=torch.float32).reshape(2, 16)[:, ::2]
+            assert torch.equal(graphs.run(a, view, x, cond), a(view, x, cond))
+        status = graphs.status()
+        assert (status["captures"], status["replays"]) == (3, 3)
+        assert status["bypass_reasons"].get("unsupported_input_layout") == 1
+    finally:
+        graphs.set_enabled(enabled, clear=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="VAE graph capture requires CUDA")
+def test_vae_replay_respects_decoder_autocast_and_scale(monkeypatch):
+    class AutoCastModel(TinyModel):
+        lowvram = False
+        scale_factor = 0.5
+        disable_first_stage_autocast = False
+
+        def decode_first_stage(self, x):
+            with torch.autocast("cuda", enabled=not self.disable_first_stage_autocast, cache_enabled=False):
+                return self.first_stage_model(x * self.scale_factor)
+
+    model = AutoCastModel().cuda()
+    x = torch.randn(1, 4, 16, 16, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
+    graphs = openclaw_vae_decode_graphs
+    enabled = graphs.status()["enabled"]
+    monkeypatch.setattr(graphs, "_CACHE_MAX", 4)
+    monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
+    monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
+    graphs.set_enabled(True, clear_cache=True)
+    try:
+        before = graphs.status()
+        with torch.no_grad():
+            for dtype, scale in ((torch.bfloat16, 0.5), (torch.float16, 0.5), (torch.bfloat16, 1.0), (torch.bfloat16, 0.5)):
+                model.scale_factor = scale
+                # The outer eager helper disables active autocast without changing the inherited dtype.
+                with torch.autocast("cuda", dtype=dtype, enabled=False):
+                    expected = model.decode_first_stage(x)
+                    actual = graphs.run(model, x)
+                    assert actual is not None, graphs.status()
+                    assert actual.dtype == expected.dtype
+                    assert torch.equal(actual, expected)
+            after = graphs.status()
+        assert after["captures"] - before["captures"] == 3
+        assert after["replays"] - before["replays"] == 1
     finally:
         graphs.set_enabled(enabled, clear_cache=True)

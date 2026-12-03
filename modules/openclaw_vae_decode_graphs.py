@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import traceback
@@ -114,6 +115,14 @@ def invalidate(reason: str) -> dict[str, Any]:
     return status()
 
 
+@contextlib.contextmanager
+def mutable_runtime_boundary(reason: str):
+    """Retire VAE graphs and keep capture/replay out of the storage mutation."""
+    with _EXECUTION_LOCK:
+        invalidate(reason)
+        yield
+
+
 def _callable_identity(value: Any) -> tuple[Any, ...] | None:
     if value is None:
         return None
@@ -205,9 +214,19 @@ def _runtime_identity(model: Any) -> tuple[Any, ...]:
         getattr(info, "sha256", None),
         getattr(model, "sd_model_hash", None),
     )
+    scale_factor = getattr(model, "scale_factor", None)
+    if torch.is_tensor(scale_factor):
+        scale_factor = (id(scale_factor), tensor_version(scale_factor), scale_factor.data_ptr())
+    # SDXL's decoder can start its own autocast region inside the outer disabled region. It inherits the
+    # thread's CUDA autocast dtype, which can differ between an in-sampler hires decode and final decode.
+    uses_decode_autocast = not getattr(model, "disable_first_stage_autocast", True)
     vae_identity = (
         _module_revision(model.first_stage_model),
         _callable_identity(getattr(model, "decode_first_stage", None)),
+        scale_factor,
+        getattr(model, "en_and_decode_n_samples_a_time", None),
+        bool(getattr(model, "decode_first_stage_takes_float32", False)),
+        torch.get_autocast_dtype("cuda") if uses_decode_autocast else None,
     )
     # modules.devices is loaded long before any decode; the lookup only keeps this module importable without it.
     devices = sys.modules.get("modules.devices")
@@ -361,7 +380,10 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
             # Defensive device barrier before the first-use entry is published and replayed (the UNet graph cache
             # has none); kept until a GPU eager/capture/replay check shows it is unnecessary.
             torch.cuda.synchronize()
-            entry = {"graph": graph, "input": static_input, "output": static_output}
+            entry = {
+                "graph": graph, "input": static_input, "output": static_output,
+                "model": model, "vae": getattr(model, "first_stage_model", None),
+            }
             with _LOCK:
                 # Publish only the fully captured entry. Invalidation cannot
                 # interleave because it shares _EXECUTION_LOCK.

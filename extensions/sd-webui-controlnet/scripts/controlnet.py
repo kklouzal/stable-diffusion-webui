@@ -7,7 +7,7 @@ from copy import copy
 from typing import Any, List, NamedTuple, Optional, Tuple
 import modules.scripts as scripts
 from internal_controlnet.cache_contract import AtomicLRU, callable_identity, controlnet_option_snapshot, runtime_identity
-from modules import shared, devices, script_callbacks, processing, masking, images
+from modules import shared, devices, script_callbacks, processing, masking, images, openclaw_cache_epochs
 import gradio as gr
 import time
 
@@ -289,15 +289,17 @@ class Script(scripts.Script, metaclass=(
 
     @staticmethod
     def _checkpoint_revision(sd_model):
-        """Identity of the checkpoint whose weights the UNet holds: its sha256, and its file (path, size, mtime),
-        since checkpoint switches load in place into the same UNet object and --no-hashing leaves sha256 None."""
+        """Identify the base checkpoint actually installed in the UNet, including in-place reloads."""
         checkpoint_info = getattr(sd_model, "sd_checkpoint_info", None)
         checkpoint_file = getattr(checkpoint_info, "filename", None)
         file_revision = None
         if checkpoint_file and os.path.isfile(checkpoint_file):
             checkpoint_stat = os.stat(checkpoint_file)
-            file_revision = (os.path.realpath(checkpoint_file), checkpoint_stat.st_size, checkpoint_stat.st_mtime_ns)
-        return getattr(checkpoint_info, "sha256", None), file_revision
+            file_revision = (
+                os.path.realpath(checkpoint_file), checkpoint_stat.st_dev, checkpoint_stat.st_ino,
+                checkpoint_stat.st_size, checkpoint_stat.st_mtime_ns, checkpoint_stat.st_ctime_ns,
+            )
+        return openclaw_cache_epochs.epoch_subset(("checkpoint_object_epoch",)), getattr(checkpoint_info, "sha256", None), file_revision
 
     @staticmethod
     def load_control_model(p, unet, model) -> ControlModel:
@@ -332,7 +334,7 @@ class Script(scripts.Script, metaclass=(
 
         logger.info(f"Loading model: {model}")
         state_dict = load_state_dict(model_path)
-        # build_model_by_guess adds the UNet's current weights to a 'difference' model's deltas.
+        # build_model_by_guess reconstructs a 'difference' model against the UNet's base weights.
         depends_on_checkpoint = 'difference' in state_dict and unet is not None
         control_model = build_model_by_guess(state_dict, unet, model_path)
         control_model.model.to('cpu', dtype=p.sd_model.dtype)

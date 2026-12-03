@@ -3,7 +3,7 @@ import os
 import torch
 from pathlib import Path
 from typing import NamedTuple
-from modules import devices
+from modules import devices, torchao_weight_quant
 
 from scripts.adapter import PlugableAdapter, Adapter, StyleAdapter, Adapter_light
 from scripts.controlnet_lllite import PlugableControlLLLite
@@ -100,6 +100,34 @@ class ControlModel(NamedTuple):
     type: ControlModelType
 
 
+def difference_base_weight(modules, key, weight):
+    """Retrieve a checkpoint tensor without merges left on the UNet by another request."""
+    module_name, _, field = key.rpartition(".")
+    module = modules.get(module_name)
+    if module is None or field not in ("weight", "bias", "in_proj_weight", "in_proj_bias"):
+        return weight
+
+    for name in torchao_weight_quant.BACKENDS:
+        if getattr(devices, name, False) and getattr(module, f"network_{name}_base_weight", None) is not None:
+            return getattr(module, f"network_{name}_base_{field}", None)
+
+    # The original floating master is the baseline when FP8 storage keeps one.
+    master = getattr(module, f"fp16_{field}", None)
+    if master is not None:
+        return master
+    if not getattr(module, "network_current_names", ()):
+        return weight
+
+    if field in ("bias", "in_proj_bias"):
+        return getattr(module, "network_bias_backup", None)
+    original = getattr(module, "network_weights_backup", None)
+    if isinstance(original, tuple):
+        original = original[0]
+    if original is None:
+        raise RuntimeError(f"Cannot apply ControlNet difference to {key}: merged base weight is unavailable")
+    return original
+
+
 def build_model_by_guess(state_dict, unet, model_path: str) -> ControlModel:
     if "lora_controlnet" in state_dict:
         is_sdxl = "input_blocks.11.0.in_layers.0.weight" not in state_dict
@@ -180,17 +208,13 @@ def build_model_by_guess(state_dict, unet, model_path: str) -> ControlModel:
 
         if 'difference' in state_dict and unet is not None:
             unet_state_dict = unet.state_dict()
-            unet_state_dict_keys = unet_state_dict.keys()
+            unet_modules = dict(unet.named_modules())
             final_state_dict = {}
-            for key in state_dict.keys():
+            for key, delta in state_dict.items():
                 if key == 'difference':
-                    continue  # format marker, not a weight
-                p = state_dict[key]
-                if key in unet_state_dict_keys:
-                    p_new = p + unet_state_dict[key].clone().cpu()
-                else:
-                    p_new = p
-                final_state_dict[key] = p_new
+                    continue
+                base = difference_base_weight(unet_modules, key, unet_state_dict[key]) if key in unet_state_dict else None
+                final_state_dict[key] = delta if base is None else delta + base.clone().cpu()
             state_dict = final_state_dict
 
         if "control_add_embedding.linear_1.bias" in state_dict: # Controlnet Union

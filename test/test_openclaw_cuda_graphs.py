@@ -263,6 +263,31 @@ class CudaGraphCacheSizeTests(GraphTestCase):
         self.assertEqual(calls, [1, 2])  # replay only
         self.assertTrue(torch.equal(hit.cpu(), torch.full((1,), 7.0)))
 
+    def test_waiting_call_cannot_capture_after_graphs_are_disabled(self):
+        graphs = openclaw_cuda_graphs
+        graphs.set_enabled(True, clear=True)
+        reached_stream_check = threading.Event()
+        result = []
+        value = FakeCudaTensor(1.0)
+
+        def run():
+            with torch.no_grad():
+                result.append(graphs.run(lambda x, sigma, cond: x, value, value, {}))
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch, "is_tensor", side_effect=lambda x: x is value), \
+             mock.patch.object(graphs, "on_default_stream", side_effect=lambda device: (reached_stream_check.set() or True)), \
+             mock.patch.object(torch.cuda, "Stream", side_effect=AssertionError("disabled graphs must not capture")):
+            with graphs._RUNTIME_LOCK:
+                worker = threading.Thread(target=run)
+                worker.start()
+                self.assertTrue(reached_stream_check.wait(5))
+                graphs.set_enabled(False)
+            worker.join(5)
+
+        self.assertEqual(result, [value])
+        self.assertEqual((graphs.status()["cache_size"], graphs.status()["failures"]), (0, 0))
+
     def test_model_invalidation_waits_for_inflight_replay_and_clone(self):
         openclaw_cuda_graphs.set_enabled(True, clear=True)
         key = (("model",), ("x",), ("sigma",), ("cond",), None, None)
@@ -904,6 +929,7 @@ class CudaGraphCaptureContractTests(GraphTestCase):
         self.run_shape(fn, (1,))
         entry = next(iter(openclaw_cuda_graphs._CACHE.values()))
         self.assertIs(entry["fn"], fn)
+        self.assertIs(entry["model"], self.model)
         held = entry["schedule"]
         self.assertTrue(any(tensor is fn.log_sigmas for tensor in held))
         self.assertTrue(any(tensor is fn.sigmas for tensor in held))
@@ -1039,14 +1065,17 @@ class CudaGraphKeyTests(GraphTestCase):
         # The key is hashed, compared, repr'd and digested on every denoiser call; with the 1000-entry SDXL schedule
         # inline (3 tensors) that was ~1.5 ms of host time per call.
         alphas = torch.linspace(0.9999, 0.0047, 1000, dtype=torch.float64).float()
-        fn = FakeScheduleWrapper(FakeModel(alphas), alphas)
+        model = FakeModel(alphas)
+        fn = FakeScheduleWrapper(model, alphas)
         signature = openclaw_cuda_graphs._model_signature(fn)
         self.assertLess(len(repr(signature)), 400)
-        equal = FakeScheduleWrapper(FakeModel(alphas.clone()), alphas.clone())
+        equal = FakeScheduleWrapper(model, alphas.clone())
         self.assertEqual(openclaw_cuda_graphs._model_signature(equal), signature)
+        other_model = FakeScheduleWrapper(FakeModel(alphas.clone()), alphas.clone())
+        self.assertNotEqual(openclaw_cuda_graphs._model_signature(other_model), signature)
         changed = alphas.clone()
         changed[500] = changed[500].nextafter(torch.tensor(1.0))  # one ULP anywhere is a different schedule
-        self.assertNotEqual(openclaw_cuda_graphs._model_signature(FakeScheduleWrapper(FakeModel(changed), changed)), signature)
+        self.assertNotEqual(openclaw_cuda_graphs._model_signature(FakeScheduleWrapper(model, changed)), signature)
 
     def test_schedule_tokens_are_never_reused_after_a_clear(self):
         # A wrapper memoizes its token across a cache clear; a different schedule seen after the clear must not get
@@ -1139,12 +1168,13 @@ class VaeDecodeGraphSafetyTests(GraphTestCase):
         self.model = types.SimpleNamespace(first_stage_model=vae, decode_first_stage=lambda x: x, lowvram=False)
         self.x = types.SimpleNamespace(is_cuda=True, ndim=4, shape=(1, 4, 8, 8), device="cuda:0")
         lowvram = types.SimpleNamespace(is_enabled=lambda model: model.lowvram)
+        real_is_tensor = self.graphs.torch.is_tensor
         self.patches = contextlib.ExitStack()
         for patch in (
             stub_modules({"modules.lowvram": lowvram, "modules.shared": self.shared}),
             mock.patch.object(modules, "lowvram", lowvram, create=True),
             mock.patch.object(modules, "shared", self.shared, create=True),
-            mock.patch.object(self.graphs.torch, "is_tensor", return_value=True),
+            mock.patch.object(self.graphs.torch, "is_tensor", side_effect=lambda value: value is self.x or real_is_tensor(value)),
             mock.patch.object(self.graphs, "on_default_stream", return_value=True),
         ):
             self.patches.enter_context(patch)

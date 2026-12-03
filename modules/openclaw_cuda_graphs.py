@@ -195,15 +195,22 @@ def _structure_signature(value: Any) -> Any:
     return (type(value).__name__, repr(value))
 
 
-def _clone_static(value: Any) -> Any:
+class _UnsupportedInputLayout(Exception):
+    pass
+
+
+def _clone_static(value: Any, *, preserve_input_layout: bool = False) -> Any:
     if torch.is_tensor(value):
-        return value.detach().clone()
+        clone = value.detach().clone()
+        if preserve_input_layout and clone.stride() != value.stride():
+            raise _UnsupportedInputLayout
+        return clone
     if isinstance(value, dict):
-        return {key: _clone_static(item) for key, item in value.items()}
+        return {key: _clone_static(item, preserve_input_layout=preserve_input_layout) for key, item in value.items()}
     if isinstance(value, list):
-        return [_clone_static(item) for item in value]
+        return [_clone_static(item, preserve_input_layout=preserve_input_layout) for item in value]
     if isinstance(value, tuple):
-        return tuple(_clone_static(item) for item in value)
+        return tuple(_clone_static(item, preserve_input_layout=preserve_input_layout) for item in value)
     return value
 
 
@@ -367,12 +374,12 @@ def _wrapper_scalars(fn: Any) -> tuple[Any, ...]:
 
 
 def _model_signature(fn: Any) -> tuple[Any, ...]:
-    from modules import shared
-
+    model = getattr(fn, "inner_model", None)
     return (
         type(fn).__module__,
         type(fn).__qualname__,
-        _checkpoint_signature(getattr(shared, "sd_model", None)),
+        id(model) if model is not None else id(fn),
+        _checkpoint_signature(model),
         _lora_signature(),
         _wrapper_scalars(fn),
         _schedule_signature(fn),
@@ -399,6 +406,7 @@ def _runtime_branch_key() -> tuple[Any, ...]:
     - lora_functional: the Lora extension's per-layer functional path instead of merged weights, and the UNet
       norms' bf16-native eligibility (sd_hijack_unet.bf16_native_norm_eligible).
     - the NHWC GroupNorm switch (modules/openclaw_nhwc_groupnorm.py): which GroupNorm kernels and layouts run.
+    - the active CUDA autocast dtype: the recorded kernels also freeze the caller's precision context.
     - tiling: sd_hijack.model_hijack.apply_circular(p.tiling) sets every hijacked Conv2d's padding_mode, which picks
       the padding a convolution runs (a captured graph freezes it). The hijack flag is the authoritative state of
       that switch and costs no module walk per UNet call.
@@ -414,6 +422,7 @@ def _runtime_branch_key() -> tuple[Any, ...]:
         bool(getattr(opts, "upcast_attn", False)),
         _lora_functional(),
         nhwc_group_norm.state_key() if nhwc_group_norm is not None else None,
+        torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
         bool(getattr(model_hijack, "circular_enabled", False)),
     )
 
@@ -586,23 +595,22 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
         _record_bypass("non_default_stream")
         return fn(x, sigma, cond=cond)
 
-    key = _cache_key(fn, x, sigma, cond, denoiser)
-    with _LOCK:
-        if key in _FAILED_KEYS:
-            _record_fallback_locked(key)
-            return fn(x, sigma, cond=cond)
-
     # A CUDA graph entry owns mutable static input/output tensors and a graph
     # replay object, and all entries share one memory pool (see _graph_pool).
     # _RUNTIME_LOCK serializes every copy/replay/clone and capture across all
     # keys; otherwise concurrent API workers could interleave static input copies
     # or overwrite another graph's pool memory before its output is cloned.
     with _RUNTIME_LOCK:
+        if not _ENABLED:
+            return fn(x, sigma, cond=cond)
+        key = _cache_key(fn, x, sigma, cond, denoiser)
         with _LOCK:
             entry = _CACHE.get(key)
-            if key in _FAILED_KEYS:  # latched by a capture that finished while this call waited for the lock
+            failed_before = key in _FAILED_KEYS
+            if failed_before:
                 _record_fallback_locked(key)
-                return fn(x, sigma, cond=cond)
+        if failed_before:
+            return fn(x, sigma, cond=cond)
         if entry is not None:
             openclaw_cache_epochs.observe("E11", "hit", reason="cache_hit", semantic_key=key)
             _copy_into_static(entry["x"], x)
@@ -618,9 +626,9 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
         try:
-            static_x = _clone_static(x)
-            static_sigma = _clone_static(sigma)
-            static_cond = _clone_static(cond)
+            static_x = _clone_static(x, preserve_input_layout=True)
+            static_sigma = _clone_static(sigma, preserve_input_layout=True)
+            static_cond = _clone_static(cond, preserve_input_layout=True)
             # The one warm-up a capture needs: run on a side stream so lazy CUDA state (library handles and
             # workspaces, kernel loading, allocator growth) is initialized outside the capture.
             stream = torch.cuda.Stream()
@@ -636,6 +644,7 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
                 # The replay reads the wrapper's schedule tensors at their captured addresses; keep the wrapper
                 # and those tensors alive for the entry's lifetime (the request that created them may end).
                 "fn": fn,
+                "model": getattr(fn, "inner_model", None),
                 "schedule": tuple(tensor for _name, tensor in _schedule_tensors(fn)),
                 "x": static_x,
                 "sigma": static_sigma,
@@ -656,6 +665,10 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
             # every cache hit.
             graph.replay()
             return _clone_static(static_out)
+        except _UnsupportedInputLayout:
+            static_x = static_sigma = static_cond = None
+            _record_bypass("unsupported_input_layout")
+            return fn(x, sigma, cond=cond)
         except Exception as exc:
             with _LOCK:
                 if _CACHE.pop(key, None) is not None:

@@ -1,5 +1,6 @@
 import torch
 import hashlib
+import sys
 import numpy as np
 import torch.nn as nn
 from copy import copy
@@ -16,7 +17,7 @@ from scripts.enums import (
     ControlNetUnionControlType,
 )
 from scripts.ipadapter.ipadapter_model import ImageEmbed
-from modules import devices, lowvram, rng, shared, scripts, sd_unet_row_memo
+from modules import devices, lowvram, openclaw_cache_epochs, openclaw_cuda_graphs, rng, shared, scripts, sd_unet_row_memo
 from modules.sd_hijack_unet import th
 
 from ldm.modules.diffusionmodules.openaimodel import UNetModel
@@ -297,24 +298,43 @@ def blur(x, k):
 
 
 class TorchCache:
-    def __init__(self):
+    def __init__(self, model, vae, generation):
+        self.model = model
+        self.vae = vae
+        self.generation = generation
         self.cache = {}
 
-    def hash(self, key):
-        # Widen before the host copy: numpy has no bfloat16 (the VAE dtype under --dtype bfloat16),
-        # and float16/bfloat16 -> float32 is exact, so float16/float32 keys hash as before.
-        v = key.detach().float().cpu().numpy()
-        v = (v * 1000.0).astype(np.int32)
-        v = np.ascontiguousarray(v.copy())
-        sha = hashlib.sha1(v).hexdigest()
-        return sha
+    @staticmethod
+    def hash(tensor):
+        # Hash the exact bytes the encoder receives, including BF16 without any float conversion.
+        raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+        return tensor.shape, tensor.stride(), tensor.dtype, tensor.device, hashlib.sha256(raw).digest()
 
-    def get(self, key):
-        key = self.hash(key)
-        return self.cache.get(key, None)
 
-    def set(self, key, value):
-        self.cache[self.hash(key)] = value
+def controlnet_vae_cache(p):
+    model = p.sd_model
+    vae = getattr(model, "first_stage_model", None)
+    ldm_kl = getattr(sys.modules.get("ldm.models.autoencoder"), "AutoencoderKL", ())
+    encoder = getattr(vae, "encoder", None)
+    if (
+        getattr(model, "is_sd3", False)
+        or isinstance(vae, ldm_kl)
+        or getattr(vae, "__webui_hypertile_enabled", False)
+        or openclaw_cuda_graphs.instance_overrides(vae, "encode")
+        or openclaw_cuda_graphs.instance_overrides(encoder, "forward")
+    ):
+        # Keep each unit's own prepared latent for sampling. Distinct encodes
+        # requiring RNG or an external hook must still run independently.
+        return None
+    generation = (
+        openclaw_cache_epochs.epoch_subset(("checkpoint_object_epoch", "vae_bytes_epoch", "vae_object_epoch", "device_epoch")),
+        devices.device, devices.dtype_vae, devices.dtype, devices.dtype_inference, devices.force_fp16, devices.fp8,
+    )
+    cached = getattr(p, "controlnet_vae_cache", None)
+    if cached is None or cached.model is not model or cached.vae is not vae or cached.generation != generation:
+        cached = TorchCache(model, vae, generation)
+        p.controlnet_vae_cache = cached
+    return cached
 
 
 class UnetHook(nn.Module):
@@ -366,10 +386,7 @@ class UnetHook(nn.Module):
 
     @staticmethod
     def call_vae_using_process(p, x, mask=None):
-        vae_cache = getattr(p, 'controlnet_vae_cache', None)
-        if vae_cache is None:
-            vae_cache = TorchCache()
-            setattr(p, 'controlnet_vae_cache', vae_cache)
+        vae_cache = controlnet_vae_cache(p)
         try:
             if x.shape[1] > 3:
                 x = x[:, 0:3, :, :]
@@ -377,7 +394,9 @@ class UnetHook(nn.Module):
             if mask is not None:
                 x = x * (1.0 - mask)
             x = x.type(devices.dtype_vae)
-            vae_output = vae_cache.get(x)
+            input_dtype = x.dtype
+            cache_key = vae_cache.hash(x) if vae_cache is not None else None
+            vae_output = vae_cache.cache.get(cache_key) if vae_cache is not None else None
             if vae_output is None:
                 with devices.autocast():
                     vae_output = torch.stack([
@@ -386,8 +405,8 @@ class UnetHook(nn.Module):
                         )[0].to(img.device)
                         for img in x
                     ])
-                    if torch.all(torch.isnan(vae_output)).item():
-                        logger.info('ControlNet find Nans in the VAE encoding. \n '
+                    if not torch.isfinite(vae_output).all().item():
+                        logger.info('ControlNet found nonfinite values in the VAE encoding. \n '
                                     'Now ControlNet will automatically retry.\n '
                                     'To always start with 32-bit VAE, use --no-half-vae commandline flag.')
                         devices.dtype_vae = torch.float32
@@ -399,14 +418,21 @@ class UnetHook(nn.Module):
                             )[0].to(img.device)
                             for img in x
                         ])
-                vae_cache.set(x, vae_output)
+                        if not torch.isfinite(vae_output).all().item():
+                            raise ValueError("ControlNet's full-precision VAE encode still produced nonfinite values")
+                if vae_cache is not None:
+                    if devices.dtype_vae != input_dtype:
+                        # The precision recovery changed the encoder and the effective input.
+                        vae_cache = controlnet_vae_cache(p)
+                        cache_key = vae_cache.hash(x)
+                    vae_cache.cache[cache_key] = vae_output
                 logger.info(f'ControlNet used {str(devices.dtype_vae)} VAE to encode {vae_output.shape}.')
             latent = vae_output
             latent = latent.type(devices.dtype_unet)
             return latent
         except Exception as e:
             logger.error(e)
-            raise ValueError('ControlNet failed to use VAE. Please try to add `--no-half-vae`, `--no-half` and remove `--precision full` in launch cmd.')
+            raise ValueError('ControlNet failed to use VAE. Please try to add `--no-half-vae`, `--no-half` and remove `--precision full` in launch cmd.') from e
 
     def guidance_schedule_handler(self, x):
         if not self.control_params:
