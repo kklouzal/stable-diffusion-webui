@@ -36,11 +36,7 @@ class FaceRestorerGFPGAN(face_restoration_utils.CommonFaceRestoration):
             ext_filter=['.pth'],
         ):
             if 'GFPGAN' in os.path.basename(model_path):
-                return modelloader.load_spandrel_model(
-                    model_path,
-                    device=self.get_device(),
-                    expected_architecture='GFPGAN',
-                ).model
+                return self.load_spandrel_net(model_path, "GFPGAN")
         raise ValueError("No GFPGAN model found")
 
     def restore(self, np_image):
@@ -62,8 +58,7 @@ def setup_model(dirname: str) -> None:
     global gfpgan_face_restorer
 
     try:
-        face_restoration_utils.patch_facexlib(dirname)
-        gfpgan_face_restorer = FaceRestorerGFPGAN(model_path=dirname)
+        gfpgan_face_restorer = FaceRestorerGFPGAN(model_path=dirname, helper_path=dirname)
         shared.face_restorers.append(gfpgan_face_restorer)
     except Exception:
         errors.report("Error setting up GFPGAN", exc_info=True)

@@ -341,6 +341,26 @@ class Sampler:
         self.model_wrap_cfg = None
         self.sampler_extra_args = None
         self.options = {}
+        self._model_binding = None
+
+    def refresh_model_wrap(self):
+        # Img2img constructs a sampler for conditioning before the per-request alpha override.
+        # Later batches may also resume the base model after the CFG wrapper switched to a refiner.
+        model = shared.sd_model
+        alphas = model.alphas_cumprod
+        version = tensor_version(alphas)
+        quantize = shared.opts.enable_quantization
+        previous = self._model_binding
+        if (
+            previous is not None and previous[0] is model and previous[1] is alphas
+            and previous[2:] == (version, quantize) and self.model_wrap_cfg.model_wrap is self.model_wrap
+        ):
+            return
+
+        self.model_wrap_cfg.reset_model_wrap()
+        self.model_wrap = self.model_wrap_cfg.inner_model
+        self.conditioning_key = getattr(model.model, 'conditioning_key', 'crossattn')
+        self._model_binding = (model, alphas, version, quantize)
 
     def callback_state(self, d):
         step = d['i']

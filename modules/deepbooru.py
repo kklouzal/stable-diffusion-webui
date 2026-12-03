@@ -4,7 +4,7 @@ import re
 import torch
 import numpy as np
 
-from modules import modelloader, paths, deepbooru_model, devices, images, shared
+from modules import cache, modelloader, paths, deepbooru_model, devices, images, shared
 
 re_special = re.compile(r'([\\()])')
 
@@ -12,23 +12,33 @@ re_special = re.compile(r'([\\()])')
 class DeepDanbooru:
     def __init__(self):
         self.model = None
+        self._model_key = None
 
     def load(self):
-        if self.model is not None:
+        dtype = devices.dtype
+        key = cache.file_cache_key(self._model_key[0], dtype) if self._model_key else None
+        if self.model is not None and key == self._model_key and key is not None:
             return
 
-        files = modelloader.load_models(
-            model_path=os.path.join(paths.models_path, "torch_deepdanbooru"),
-            model_url='https://github.com/AUTOMATIC1111/TorchDeepDanbooru/releases/download/v1/model-resnet_custom_v3.pt',
-            ext_filter=[".pt"],
-            download_name='model-resnet_custom_v3.pt',
-        )
+        if key is None or key[1] is None:
+            files = modelloader.load_models(
+                model_path=os.path.join(paths.models_path, "torch_deepdanbooru"),
+                model_url='https://github.com/AUTOMATIC1111/TorchDeepDanbooru/releases/download/v1/model-resnet_custom_v3.pt',
+                ext_filter=[".pt"],
+                download_name='model-resnet_custom_v3.pt',
+            )
+            if not files:
+                raise FileNotFoundError("No DeepDanbooru checkpoint found")
+            key = cache.file_cache_key(files[0], dtype)
 
-        self.model = deepbooru_model.DeepDanbooruModel()
-        self.model.load_state_dict(torch.load(files[0], map_location="cpu", weights_only=True))
+        path = key[0]
+        model = deepbooru_model.DeepDanbooruModel()
+        model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+        model.eval().to(devices.cpu, dtype)
+        if key[1] is None or cache.file_cache_key(path, dtype) != key:
+            raise RuntimeError(f"DeepDanbooru checkpoint changed while loading: {path}")
 
-        self.model.eval()
-        self.model.to(devices.cpu, devices.dtype)
+        self.model, self._model_key = model, key
 
     def start(self):
         self.load()

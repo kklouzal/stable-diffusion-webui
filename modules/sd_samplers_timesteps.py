@@ -51,8 +51,8 @@ class CFGDenoiserTimesteps(CFGDenoiser):
         self.alphas = shared.sd_model.alphas_cumprod
         self.mask_before_denoising = True
 
-    def update_inner_model(self):
-        super().update_inner_model()
+    def reset_model_wrap(self):
+        super().reset_model_wrap()
         self.alphas = shared.sd_model.alphas_cumprod
 
     def get_pred_x0(self, x_in, x_out, sigma):
@@ -90,7 +90,7 @@ class CompVisSampler(sd_samplers_common.Sampler):
         self.eta_default = 0.0
 
         self.model_wrap_cfg = CFGDenoiserTimesteps(self)
-        self.model_wrap = self.model_wrap_cfg.inner_model
+        self.refresh_model_wrap()
 
     def get_timesteps(self, p, steps):
         discard_next_to_last_sigma = self.config is not None and self.config.options.get('discard_next_to_last_sigma', False)
@@ -113,6 +113,7 @@ class CompVisSampler(sd_samplers_common.Sampler):
         )
 
     def sample_img2img(self, p, x, noise, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
+        self.refresh_model_wrap()
         steps, t_enc = sd_samplers_common.setup_img2img_steps(p, steps)
 
         timesteps = self.get_timesteps(p, steps)
@@ -151,6 +152,7 @@ class CompVisSampler(sd_samplers_common.Sampler):
         return samples
 
     def sample(self, p, x, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
+        self.refresh_model_wrap()
         steps = steps or p.steps
         timesteps = self.get_timesteps(p, steps)
 

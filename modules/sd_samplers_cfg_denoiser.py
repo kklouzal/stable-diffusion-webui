@@ -127,10 +127,12 @@ class CFGDenoiser(torch.nn.Module):
     def get_pred_x0(self, x_in, x_out, sigma):
         return x_out
 
-    def update_inner_model(self):
+    def reset_model_wrap(self):
         self.model_wrap = None
         self._empty_prompt_padding_cache = None
 
+    def update_inner_model(self):
+        self.reset_model_wrap()
         c, uc = self.p.get_conds()
         self.sampler.sampler_extra_args['cond'] = c
         self.sampler.sampler_extra_args['uncond'] = uc

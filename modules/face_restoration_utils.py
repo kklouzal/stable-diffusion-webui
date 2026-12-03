@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import logging
 import os
-from functools import cached_property
 from typing import TYPE_CHECKING, Callable
 
 import cv2
 import numpy as np
 import torch
 
-from modules import devices, face_restoration, shared
+from modules import cache, devices, face_restoration, shared
 
 if TYPE_CHECKING:
     from facexlib.utils.face_restoration_helper import FaceRestoreHelper
@@ -39,7 +38,7 @@ def rgb_tensor_to_bgr_image(tensor: torch.Tensor, *, min_max=(0.0, 1.0)) -> np.n
     return cv2.cvtColor(img_np, cv2.COLOR_BGR2RGB)
 
 
-def create_face_helper(device) -> FaceRestoreHelper:
+def create_face_helper(device, model_rootpath=None) -> FaceRestoreHelper:
     from facexlib.detection import retinaface
     from facexlib.utils.face_restoration_helper import FaceRestoreHelper
     if hasattr(retinaface, 'device'):
@@ -52,6 +51,7 @@ def create_face_helper(device) -> FaceRestoreHelper:
         save_ext='png',
         use_parse=True,
         device=device,
+        model_rootpath=model_rootpath,
     )
 
 
@@ -115,24 +115,56 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
     model_url: str
     model_download_name: str
 
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, *, helper_path=None):
         super().__init__()
         self.net = None
+        self._net_key = None
+        self._face_helper = None
+        self._face_helper_key = None
+        self._helper_path = helper_path
         self.model_path = model_path
         os.makedirs(model_path, exist_ok=True)
 
-    @cached_property
+    @property
     def face_helper(self) -> FaceRestoreHelper:
-        return create_face_helper(self.get_device())
+        # These are the checkpoints selected by FaceRestoreHelper's fixed RetinaFace/ParseNet options.
+        # Pass the same directory through facexlib's model_rootpath API.
+        root = self._helper_path or shared.cmd_opts.gfpgan_models_path
+        device = self.get_device()
+        paths = [os.path.join(root, name) for name in ("detection_Resnet50_Final.pth", "parsing_parsenet.pth")]
+        sources = tuple(map(cache.file_cache_key, paths))
+        key = (device, sources)
+        if self._face_helper is not None and self._face_helper_key == key:
+            return self._face_helper
+
+        helper = create_face_helper(device, root)
+        loaded_sources = tuple(map(cache.file_cache_key, paths))
+        if any(old[1] is not None and old != new for old, new in zip(sources, loaded_sources)):
+            raise RuntimeError("Face detector or parser checkpoint changed while loading")
+
+        self._face_helper = helper
+        # A cold helper can download its weights. Reuse only after a load whose sources were present throughout.
+        self._face_helper_key = key if all(source[1] is not None for source in sources) else None
+        return helper
 
     def send_model_to(self, device):
-        if self.net:
+        if self.net is not None:
             logger.debug("Sending %s to %s", self.net, device)
             self.net.to(device)
-        if self.face_helper:
+        if self._face_helper is not None:
             logger.debug("Sending face helper to %s", device)
-            self.face_helper.face_det.to(device)
-            self.face_helper.face_parse.to(device)
+            self._face_helper.face_det.to(device)
+            self._face_helper.face_parse.to(device)
+
+    def load_spandrel_net(self, path, architecture):
+        from modules import modelloader
+
+        key = cache.file_cache_key(path)
+        model = modelloader.load_spandrel_model(path, device=self.get_device(), expected_architecture=architecture).model
+        if key[1] is None or cache.file_cache_key(path) != key:
+            raise RuntimeError(f"Face restoration checkpoint changed while loading: {path}")
+        self._net_key = key
+        return model
 
     def get_device(self):
         raise NotImplementedError("get_device must be implemented by subclasses")
@@ -146,35 +178,26 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
         restore_face: Callable[[torch.Tensor], torch.Tensor],
     ) -> np.ndarray:
         # Fail the request: returning `np_image` would leave faces unrestored while infotext names this restorer.
-        if self.net is None:
+        if self.net is None or (self._net_key is not None and cache.file_cache_key(self._net_key[0]) != self._net_key):
             try:
                 self.net = self.load_net()
             except Exception as e:
                 raise RuntimeError(f"Unable to load {self.name()} face-restoration model: {e}") from e
 
+        failure = None
         try:
-            self.send_model_to(self.get_device())
-            return restore_with_face_helper(np_image, self.face_helper, restore_face, self.get_device())
+            helper = self.face_helper
+            device = self.get_device()
+            self.send_model_to(device)
+            return restore_with_face_helper(np_image, helper, restore_face, device)
+        except BaseException as error:
+            failure = error
+            raise
         finally:
             if shared.opts.face_restoration_unload:
-                self.send_model_to(devices.cpu)
-
-
-def patch_facexlib(dirname: str) -> None:
-    import facexlib.detection
-    import facexlib.parsing
-
-    det_facex_load_file_from_url = facexlib.detection.load_file_from_url
-    par_facex_load_file_from_url = facexlib.parsing.load_file_from_url
-
-    def update_kwargs(kwargs):
-        return dict(kwargs, save_dir=dirname, model_dir=None)
-
-    def facex_load_file_from_url(**kwargs):
-        return det_facex_load_file_from_url(**update_kwargs(kwargs))
-
-    def facex_load_file_from_url2(**kwargs):
-        return par_facex_load_file_from_url(**update_kwargs(kwargs))
-
-    facexlib.detection.load_file_from_url = facex_load_file_from_url
-    facexlib.parsing.load_file_from_url = facex_load_file_from_url2
+                try:
+                    self.send_model_to(devices.cpu)
+                except Exception as offload_error:
+                    if failure is None:
+                        raise
+                    failure.add_note(f"Offloading face restoration models also failed: {offload_error}")

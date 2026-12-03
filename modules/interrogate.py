@@ -10,7 +10,7 @@ import torch
 from torchvision import transforms
 from torchvision.transforms.functional import InterpolationMode
 
-from modules import devices, paths, shared, lowvram, modelloader, errors, torch_utils
+from modules import cache, devices, paths, shared, lowvram, modelloader, errors, torch_utils
 
 blip_image_eval_size = 384
 clip_model_name = 'ViT-L/14'
@@ -52,36 +52,36 @@ class InterrogateModels:
     running_on_cpu = None
 
     def __init__(self, content_dir):
-        self.loaded_categories = None
-        self.skip_categories = []
+        self._category_cache = None
         self.content_dir = content_dir
         self.running_on_cpu = devices.device_interrogate == torch.device("cpu")
 
     def categories(self):
         content_dir = Path(self.content_dir)
         if not content_dir.exists():
-            self.loaded_categories = None
+            self._category_cache = None
             download_default_clip_interrogate_categories(content_dir)
             if not content_dir.exists():
                 return []
 
-        skip_categories = shared.opts.interrogate_clip_skip_categories
-        if self.loaded_categories is not None and self.skip_categories == skip_categories:
-            return self.loaded_categories
+        skipped = frozenset(shared.opts.interrogate_clip_skip_categories)
+        entries = tuple(cache.file_cache_key(path) for path in content_dir.glob("*.txt") if path.stem not in skipped)
+        if self._category_cache is not None and self._category_cache[0] == entries:
+            return self._category_cache[1]
 
         categories = []
-        for filename in content_dir.glob("*.txt"):
+        for entry in entries:
+            filename = Path(entry[0])
             name = filename.stem
-            if name in skip_categories:
-                continue
             match = re_topn.search(name)
             topn = 1 if match is None else int(match.group(1))
             with filename.open(encoding="utf8") as file:
                 lines = [line.strip() for line in file]
+            if entry[1] is None or cache.file_cache_key(filename) != entry:
+                raise RuntimeError(f"Interrogation category changed while reading: {filename}")
             categories.append(Category(name=name, topn=topn, items=lines))
 
-        self.skip_categories = skip_categories
-        self.loaded_categories = categories
+        self._category_cache = (entries, categories)
         return categories
 
     def create_fake_fairscale(self):

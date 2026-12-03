@@ -122,9 +122,10 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         self.func = funcname if callable(funcname) else getattr(k_diffusion.sampling, self.funcname)
 
         self.model_wrap_cfg = CFGDenoiserKDiffusion(self)
-        self.model_wrap = self.model_wrap_cfg.inner_model
+        self.refresh_model_wrap()
 
     def get_sigmas(self, p, steps):
+        self.refresh_model_wrap()
         requested_steps = int(steps)
         discard_next_to_last_sigma = self.config is not None and self.config.options.get('discard_next_to_last_sigma', False)
         if opts.always_discard_next_to_last_sigma and not discard_next_to_last_sigma:

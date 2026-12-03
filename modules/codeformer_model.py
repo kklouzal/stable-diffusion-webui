@@ -34,11 +34,7 @@ class FaceRestorerCodeFormer(face_restoration_utils.CommonFaceRestoration):
             download_name=model_download_name,
             ext_filter=['.pth'],
         ):
-            return modelloader.load_spandrel_model(
-                model_path,
-                device=devices.device_codeformer,
-                expected_architecture='CodeFormer',
-            ).model
+            return self.load_spandrel_net(model_path, "CodeFormer")
         raise ValueError("No codeformer model found")
 
     def get_device(self):
