@@ -8,7 +8,8 @@ def test_options_write(base_url):
     assert response.status_code == 200
 
     key = "return_mask"
-    pre_value = response.json()[key]
+    # The API exposes stored settings; a fresh config omits this registered false default.
+    pre_value = response.json().get(key, False)
 
     try:
         assert requests.post(url_options, json={key: not pre_value}).status_code == 200
