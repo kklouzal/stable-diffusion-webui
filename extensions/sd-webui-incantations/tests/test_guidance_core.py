@@ -127,7 +127,6 @@ def install_a1111_stubs():
             return denoised
 
     sd_samplers_cfg_denoiser_mod.CFGDenoiser = CFGDenoiser
-    sd_samplers_cfg_denoiser_mod.STOCK_COMBINE_DENOISED = CFGDenoiser.combine_denoised
     sd_samplers_kdiffusion_mod = types.ModuleType("modules.sd_samplers_kdiffusion")
 
     class CFGDenoiserKDiffusion(CFGDenoiser):
@@ -833,66 +832,6 @@ class SANFCombinerTests(unittest.TestCase):
                 expected[i] += (self.x_out[cond_index] - self.pag_x_out[cond_index]) * (weight * 4.0)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
         self.assertEqual(generation_params, {})
-
-    def check_combiner_calls(self, combiner, pag, called, raises=None):
-        cfg_dict = {"pag_params": pag}
-        generation_params = {}
-        args = dict(original_func=combiner, cfg_dict=cfg_dict, generation_params=generation_params)
-        combine = self.cfg_combiner.combine_denoised_pass_conds_list
-        if raises is not None:
-            with self.assertRaisesRegex(RuntimeError, raises):
-                combine(self.x_out, self.conds_list, self.uncond, 6.0, **args)
-            out = None
-        else:
-            out = combine(self.x_out, self.conds_list, self.uncond, 6.0, **args)
-        timings = cfg_dict["openclaw_extension_timings"]
-        self.assertEqual(timings.get("combine_original", {}).get("calls", 0), int(called))
-        return out, generation_params
-
-    def test_valid_sanf_skips_stock_and_owned_thresholding_and_preserves_step(self):
-        dt = self.dt_combiner()
-        for combiner in (self.stock_combiner(), dt):
-            out, _ = self.check_combiner_calls(combiner, self.pag_params(True), called=False)
-            self.assertTrue(torch.equal(out, self.raw_sanf_oracle(self.x_out, 6.0)))
-
-        self.assertEqual(dt.__self__.main_class.step, dt.__self__.step)
-        self.assertEqual(dt.__self__.main_class.max_steps, dt.__self__.total_steps)
-
-    def test_sanf_keeps_original_without_an_applicable_pag_result(self):
-        variants = (dict(step=11), dict(pag_x_out=None), dict(pag_scale=0.0), dict(pag_active=False))
-        for attributes in variants:
-            for combiner in (self.stock_combiner(), self.dt_combiner()):
-                with self.subTest(attributes=tuple(attributes), combiner=combiner):
-                    pag = self.pag_params(True)
-                    vars(pag).update(attributes)
-                    out, generation_params = self.check_combiner_calls(combiner, pag, called=True)
-                    self.assertTrue(torch.equal(out, combiner(self.x_out, self.conds_list, self.uncond, 6.0)))
-                    self.assertEqual(generation_params, {})
-
-    def test_sanf_keeps_original_before_invalid_pag_shape_error(self):
-        pag = self.pag_params(True)
-        pag.pag_x_out = self.pag_x_out[:-1]
-        self.check_combiner_calls(self.dt_combiner(), pag, called=True, raises="expected the 3 cond rows")
-
-    def test_sanf_keeps_unknown_wrappers_and_nondefault_thresholding(self):
-        from functools import wraps
-
-        dt = self.dt_combiner()
-        calls = []
-
-        class OtherDenosier:
-            @wraps(dt.__func__)
-            def combine_denoised(_self, *args):
-                calls.append(True)
-                return dt(*args)
-
-        out, _ = self.check_combiner_calls(OtherDenosier().combine_denoised, self.pag_params(True), called=True)
-        self.assertTrue(torch.equal(out, self.raw_sanf_oracle(self.x_out, 6.0)))
-        self.assertEqual(calls, [True])
-
-        dt.__self__.main_class.threshold_percentile = 0.99
-        out, _ = self.check_combiner_calls(dt, self.pag_params(True), called=True)
-        self.assertTrue(torch.equal(out, self.raw_sanf_oracle(self.x_out, 6.0)))
 
     def test_ngms_cond_only_call(self):
         # NGMS skips the uncond pass: the cond rows stand in for uncond and the combiner runs at scale 1.

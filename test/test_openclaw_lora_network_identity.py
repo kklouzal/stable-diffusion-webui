@@ -1211,9 +1211,7 @@ def test_wanted_names_are_built_once_per_published_set(lora_networks, monkeypatc
 
     networks._set_loaded_networks([alpha, beta])
     assert built == ["alpha", "alpha", "alpha", "beta", "alpha", "beta"]
-    networks.loaded_networks[:] = [beta, alpha]  # same-length identity reorder is still observed
-    assert networks.network_wanted_names() == (signature(beta), signature(alpha))
-    networks.loaded_networks[:] = [beta]
+    networks.loaded_networks[:] = [beta]  # a direct list replacement is still observed
     assert networks.network_wanted_names() == (signature(beta),)
     networks._set_loaded_networks([])
     assert networks.network_wanted_names() == ()

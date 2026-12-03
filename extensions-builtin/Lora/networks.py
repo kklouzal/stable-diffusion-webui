@@ -20,7 +20,6 @@ import network_oft
 
 import torch
 from concurrent.futures import ThreadPoolExecutor
-from operator import is_
 from typing import Union
 
 from modules import cache, shared, devices, sd_models, errors, scripts, sd_hijack, torchao_model_cache, torchao_weight_quant, openclaw_cuda_graphs, openclaw_cache_epochs
@@ -1141,7 +1140,7 @@ def _wanted_names_state():
     """
     global _wanted_names_memo
     published = _wanted_names_memo[0]
-    if len(published) == len(loaded_networks) and all(map(is_, published, loaded_networks)):
+    if len(published) == len(loaded_networks) and all(held is net for held, net in zip(published, loaded_networks)):
         return _wanted_names_memo
     published = tuple(loaded_networks)
     names = tuple(network_loaded_weight_signature(x) for x in published)

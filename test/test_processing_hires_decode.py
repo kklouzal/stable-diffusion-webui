@@ -135,55 +135,11 @@ def test_replacement_decoded_images_are_validated_before_clipping(monkeypatch, i
 def test_every_generation_decode_uses_decoded_images_device():
     tree = ast.parse((Path(processing.__file__)).read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "decode_latent_batch"]
-    assert len(calls) == 2
-    assert all(len(call.args) == 2 for call in calls)
-    assert {ast.unparse(keyword) for call in calls for keyword in call.keywords} == {"prefer_batch_tensor=True"}
+    assert len(calls) == 3
+    assert all(len(call.args) == 2 and not call.keywords for call in calls)
     decode = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "decode_latent_batch")
     assert [ast.unparse(arg) for arg in decode.args.args] == ["model", "batch"]
-    assert [ast.unparse(arg) for arg in decode.args.kwonlyargs] == ["prefer_batch_tensor"]
     assert any(isinstance(node, ast.Call) and getattr(node.func, "id", None) == "decoded_images_device" for node in ast.walk(decode))
-
-
-@pytest.mark.parametrize("layout", ["nchw", "channels_last", "offset", "larger_storage"])
-def test_internal_decode_skips_the_stack_only_for_a_canonical_dense_batch(monkeypatch, layout):
-    batch = torch.arange(3 * 3 * 4 * 5, dtype=torch.bfloat16).reshape(3, 3, 4, 5)
-    if layout == "nchw":
-        decoded = batch[:2].clone()
-    elif layout == "channels_last":
-        decoded = batch[:2].contiguous(memory_format=torch.channels_last)
-    elif layout == "offset":
-        decoded = batch[1:]
-    else:
-        decoded = batch[:2]
-
-    monkeypatch.setattr(processing, "decoded_images_device", lambda: devices.cpu)
-    monkeypatch.setattr(processing, "decode_first_stage", lambda _model, _batch: decoded)
-    latent = torch.zeros(2, 4, 1, 1)
-
-    default_result = processing.decode_latent_batch(None, latent)
-    assert isinstance(default_result, processing.DecodedSamples)
-    expected = torch.stack(default_result)
-    actual = processing._decode_latent_batch_tensor(None, latent)
-    assert (actual is decoded) == (layout == "nchw")
-    assert torch.equal(actual, expected) and actual.stride() == expected.stride()
-
-
-def test_internal_decode_preserves_the_single_sample_oom_fallback(monkeypatch):
-    latent = torch.arange(2 * 4, dtype=torch.float32).reshape(2, 4, 1, 1)
-    calls = []
-
-    def decode(_model, batch):
-        calls.append(batch.shape[0])
-        if batch.shape[0] > 1:
-            raise torch.cuda.OutOfMemoryError("test batched decode")
-        return batch[:, :3] + 1
-
-    monkeypatch.setattr(processing, "decoded_images_device", lambda: devices.cpu)
-    monkeypatch.setattr(processing, "decode_first_stage", decode)
-    monkeypatch.setattr(devices, "torch_gc", lambda: None)
-
-    assert torch.equal(processing._decode_latent_batch_tensor(None, latent), latent[:, :3] + 1)
-    assert calls == [2, 1, 1]
 
 
 @pytest.mark.parametrize("kind", ["sdxl", "sdxl_inpaint", "inpaint"])

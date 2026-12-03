@@ -101,6 +101,30 @@ the container reads them:
 - Three third-party extensions stay host-installed and deploy-patched: MultiDiffusion, Ultimate Upscale and
   detail-daemon. See [EXTENSIONS.md](EXTENSIONS.md).
 
+## Generation performance audit on NGC 26.11
+
+Four stabilized complete-response timings per image and workload compared the deployed runtime with an exact
+work-elimination candidate. Both used the production CPU affinity, pinned package set and identical fixed seeds.
+The saved-workflow replay used neutral prompt text and a disposable server. All compared decoded pixels matched.
+
+| Workload | Deployed median | Candidate median |
+| --- | ---: | ---: |
+| Saved-settings 1280² img2img | 12.063 s | 12.505 s |
+| Plain 1024² txt2img | 4.285 s | 4.297 s |
+| Plain 1024² img2img with a fresh init encode | 4.631 s | 4.631 s |
+
+The candidate removed redundant LoRA identity-loop overhead, single-clause CFG gathers, unused img2img pixel
+preparation, a canonical VAE batch copy, and discarded CFG work during PAG SANF. Complete response times supported
+retaining the deployed implementation. A separate bit-exact GEGLU launch sweep showed shape-dependent native kernel
+gains of up to 4.8%. That small local gain remains unqualified at the whole-request level, so the deployed GEGLU
+launch parameters are retained.
+
+The corrected CUDA profiles show matrix multiplication, fused GEGLU, attention, convolution and large elementwise
+operations. The saved preset's separate PAG denoising pass accounted for about four seconds in the extension timing.
+Changing the guidance recipe or reducing steps requires a separate fixed-seed quality comparison. Raw samples,
+traces, exactness checks and rejected variants are recorded under
+`~/audit-artifacts/a1111-performance-20261202/`.
+
 ## Parked work
 
 - **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the

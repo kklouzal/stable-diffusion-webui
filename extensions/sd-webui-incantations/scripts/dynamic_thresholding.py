@@ -7,7 +7,6 @@
 ##################
 
 import logging
-import math
 
 from modules import headless_ui as gr
 import dynthres_core
@@ -184,61 +183,6 @@ class CustomCFGDenoiser(cfgdenoisekdiff):
 
         relative = dynthres_core.cfg_relative(x_out, conds_list, denoised_uncond)
         return self.main_class.dynthresh_from_relative(relative, denoised_uncond, cond_scale)
-
-# Identity checks keep attached wrappers and patched DynThresh methods on the normal path.
-_owned_relative_cfg = dynthres_core.cfg_relative
-_owned_abs_max = dynthres_core._abs_max
-_owned_thresholding = dynthres_core.DynThresh.dynthresh_from_relative
-_owned_scale = dynthres_core.DynThresh.interpret_scale
-_owned_stats_dtype = dynthres_core.DynThresh._stats_dtype
-_owned_safe_denominator = dynthres_core.DynThresh._safe_denominator
-
-
-def _prepare_sanf_replacement(denoiser):
-    """Keep Dynamic Thresholding's step bookkeeping when SANF discards its tensor result."""
-    if type(denoiser) is not CustomCFGDenoiser:
-        return False
-    dt = denoiser.main_class
-    if type(dt) is not dynthres_core.DynThresh:
-        return False
-    if (
-        dynthres_core.cfg_relative is not _owned_relative_cfg
-        or dynthres_core._abs_max is not _owned_abs_max
-        or getattr(dt.dynthresh_from_relative, "__func__", None) is not _owned_thresholding
-        or getattr(dt.interpret_scale, "__func__", None) is not _owned_scale
-        or dt._stats_dtype is not _owned_stats_dtype
-        or dt._safe_denominator is not _owned_safe_denominator
-    ):
-        return False
-    # The common constant-scale, full-percentile configuration has no extra
-    # quantile or scheduler preconditions. Other configurations keep their
-    # normal validation and execution.
-    if (
-        type(denoiser.step) is not int
-        or type(denoiser.total_steps) is not int
-        or dt.mimic_mode != "Constant"
-        or dt.cfg_mode != "Constant"
-        or not all(
-            type(value) is float and math.isfinite(value)
-            for value in (dt.mimic_scale, dt.mimic_scale_min, dt.cfg_scale_min, dt.threshold_percentile, dt.interpolate_phi)
-        )
-        or dt.threshold_percentile != 1.0
-        or not 0.0 <= dt.interpolate_phi <= 1.0
-        or type(dt.sep_feat_channels) is not bool
-        or dt.scaling_startpoint not in ("ZERO", "MEAN")
-        or dt.variability_measure not in ("STD", "AD")
-    ):
-        return False
-    dt.step = denoiser.step
-    dt.max_steps = denoiser.total_steps
-    return True
-
-
-# The function's identity in the capability prevents functools.wraps or similar
-# copying of attributes from making an external wrapper eligible.
-CustomCFGDenoiser.combine_denoised._openclaw_sanf_replacement = (
-    CustomCFGDenoiser.combine_denoised, _prepare_sanf_replacement,
-)
 
 ######################### XYZ Plot Script Support logic #########################
 
