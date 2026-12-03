@@ -205,7 +205,11 @@ class _RestoreFailure(RuntimeError):
     pass
 
 
-def _process_images_with_failing_restore(events, *, generation_fails, deactivation_fails):
+class _TokenResetFailure(RuntimeError):
+    pass
+
+
+def _process_images_with_failing_restore(events, *, generation_fails, deactivation_fails, token_reset_fails=False):
     def process_images_inner(processing):
         processing._active_extra_network_data = {"lora": ["example"]}
         if generation_fails:
@@ -221,12 +225,17 @@ def _process_images_with_failing_restore(events, *, generation_fails, deactivati
         events.append("restore-overrides")
         raise _RestoreFailure("restore failed")
 
+    def apply_token_merging(model, ratio):
+        if ratio == 0 and token_reset_fails:
+            events.append("reset-token-merging")
+            raise _TokenResetFailure("reset failed")
+
     return _load_process_images(
         store_processing_override_settings=lambda processing: {"stored": True},
         apply_processing_override_settings=lambda processing: None,
         restore_processing_override_settings=restore,
         process_images_inner=process_images_inner,
-        sd_models=SimpleNamespace(apply_token_merging=lambda model, ratio: None),
+        sd_models=SimpleNamespace(apply_token_merging=apply_token_merging),
         sd_samplers=SimpleNamespace(fix_p_invalid_sampler_and_scheduler=lambda processing: None),
         profiling=SimpleNamespace(Profiler=nullcontext),
         extra_networks=SimpleNamespace(deactivate=deactivate),
@@ -260,3 +269,20 @@ def test_a_failing_restore_after_a_clean_generation_is_raised_and_the_script_lif
         process_images(_processing(events))
 
     assert events == ["deactivate", "restore-overrides", ("end-generation", "previous-lifecycle")]
+
+
+@pytest.mark.parametrize("generation_fails", [False, True])
+def test_token_merging_reset_failure_still_restores_options_and_ends_lifecycle(generation_fails):
+    events = []
+    process_images = _process_images_with_failing_restore(events, generation_fails=generation_fails, deactivation_fails=False, token_reset_fails=True)
+
+    with pytest.raises(ValueError if generation_fails else _TokenResetFailure) as captured:
+        process_images(_processing(events))
+
+    expected_notes = ["restoring override settings after this failure also failed: _RestoreFailure: restore failed"]
+    if generation_fails:
+        expected_notes.insert(0, "resetting token merging after this failure also failed: _TokenResetFailure: reset failed")
+    assert captured.value.__notes__ == expected_notes
+    assert events.index("reset-token-merging") < events.index("restore-overrides")
+    assert events[-1] == ("end-generation", "previous-lifecycle")
+    assert "persist" not in events

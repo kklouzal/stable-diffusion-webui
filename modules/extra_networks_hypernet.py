@@ -23,6 +23,3 @@ class ExtraNetworkHypernet(extra_networks.ExtraNetwork):
             multipliers.append(float(params.items[1]) if len(params.items) > 1 else 1.0)
 
         hypernetwork.load_hypernetworks(names, multipliers)
-
-    def deactivate(self, p):
-        pass

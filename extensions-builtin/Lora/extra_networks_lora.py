@@ -9,6 +9,9 @@ class FatalLoraPreparationError(RuntimeError):
 
 
 class ExtraNetworkLora(extra_networks.ExtraNetwork):
+    # The no-op deactivation retains the published state between requests.
+    # Every activation reconciles the incoming networks, including an empty list.
+
     def __init__(self):
         super().__init__('lora')
 
@@ -83,9 +86,3 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
 
             if p.lora_hashes:
                 p.extra_generation_params["Lora hashes"] = ', '.join(f'{k}: {v}' for k, v in p.lora_hashes.items())
-
-    def deactivate(self, p):
-        # Retain the physically published state across requests. The next activation
-        # always calls load_networks, including for an empty desired state, so real
-        # semantic changes and clear still reconcile before sampling.
-        pass

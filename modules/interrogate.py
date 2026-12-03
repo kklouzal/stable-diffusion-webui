@@ -1,11 +1,11 @@
 import os
 import sys
+import tempfile
 from collections import namedtuple
 from pathlib import Path
 import re
 
 import torch
-import torch.hub
 
 from torchvision import transforms
 from torchvision.transforms.functional import InterpolationMode
@@ -26,20 +26,22 @@ def category_types():
 def download_default_clip_interrogate_categories(content_dir):
     print("Downloading CLIP categories...")
 
-    tmpdir = f"{content_dir}_tmp"
-    category_types = ["artists", "flavors", "mediums", "movements"]
+    content_dir = Path(content_dir)
+    categories = ("artists", "flavors", "mediums", "movements")
 
     try:
-        os.makedirs(tmpdir, exist_ok=True)
-        for category_type in category_types:
-            torch.hub.download_url_to_file(f"https://raw.githubusercontent.com/pharmapsychotic/clip-interrogator/main/clip_interrogator/data/{category_type}.txt", os.path.join(tmpdir, f"{category_type}.txt"))
-        os.rename(tmpdir, content_dir)
-
+        content_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=content_dir.parent, prefix=f".{content_dir.name}-") as staging:
+            for category in categories:
+                filename = f"{category}.txt"
+                modelloader.load_file_from_url(
+                    f"https://raw.githubusercontent.com/pharmapsychotic/clip-interrogator/main/clip_interrogator/data/{filename}",
+                    model_dir=staging,
+                    file_name=filename,
+                )
+            Path(staging).rename(content_dir)
     except Exception as e:
         errors.display(e, "downloading default CLIP interrogate categories")
-    finally:
-        if os.path.exists(tmpdir):
-            os.removedirs(tmpdir)
 
 
 class InterrogateModels:
@@ -66,15 +68,13 @@ class InterrogateModels:
 
         if os.path.exists(self.content_dir):
             self.skip_categories = shared.opts.interrogate_clip_skip_categories
-            category_types = []
             for filename in Path(self.content_dir).glob('*.txt'):
-                category_types.append(filename.stem)
                 if filename.stem in self.skip_categories:
                     continue
                 m = re_topn.search(filename.stem)
                 topn = 1 if m is None else int(m.group(1))
                 with open(filename, "r", encoding="utf8") as file:
-                    lines = [x.strip() for x in file.readlines()]
+                    lines = [line.strip() for line in file]
 
                 self.loaded_categories.append(Category(name=filename.stem, topn=topn, items=lines))
 

@@ -1267,7 +1267,7 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, checkpoint_
             'alphas_cumprod': None,
             # float32_text_encoder_names: the text encoders load as float32; where a low-precision storage covers
             # them, load_model_weights then casts them to devices.dtype (the same single rounding of the source).
-            **{name: torch.float32 for name in FLOAT32_TEXT_ENCODER_MODULES},
+            **dict.fromkeys(FLOAT32_TEXT_ENCODER_MODULES, torch.float32),
             '': devices.dtype,
         }
 

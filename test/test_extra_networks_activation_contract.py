@@ -6,11 +6,12 @@ from modules import extra_networks
 
 
 class RecordingNetwork(extra_networks.ExtraNetwork):
-    def __init__(self, name, events, error=None, reset_error=None):
+    def __init__(self, name, events, error=None, reset_error=None, deactivation_error=None):
         super().__init__(name)
         self.events = events
         self.error = error
         self.reset_error = reset_error
+        self.deactivation_error = deactivation_error
 
     def activate(self, p, params_list):
         self.events.append((self.name, [params.items for params in params_list]))
@@ -21,6 +22,8 @@ class RecordingNetwork(extra_networks.ExtraNetwork):
 
     def deactivate(self, p):
         self.events.append((self.name, "deactivate"))
+        if self.deactivation_error is not None:
+            raise self.deactivation_error
 
 
 class FatalLoraPreparationError(RuntimeError):
@@ -79,3 +82,25 @@ def test_failing_reset_of_an_unmentioned_network_fails_the_request(registry):
         extra_networks.activate(SimpleNamespace(scripts=None), data)
 
     assert events == [("lora", [["detail", "0.5"]]), ("hypernet", [])]
+
+
+@pytest.mark.parametrize("another_failure", [False, True])
+def test_deactivation_errors_fail_the_request_after_all_callbacks(registry, another_failure):
+    events = []
+    active_error = ValueError("failed to remove activation")
+    inactive_error = RuntimeError("failed to clear retained state")
+    extra_networks.register_extra_network(RecordingNetwork("hypernet", events, deactivation_error=inactive_error if another_failure else None))
+    extra_networks.register_extra_network(RecordingNetwork("lora", events, deactivation_error=active_error))
+    extra_networks.register_extra_network(extra_networks.ExtraNetwork("no_cleanup"))
+    _, data = extra_networks.parse_prompt("a cat <lora:detail:0.5>")
+
+    with pytest.raises(ExceptionGroup if another_failure else ValueError) as captured:
+        extra_networks.deactivate(SimpleNamespace(), data)
+
+    assert events == [("lora", "deactivate"), ("hypernet", "deactivate")]
+    assert active_error.__notes__ == ["deactivating extra network lora"]
+    if another_failure:
+        assert captured.value.exceptions == (active_error, inactive_error)
+        assert inactive_error.__notes__ == ["deactivating unmentioned extra network hypernet"]
+    else:
+        assert captured.value is active_error

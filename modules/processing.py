@@ -1179,17 +1179,23 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
                 raise
             finally:
                 p._active_extra_network_data = None
-                sd_models.apply_token_merging(p.sd_model, 0)
-
-                # restore opts to original state
                 try:
-                    if p.override_settings_restore_afterwards and stored_opts is not None:
-                        restore_processing_override_settings(stored_opts)
-                except Exception as restore_failure:
+                    sd_models.apply_token_merging(p.sd_model, 0)
+                except Exception as reset_failure:
                     if failure is None:
+                        failure = reset_failure
                         raise
-                    errors.display(restore_failure, "restoring override settings after a failed generation")
-                    failure.add_note(f"restoring override settings after this failure also failed: {type(restore_failure).__name__}: {restore_failure}")
+                    errors.display(reset_failure, "resetting token merging after a failed generation")
+                    failure.add_note(f"resetting token merging after this failure also failed: {type(reset_failure).__name__}: {reset_failure}")
+                finally:
+                    try:
+                        if p.override_settings_restore_afterwards and stored_opts is not None:
+                            restore_processing_override_settings(stored_opts)
+                    except Exception as restore_failure:
+                        if failure is None:
+                            raise
+                        errors.display(restore_failure, "restoring override settings after a failed generation")
+                        failure.add_note(f"restoring override settings after this failure also failed: {type(restore_failure).__name__}: {restore_failure}")
         finally:
             if script_runner is not None:
                 script_runner.end_generation(p, previous_script_lifecycle)
@@ -1254,6 +1260,11 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
     infotexts = []
     output_images = []
+
+    def append_output_image(output_image, text):
+        infotexts.append(text)
+        output_images.append(output_image)
+
     # Generation is pure inference; inference_mode avoids autograd view/version-counter overhead.
     with torch.inference_mode(), p.sd_model.ema_scope():
         with devices.autocast():
@@ -1429,11 +1440,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 if save_samples:
                     images.save_image(image, p.outpath_samples, "", p.seeds[i], p.prompts[i], opts.samples_format, info=text, p=p)
 
-                def append_output_image(output_image):
-                    infotexts.append(text)
-                    output_images.append(output_image)
-
-                append_output_image(image)
+                append_output_image(image, text)
                 if opts.enable_pnginfo:
                     image.info["parameters"] = text
 
@@ -1443,14 +1450,14 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
                         if save_samples and opts.save_mask:
                             images.save_image(image_mask, p.outpath_samples, "", p.seeds[i], p.prompts[i], opts.samples_format, info=text, p=p, suffix="-mask")
                         if opts.return_mask:
-                            append_output_image(image_mask)
+                            append_output_image(image_mask, text)
 
                     if opts.return_mask_composite or opts.save_mask_composite:
                         image_mask_composite = Image.composite(original_denoised_image.convert('RGBA').convert('RGBa'), Image.new('RGBa', image.size), images.resize_image(2, mask_for_overlay, image.width, image.height).convert('L')).convert('RGBA')
                         if save_samples and opts.save_mask_composite:
                             images.save_image(image_mask_composite, p.outpath_samples, "", p.seeds[i], p.prompts[i], opts.samples_format, info=text, p=p, suffix="-mask-composite")
                         if opts.return_mask_composite:
-                            append_output_image(image_mask_composite)
+                            append_output_image(image_mask_composite, text)
 
             del x_samples_ddim
 

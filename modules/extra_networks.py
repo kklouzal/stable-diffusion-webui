@@ -80,11 +80,8 @@ class ExtraNetwork:
         raise NotImplementedError
 
     def deactivate(self, p):
-        """
-        Called at the end of processing for housekeeping. No need to do anything here.
-        """
-
-        raise NotImplementedError
+        """Optional per-request housekeeping hook."""
+        pass
 
 
 def lookup_extra_networks(extra_network_data):
@@ -149,25 +146,32 @@ def activate(p, extra_network_data):
 
 
 def deactivate(p, extra_network_data):
-    """call deactivate for extra networks in extra_network_data in specified order, then call
-    deactivate for all remaining registered networks"""
+    """Run cleanup for named networks first, then all other registered networks.
 
+    Complete the other callbacks when one raises so a failed request cannot leave their cleanup unattempted.
+    """
     data = lookup_extra_networks(extra_network_data)
-
+    failures = []
     for extra_network in data:
         try:
             extra_network.deactivate(p)
         except Exception as e:
-            errors.display(e, f"deactivating extra network {extra_network.name}")
+            e.add_note(f"deactivating extra network {extra_network.name}")
+            failures.append(e)
 
     for extra_network_name, extra_network in extra_network_registry.items():
         if extra_network in data:
             continue
-
         try:
             extra_network.deactivate(p)
         except Exception as e:
-            errors.display(e, f"deactivating unmentioned extra network {extra_network_name}")
+            e.add_note(f"deactivating unmentioned extra network {extra_network_name}")
+            failures.append(e)
+
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise ExceptionGroup("extra network deactivation failed", failures)
 
 
 re_extra_net = re.compile(r"<(\w+):([^>]+)>")

@@ -1,0 +1,36 @@
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize("download_fails", [False, True])
+def test_interrogate_categories_publish_as_one_directory(tmp_path, monkeypatch, download_fails):
+    from modules import interrogate
+
+    destination = tmp_path / "categories"
+    errors = []
+    failure = OSError("download interrupted")
+
+    def download(url, *, model_dir, file_name):
+        assert not destination.exists()
+        if download_fails and file_name == "flavors.txt":
+            (Path(model_dir) / f"{file_name}.tmp").write_text("partial")
+            raise failure
+        path = Path(model_dir) / file_name
+        path.write_text(f"{path.stem}\n")
+        return str(path)
+
+    monkeypatch.setattr(interrogate.modelloader, "load_file_from_url", download)
+    monkeypatch.setattr(interrogate.errors, "display", lambda error, context: errors.append(error))
+
+    interrogate.download_default_clip_interrogate_categories(destination)
+
+    if download_fails:
+        assert errors == [failure]
+        assert list(tmp_path.iterdir()) == []
+    else:
+        assert errors == []
+        assert list(tmp_path.iterdir()) == [destination]
+        assert {path.stem: path.read_text().strip() for path in destination.iterdir()} == {
+            category: category for category in ("artists", "flavors", "mediums", "movements")
+        }
