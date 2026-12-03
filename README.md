@@ -18,6 +18,42 @@ systemd unit. If that unit is not installed, set `BUILD_CGROUP_PARENT=`.
 The build context is an allowlist ([.dockerignore](.dockerignore)): only the runtime source goes into the image. Tests,
 docs, `gb10/` and the owned extensions under `extensions/` do not.
 
+## Refresh the NGC base and application dependencies
+
+1. Check the [NVIDIA PyTorch release notes](https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/index.html)
+   and the NGC image manifest for the newest release with a Linux arm64 image. Verify CUDA initialization and a GPU
+   operation on the GB10 with the installed host driver before deploying it.
+2. Build under a new local tag with the selected `BASE_IMAGE`. The script pulls the selected base and pins its registry
+   digest in the build. A new base digest reruns dependency resolution. For a package-only refresh on the same digest,
+   ensure the dependency-resolution layer runs again, since a cached build can reuse its prior wheel set.
+3. Check `BUILD_MANIFEST.txt` and `PROTECTED_PACKAGES.json` in `/opt/stable-diffusion-webui` in the candidate. The build
+   keeps the new base's inherited packages at their exact versions. It resolves compatible A1111 dependencies and the
+   reviewed stock wheels in [docker/base-released-packages.txt](docker/base-released-packages.txt). Their NGC versions
+   are minimums. The wheel install uses `--no-deps`, and the build fails on unexpected changes to protected packages or
+   violated constraints. See the [dependency policy](docs/gb10/README.md#python-dependency-posture) for the MSLK build
+   and resolver details.
+4. Deploy the candidate tag with `gb10/run.sh`. The script uses the existing host-mounted data, checks API readiness and
+   runs the smoke test. If cutover fails, it restores the previous container. Keep a separate tag for the previous
+   image, and promote the candidate to `latest` after verification. When adopting the base as the build default,
+   update both `Dockerfile` and `gb10/build.sh`.
+
+```bash
+base=nvcr.io/nvidia/pytorch:YY.MM-py3
+candidate=local/gb10-a1111:refresh-$(date -u +%Y%m%dT%H%M%SZ)
+rollback="${candidate}-previous"
+
+previous_image=$(sudo docker inspect --format '{{.Image}}' gb10-a1111-latest)
+sudo docker tag "$previous_image" "$rollback"
+BASE_IMAGE="$base" IMAGE_TAG="$candidate" gb10/build.sh
+# Review the build reports and confirm GB10 GPU compatibility before cutover.
+IMAGE_TAG="$candidate" gb10/run.sh
+# After verifying the deployment:
+sudo docker tag "$candidate" local/gb10-a1111:latest
+```
+
+Run each command after the preceding step succeeds. See the [launch runbook](docs/gb10/launch/README.md)
+for preflight, warm-up, smoke-test and rollback details.
+
 ## Deploy
 
 ```bash
