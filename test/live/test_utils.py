@@ -7,15 +7,16 @@ def test_options_write(base_url):
     response = requests.get(url_options)
     assert response.status_code == 200
 
-    pre_value = response.json()["send_seed"]
+    key = "return_mask"
+    pre_value = response.json()[key]
 
-    assert requests.post(url_options, json={'send_seed': (not pre_value)}).status_code == 200
-
-    response = requests.get(url_options)
-    assert response.status_code == 200
-    assert response.json()['send_seed'] == (not pre_value)
-
-    requests.post(url_options, json={"send_seed": pre_value})
+    try:
+        assert requests.post(url_options, json={key: not pre_value}).status_code == 200
+        response = requests.get(url_options)
+        assert response.status_code == 200
+        assert response.json()[key] is (not pre_value)
+    finally:
+        requests.post(url_options, json={key: pre_value}).raise_for_status()
 
 
 @pytest.mark.parametrize("url", [

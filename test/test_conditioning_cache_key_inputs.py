@@ -19,7 +19,7 @@ def p(monkeypatch):
     monkeypatch.setattr(StableDiffusionProcessing, "active_lora_cond_signature", lambda self: ())
     monkeypatch.setattr(processing.devices, "autocast", contextlib.nullcontext)
     for name, value in {"use_old_scheduling": False, "sdxl_refiner_low_aesthetic_score": 2.5, "sdxl_refiner_high_aesthetic_score": 6.0}.items():
-        monkeypatch.setattr(processing.opts, name, value, raising=False)
+        monkeypatch.setitem(processing.opts.data, name, value)
     p = StableDiffusionProcessingTxt2Img.__new__(StableDiffusionProcessingTxt2Img)
     p.__dict__.update(width=1024, height=1024, extra_generation_params={})
     return p
@@ -51,7 +51,7 @@ def test_key_covers_negative_flag_and_refiner_aesthetic_scores(p, monkeypatch):
     base = p.cached_params("uc", negative, 20, None)
 
     assert p.cached_params("uc", prompts, 20, None) != base
-    monkeypatch.setattr(processing.opts, "sdxl_refiner_low_aesthetic_score", 3.0, raising=False)
+    monkeypatch.setitem(processing.opts.data, "sdxl_refiner_low_aesthetic_score", 3.0)
     changed = p.cached_params("uc", negative, 20, None)
     assert changed != base
 
@@ -133,7 +133,7 @@ def test_key_ignores_extra_network_tags_it_covers_otherwise(p):
 def test_key_covers_the_bundled_embedding_infotext_option(p, monkeypatch):
     # A LoRA-bundled embedding writes "TI hashes" only while lora_bundled_ti_to_infotext is on, and hits replay it.
     prompts = prompt_parser.SdConditioning(["a"], width=1024, height=1024)
-    monkeypatch.setattr(processing.opts, "lora_bundled_ti_to_infotext", True, raising=False)
+    monkeypatch.setitem(processing.opts.data, "lora_bundled_ti_to_infotext", True)
     on = p.cached_params("c", prompts, 20, None)
-    monkeypatch.setattr(processing.opts, "lora_bundled_ti_to_infotext", False, raising=False)
+    monkeypatch.setitem(processing.opts.data, "lora_bundled_ti_to_infotext", False)
     assert p.cached_params("c", prompts, 20, None) != on

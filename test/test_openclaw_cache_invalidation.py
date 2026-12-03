@@ -24,10 +24,10 @@ def _init_cache_key_processing(monkeypatch, checkpoint_hash="abcd", checkpoint_s
     monkeypatch.setattr(processing.shared, "sd_model", sd_model, raising=False)
     monkeypatch.setattr(processing.sd_vae, "get_loaded_vae_name", lambda: "vae", raising=False)
     monkeypatch.setattr(processing.sd_vae, "get_loaded_vae_hash", lambda: vae_hash, raising=False)
-    monkeypatch.setattr(processing.opts, "persistent_img2img_init_cache", True, raising=False)
-    monkeypatch.setattr(processing.opts, "sd_vae_encode_method", "Full", raising=False)
-    monkeypatch.setattr(processing.opts, "inpainting_mask_weight", 1.0, raising=False)
-    monkeypatch.setattr(processing.opts, "img2img_background_color", "#ffffff", raising=False)
+    monkeypatch.setitem(processing.opts.data, "persistent_img2img_init_cache", True)
+    monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", "Full")
+    monkeypatch.setitem(processing.opts.data, "inpainting_mask_weight", 1.0)
+    monkeypatch.setitem(processing.opts.data, "img2img_background_color", "#ffffff")
 
     p = StableDiffusionProcessingImg2Img.__new__(StableDiffusionProcessingImg2Img)
     p.init_images = [object()]
@@ -74,7 +74,7 @@ def test_img2img_init_cache_key_changes_when_checkpoint_or_vae_reloads_under_the
 
 
 def test_img2img_init_cache_bypasses_masked_requests(monkeypatch):
-    monkeypatch.setattr(processing.opts, "persistent_img2img_init_cache", True, raising=False)
+    monkeypatch.setitem(processing.opts.data, "persistent_img2img_init_cache", True)
 
     p = StableDiffusionProcessingImg2Img.__new__(StableDiffusionProcessingImg2Img)
     p.init_images = [object()]
@@ -256,7 +256,7 @@ def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkey
     )
     loaded = []
 
-    monkeypatch.setattr(sd_vae.shared.opts, "sd_vae_checkpoint_cache", 1, raising=False)
+    monkeypatch.setitem(sd_vae.shared.opts.data, "sd_vae_checkpoint_cache", 1)
     monkeypatch.setattr(sd_vae.shared, "weight_load_location", "cpu", raising=False)
     monkeypatch.setattr(sd_vae, "_load_vae_dict", lambda _model, vae_dict: loaded.append(dict(vae_dict)))
 

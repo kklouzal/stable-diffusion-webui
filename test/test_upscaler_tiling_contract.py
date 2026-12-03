@@ -18,7 +18,7 @@ def test_split_grid_clamps_overlap_larger_than_tile():
 
 
 def test_tiled_upscale_2_clamps_overlap_larger_than_tile(monkeypatch):
-    monkeypatch.setattr(upscaler_utils.shared.opts, "enable_upscale_progressbar", False)
+    monkeypatch.setitem(upscaler_utils.shared.opts.data, "enable_upscale_progressbar", False)
     monkeypatch.setattr(upscaler_utils.shared.state, "interrupted", False)
     monkeypatch.setattr(upscaler_utils.shared.state, "skipped", False)
     img = torch.arange(3 * 32 * 32, dtype=torch.float32).reshape(1, 3, 32, 32)

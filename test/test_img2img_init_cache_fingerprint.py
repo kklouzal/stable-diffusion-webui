@@ -84,7 +84,7 @@ def harness(monkeypatch):
         "save_init_img": False, "sd_vae_encode_method": "Full", "img2img_background_color": "#ffffff",
         "inpainting_mask_weight": 1.0,
     }.items():
-        monkeypatch.setattr(processing.opts, name, value, raising=False)
+        monkeypatch.setitem(processing.opts.data, name, value)
     monkeypatch.setattr(StableDiffusionProcessing, "cached_img2img_init", [None, None])
     monkeypatch.setattr(StableDiffusionProcessing, "cached_img2img_init_stats", processing._cache_stats(last_hit=False, cached=False, bypass_reason=None))
 
@@ -145,7 +145,7 @@ def test_raw_key_distinguishes_palette_and_resize_inputs(harness):
 
 
 def test_upscaler_resize_keys_on_prepared_image(harness, monkeypatch):
-    monkeypatch.setattr(processing.opts, "upscaler_for_img2img", "Some upscaler", raising=False)
+    monkeypatch.setitem(processing.opts.data, "upscaler_for_img2img", "Some upscaler")
     raw = _random_image("RGB", (64, 48), 5)  # target size: resize_image never invokes the upscaler
 
     harness.make([raw])
@@ -156,7 +156,7 @@ def test_upscaler_resize_keys_on_prepared_image(harness, monkeypatch):
 
 
 def test_color_corrections_are_computed_on_miss_and_restored_on_hit(harness, monkeypatch):
-    monkeypatch.setattr(processing.opts, "img2img_color_correction", True, raising=False)
+    monkeypatch.setitem(processing.opts.data, "img2img_color_correction", True)
     raw = _random_image("RGBA", (40, 56), 6)
 
     first = harness.make([raw], batch_size=3)
@@ -173,7 +173,7 @@ def test_color_corrections_are_computed_on_miss_and_restored_on_hit(harness, mon
 def test_caller_color_corrections_are_neither_cached_nor_replaced(harness, monkeypatch):
     # Loopback presets p.color_corrections; the option alone does not compute any then. Neither request may see the
     # other's corrections through the init cache.
-    monkeypatch.setattr(processing.opts, "img2img_color_correction", True, raising=False)
+    monkeypatch.setitem(processing.opts.data, "img2img_color_correction", True)
     raw = _random_image("RGB", (64, 48), 10)
     preset = [processing.setup_color_correction(_random_image("RGB", (64, 48), 11))]
 
@@ -183,7 +183,7 @@ def test_caller_color_corrections_are_neither_cached_nor_replaced(harness, monke
     first = harness.make([raw], color_corrections=preset)
     assert same(first.color_corrections, preset)
 
-    monkeypatch.setattr(processing.opts, "img2img_color_correction", False, raising=False)
+    monkeypatch.setitem(processing.opts.data, "img2img_color_correction", False)
     second = harness.make([raw.copy()])  # same key: the option is off and nothing is computed either way
     assert second.openclaw_img2img_init_cache_stats["last_hit"] is True
     assert second.color_corrections is None
@@ -233,7 +233,7 @@ def test_vae_execution_state_is_part_of_the_init_cache_key(harness, monkeypatch,
     raw = _random_image("RGB", (64, 48), 14)
     harness.make([raw])
     if change == "upcast_attn":
-        monkeypatch.setattr(processing.opts, "upcast_attn", not processing.opts.upcast_attn, raising=False)
+        monkeypatch.setitem(processing.opts.data, "upcast_attn", not processing.opts.upcast_attn)
     elif change == "sdpa_backend":
         monkeypatch.setattr(sd_hijack_optimizations, "active_sdpa_backend", lambda: "another-backend")
     elif change == "attn_block_forward":  # sd_hijack installs the cross-attention optimization's forward on the class

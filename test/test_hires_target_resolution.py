@@ -16,7 +16,7 @@ def _target(width, height, hr_scale):
 
 
 def test_hires_scale_target_is_the_exact_floor(monkeypatch):
-    monkeypatch.setattr(shared.opts, "use_old_hires_fix_width_height", False, raising=False)
+    monkeypatch.setitem(shared.opts.data, "use_old_hires_fix_width_height", False)
     mismatches = []
     # Oracle: floor(size * scale) in exact rational arithmetic on the decimal scale (UI slider: 1..4 in 0.05 steps).
     for size in range(64, 2049, 8):

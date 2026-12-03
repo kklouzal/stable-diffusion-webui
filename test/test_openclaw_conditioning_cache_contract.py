@@ -50,7 +50,7 @@ def processing(initialize, monkeypatch):
     monkeypatch.setattr(processing_module.shared, "sd_model", SimpleNamespace(sd_checkpoint_info="checkpoint"), raising=False)
     monkeypatch.setattr(processing_module.devices, "autocast", contextlib.nullcontext)
     for name, value in {"use_old_scheduling": False, "sdxl_refiner_low_aesthetic_score": 2.5, "sdxl_refiner_high_aesthetic_score": 6.0}.items():
-        monkeypatch.setattr(processing_module.opts, name, value, raising=False)
+        monkeypatch.setitem(processing_module.opts.data, name, value)
     for cls, slots in ((processing_module.StableDiffusionProcessing, ("cached_c", "cached_uc")), (processing_module.StableDiffusionProcessingTxt2Img, ("cached_hr_c", "cached_hr_uc"))):
         for slot in slots:
             monkeypatch.setattr(cls, slot, [None, None])

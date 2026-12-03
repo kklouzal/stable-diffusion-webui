@@ -25,7 +25,7 @@ def state(monkeypatch):
 
     monkeypatch.setattr(modules.sd_samplers, "sample_to_image", sample_to_image)
     for name, value in {"live_previews_enable": True, "show_progress_every_n_steps": 2, "show_progress_grid": False, "live_previews_image_format": "png"}.items():
-        monkeypatch.setattr(shared.opts, name, value, raising=False)
+        monkeypatch.setitem(shared.opts.data, name, value)
     monkeypatch.setattr(shared, "parallel_processing_allowed", True)
     monkeypatch.setattr(shared_state.devices, "torch_gc", lambda: None)
     state = shared_state.State()
@@ -62,7 +62,7 @@ def test_previews_are_decoded_on_the_storing_thread_only_when_requested(state):
 
 @pytest.mark.parametrize("setting", [("live_previews_enable", False), ("show_progress_every_n_steps", -1)])
 def test_disabled_previews_are_not_decoded(state, monkeypatch, setting):
-    monkeypatch.setattr(shared.opts, *setting, raising=False)
+    monkeypatch.setitem(shared.opts.data, *setting)
     state.request_current_image()
     _step(state, 10, "l10")
     assert state.decoded == []

@@ -268,6 +268,7 @@ class Harness:
             "modules.shared": self.shared,
             "modules.script_callbacks": self.script_callbacks,
             "modules.sd_unet_row_memo": self.row_memo,
+            "modules.sd_sampler_step": load_source("modules.sd_sampler_step", "modules/sd_sampler_step.py"),
             "modules.processing": stub("modules.processing", StableDiffusionProcessing=type("StableDiffusionProcessing", (), {})),
         }
         self.modules["modules.devices"] = stub(

@@ -276,7 +276,7 @@ def test_merged_lora_is_applied_before_the_kernel_and_functional_lora_falls_back
         module.bias = torch.nn.Parameter(module.bias.detach() + 1, requires_grad=False)
 
     monkeypatch.setattr(networks, "network_apply_weights", apply_weights)
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", False, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", False)
     norm = _bf16_cl(sgm_util.normalization(64))
     x = _input((2, 64, 8, 12))
     nhwc.set_scopes("all")
@@ -286,7 +286,7 @@ def test_merged_lora_is_applied_before_the_kernel_and_functional_lora_falls_back
         assert torch.equal(y, F.group_norm(x, 32, norm.weight, norm.bias, norm.eps))
 
         functional = []
-        monkeypatch.setattr(networks.shared.opts, "lora_functional", True)
+        monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
         monkeypatch.setattr(networks, "network_forward", lambda module, input, original: functional.append(module) or original(module, input))
         assert nhwc.group_norm(norm, x) is None and len(kernel) == 1 and applied == [norm]
         networks.network_GroupNorm_forward(norm, x)
@@ -302,7 +302,7 @@ def test_network_group_norm_forward_keeps_both_paths(lora_networks, monkeypatch)
     monkeypatch.setattr(networks, "network_forward", lambda module, input, original: calls.append("functional") or original(module, input))
     norm, x = torch.nn.GroupNorm(2, 4), torch.randn(1, 4, 2, 2)
     for functional, expected in ((False, ["apply", "original"]), (True, ["functional", "original"])):
-        monkeypatch.setattr(networks.shared.opts, "lora_functional", functional, raising=False)
+        monkeypatch.setitem(networks.shared.opts.data, "lora_functional", functional)
         calls.clear()
         assert networks.network_GroupNorm_forward(norm, x) is x
         assert calls == expected

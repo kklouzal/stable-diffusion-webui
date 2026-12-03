@@ -10,7 +10,7 @@ from modules import images  # noqa: E402
 
 @pytest.fixture
 def images_module(monkeypatch):
-    monkeypatch.setattr(images.opts, "upscaler_for_img2img", "None")  # plain LANCZOS resizes, no upscaler model
+    monkeypatch.setitem(images.opts.data, "upscaler_for_img2img", "None")  # plain LANCZOS resizes, no upscaler model
     return images
 
 

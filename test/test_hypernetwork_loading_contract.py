@@ -14,7 +14,7 @@ def hypernets(initialize, tmp_path, monkeypatch):
     (tmp_path / "broken.pt").write_bytes(b"not a hypernetwork")
     monkeypatch.setattr(shared, "hypernetworks", {"net": str(path), "broken": str(tmp_path / "broken.pt")}, raising=False)
     monkeypatch.setattr(shared, "loaded_hypernetworks", [], raising=False)
-    monkeypatch.setattr(shared.opts, "print_hypernet_extra", False, raising=False)
+    monkeypatch.setitem(shared.opts.data, "print_hypernet_extra", False)
     return hypernetwork, shared
 
 

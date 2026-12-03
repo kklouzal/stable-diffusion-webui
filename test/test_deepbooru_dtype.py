@@ -25,7 +25,7 @@ def test_tag_multi_accepts_bfloat16_model_output(monkeypatch):
     monkeypatch.setattr(devices, "autocast", contextlib.nullcontext)
     for key, value in {"interrogate_deepbooru_score_threshold": 0.5, "deepbooru_use_spaces": True, "deepbooru_escape": False,
                        "deepbooru_sort_alpha": False, "interrogate_return_ranks": True, "deepbooru_filter_tags": ""}.items():
-        monkeypatch.setattr(shared.opts, key, value, raising=False)
+        monkeypatch.setitem(shared.opts.data, key, value)
     tagger = deepbooru.DeepDanbooru()
     tagger.model = FakeDeepDanbooru()
 

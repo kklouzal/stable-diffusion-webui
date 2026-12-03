@@ -19,7 +19,7 @@ def _p(steps, strength):
 
 
 def test_fixed_steps_schedule_length_is_the_exact_quotient(monkeypatch):
-    monkeypatch.setattr(shared.opts, "img2img_fix_steps", True, raising=False)
+    monkeypatch.setitem(shared.opts.data, "img2img_fix_steps", True)
     mismatches = []
     for requested in range(1, 151):
         for strength in STRENGTHS:
@@ -34,7 +34,7 @@ def test_fixed_steps_schedule_length_is_the_exact_quotient(monkeypatch):
 
 
 def test_scaled_steps_encode_length_is_the_exact_product(monkeypatch):
-    monkeypatch.setattr(shared.opts, "img2img_fix_steps", False, raising=False)
+    monkeypatch.setitem(shared.opts.data, "img2img_fix_steps", False)
     mismatches = []
     for steps in range(1, 151):
         for strength in STRENGTHS:
@@ -48,7 +48,7 @@ def test_scaled_steps_encode_length_is_the_exact_product(monkeypatch):
 
 @pytest.mark.parametrize("fix_steps", [True, False])
 def test_explicit_steps_and_zero_strength_keep_their_meaning(monkeypatch, fix_steps):
-    monkeypatch.setattr(shared.opts, "img2img_fix_steps", fix_steps, raising=False)
+    monkeypatch.setitem(shared.opts.data, "img2img_fix_steps", fix_steps)
 
     # hires fix passes its own step count and always uses the fixed-steps formula
     assert sd_samplers_common.setup_img2img_steps(_p(20, Fraction(3, 5)), steps=15) == (25, 14)

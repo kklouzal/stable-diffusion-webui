@@ -97,7 +97,7 @@ mounts=()
 for path in test extensions docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
   mounts+=(--mount "type=bind,source=$PWD/$path,target=$app/$path,readonly")
 done
-docker run --rm --user 2323:2323 --env HOME=/tmp --entrypoint bash "${mounts[@]}" "$image" -ec '
+docker run --rm --user 2323:2323 --env HOME=/home/a1111 --entrypoint bash "${mounts[@]}" "$image" -ec '
   python -m pip install --no-deps --target /tmp/test-tools pytest pytest-base-url pluggy iniconfig
   export PYTHONPATH=/tmp/test-tools
   export COMMANDLINE_ARGS="--no-download-sd-model --controlnet-annotator-models-path /tmp/controlnet-annotator-models"
