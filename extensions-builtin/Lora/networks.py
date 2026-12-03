@@ -27,7 +27,7 @@ import modules.textual_inversion.textual_inversion as textual_inversion
 import modules.models.sd3.mmdit
 
 
-LORA_SOURCE_SCHEMA_REVISION = "lora-source-v2"
+LORA_SOURCE_SCHEMA_REVISION = "lora-source-v3"
 LORA_APPLIED_IMPLEMENTATION_REVISION = "lora-applied-v4"
 _network_application_lock = threading.RLock()
 _lora_steady_state_lock = threading.Lock()
@@ -573,6 +573,34 @@ def network_layer_for_key(layer_mapping, key):
     return key, layer
 
 
+def uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping, offsets):
+    """Recognize mixed native and Diffusers exports with two complete LoRA groups."""
+    if not filename.lower().endswith(".safetensors") or not key.startswith("diffusion_model_") or len(aliases) != 2:
+        return False
+    native = "lora_unet_" + key.removeprefix("diffusion_model_")
+    if native not in aliases:
+        return False
+    other = next(stem for stem in aliases if stem != native)
+    if not other.startswith("lora_unet_") or convert_diffusers_name_to_compvis(other, is_sd2, layer_mapping) != key:
+        return False
+
+    standard = {"lora_down.weight", "lora_up.weight"}
+    schema = set(parts)
+    if schema not in (standard, standard | {"alpha"}) or any(group.keys() != schema for group in aliases.values()):
+        return False
+
+    # Buffered deserialization does not preserve the mmap reader's file order.
+    if offsets is not None:
+        winners = {max(aliases, key=lambda stem: offsets[f"{stem}.{part}"]) for part in schema}
+        if len(winners) != 1:
+            return False
+        parts.update(aliases[next(iter(winners))])
+        return True
+
+    # The mmap reader's old per-part winner must be one complete group.
+    return any(all(group[part] is tensor for part, tensor in parts.items()) for group in aliases.values())
+
+
 def load_network(name, network_on_disk):
     filename = os.path.realpath(network_on_disk.filename)
     before = os.stat(filename)
@@ -605,6 +633,8 @@ def load_network(name, network_on_disk):
         diffusers_weight_map = None
 
     matched_networks = {}
+    first_stems = {}
+    aliases_by_layer = {}
     bundle_embeddings = {}
 
     for key_network, weight in sd.items():
@@ -661,13 +691,40 @@ def load_network(name, network_on_disk):
             keys_failed_to_match[key_network] = key
             continue
 
+        stem = key_network_without_network_parts
         if key not in matched_networks:
             matched_networks[key] = network.NetworkWeights(network_key=key_network, sd_key=key, w={}, sd_module=sd_module)
+            first_stems[key] = stem
 
         parts = matched_networks[key].w
-        if network_part in parts and not torch.equal(parts[network_part], weight):
-            raise ValueError(f"LoRA {name}: conflicting {network_part} tensors target {key}")
+        first_stem = first_stems[key]
+        if stem != first_stem or key in aliases_by_layer:
+            if key not in aliases_by_layer:
+                aliases_by_layer[key] = {first_stem: dict(parts)}
+            aliases_by_layer[key].setdefault(stem, {})[network_part] = weight
         parts[network_part] = weight
+
+    offsets = None
+    if aliases_by_layer and shared.opts.disable_mmap_load_safetensors and filename.lower().endswith(".safetensors"):
+        from safetensors import safe_open
+
+        with safe_open(filename, framework="pt", device="cpu") as adapter:
+            offsets = {key: index for index, key in enumerate(adapter.offset_keys())}
+        if cache.file_revision(os.stat(filename)) != cache.file_revision(before):
+            raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensor order")
+
+    legacy_target_count = 0
+    for key, aliases in aliases_by_layer.items():
+        parts = matched_networks[key].w
+        if uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping, offsets):
+            legacy_target_count += 1
+            continue
+        for group in aliases.values():
+            for part, tensor in group.items():
+                if parts[part] is not tensor and not torch.equal(parts[part], tensor):
+                    raise ValueError(f"LoRA {name}: conflicting {part} tensors target {key}")
+    if legacy_target_count:
+        logging.info("LoRA %s: retained complete legacy UNet groups for %d overlapping targets", name, legacy_target_count)
 
     for key, weights in matched_networks.items():
         net_module = None
@@ -773,7 +830,8 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
                     raise RuntimeError(f"LoRA {name}: source changed before reading adapter tensors")
             except Exception as error:
                 openclaw_cache_epochs.observe("E12", "reject", reason="rejected", semantic_key=source_key)
-                raise RuntimeError("LoRA source parse rejected") from error
+                reason = str(error)[:384] if isinstance(error, ValueError) else type(error).__name__
+                raise RuntimeError(f"LoRA source parse rejected for {name!r}: {reason}") from error
             staged_publications.append((source_key, net))
         staged_cache[source_key] = net
         # Cached parsed networks are immutable; every activation owns wrappers and multipliers.

@@ -105,3 +105,50 @@ def test_conflicting_alias_keys_do_not_overwrite_a_layer(load, tmp_path):
     safetensors.torch.save_file(tensors, on_disk.filename)
     with pytest.raises(ValueError, match="conflicting lora_down.weight"):
         load(mapping, on_disk)
+
+
+@pytest.mark.parametrize(("native", "diffusers", "target", "expected_rank", "expected_alpha"), [
+    (
+        "lora_unet_input_blocks_1_0_emb_layers_1",
+        "lora_unet_down_blocks_0_resnets_0_time_emb_proj",
+        "diffusion_model_input_blocks_1_0_emb_layers_1",
+        8, 4.0,
+    ),
+    (
+        "lora_unet_output_blocks_0_0_emb_layers_1",
+        "lora_unet_up_blocks_0_resnets_0_time_emb_proj",
+        "diffusion_model_output_blocks_0_0_emb_layers_1",
+        4, 1.0,
+    ),
+])
+def test_complete_unet_aliases_preserve_legacy_factors_and_scale(load, tmp_path, native, diffusers, target, expected_rank, expected_alpha):
+    layer = torch.nn.Linear(4, 4, bias=False)
+    layer.network_layer_name = target
+    tensors = {}
+    for stem, rank, alpha, value in ((native, 8, 4.0, 0.5), (diffusers, 4, 1.0, 0.25)):
+        tensors[f"{stem}.alpha"] = torch.tensor(alpha)
+        tensors[f"{stem}.lora_down.weight"] = torch.full((rank, 4), value)
+        tensors[f"{stem}.lora_up.weight"] = torch.full((4, rank), value)
+    path = tmp_path / "mixed.safetensors"
+    safetensors.torch.save_file(tensors, str(path))
+
+    net = load({target: layer}, SimpleNamespace(filename=str(path)))
+    module = net.modules[target]
+    assert module.dim == expected_rank and module.alpha == expected_alpha
+    value = 0.5 if expected_rank == 8 else 0.25
+    delta, bias = module.calc_updown(layer.weight.detach())
+    assert bias is None
+    assert torch.equal(delta, torch.full((4, 4), expected_alpha * value ** 2))
+
+
+def test_unet_alias_compatibility_rejects_incomplete_conflicting_group(load, tmp_path):
+    target = "diffusion_model_input_blocks_1_0_emb_layers_1"
+    native = "lora_unet_input_blocks_1_0_emb_layers_1"
+    diffusers = "lora_unet_down_blocks_0_resnets_0_time_emb_proj"
+    on_disk = _lora_file(tmp_path, [native, diffusers])
+    tensors = safetensors.torch.load_file(on_disk.filename)
+    tensors.pop(f"{native}.alpha")
+    tensors[f"{native}.lora_down.weight"] = torch.ones((1, 4))
+    safetensors.torch.save_file(tensors, on_disk.filename)
+    with pytest.raises(ValueError, match="conflicting lora_down.weight"):
+        load({target: torch.nn.Linear(4, 4)}, on_disk)
