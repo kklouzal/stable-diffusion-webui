@@ -29,8 +29,23 @@ checkpoint_aliases = {}
 checkpoints_loaded = collections.OrderedDict()
 
 
-def _state_dict_cache_key(checkpoint_info):
-    return cache.file_cache_key(checkpoint_info.filename, getattr(checkpoint_info, "sha256", None))
+class _CheckpointStateDict(dict):
+    """Checkpoint tensors with the file revision they came from."""
+
+    def __init__(self, tensors, source_file_key):
+        super().__init__(tensors)
+        self.source_file_key = source_file_key
+
+    def copy(self):
+        return _CheckpointStateDict(self, self.source_file_key)
+
+
+def _state_dict_cache_key(checkpoint_info, file_key):
+    return (*file_key, getattr(checkpoint_info, "sha256", None))
+
+
+def _model_matches_checkpoint_file(model, file_key):
+    return getattr(model, "checkpoint_file_key", None) == file_key
 
 
 class ModelType(enum.Enum):
@@ -324,21 +339,31 @@ def read_state_dict(checkpoint_file, print_global_state=False, map_location=None
     return sd
 
 
+def _read_checkpoint_state_dict(filename, file_key):
+    state_dict = read_state_dict(filename)
+    if cache.file_cache_key(filename) != file_key:
+        raise RuntimeError(f"Checkpoint source changed while reading weights: {filename}")
+    return _CheckpointStateDict(state_dict, file_key if file_key[1] is not None else None)
+
+
 def get_checkpoint_state_dict(checkpoint_info: CheckpointInfo, timer):
+    file_key = cache.file_cache_key(checkpoint_info.filename)
     sd_model_hash = checkpoint_info.calculate_shorthash()
     timer.record("calculate hash")
-    cache_key = _state_dict_cache_key(checkpoint_info)
+    cache_key = _state_dict_cache_key(checkpoint_info, file_key)
     cache.drop_stale_file_entries(checkpoints_loaded, cache_key)
 
     if cache_key in checkpoints_loaded:
+        if cache.file_cache_key(checkpoint_info.filename) != file_key:
+            raise RuntimeError(f"Checkpoint source changed before reusing cached weights: {checkpoint_info.filename}")
         # use checkpoint cache
         print(f"Loading weights [{sd_model_hash}] from cache")
         # move to end as latest
         checkpoints_loaded.move_to_end(cache_key)
-        return checkpoints_loaded[cache_key]
+        return checkpoints_loaded[cache_key].copy()
 
     print(f"Loading weights [{sd_model_hash}] from {checkpoint_info.filename}")
-    res = read_state_dict(checkpoint_info.filename)
+    res = _read_checkpoint_state_dict(checkpoint_info.filename, file_key)
     timer.record("load weights from disk")
 
     return res
@@ -493,7 +518,7 @@ def lora_backup_skip_reason(fqn):
     return None
 
 
-def apply_weight_quantization(backend, model, timer, source_path=None):
+def apply_weight_quantization(backend, model, timer, source_path=None, *, source_file_key=None, source_parameters=()):
     name, label = backend.name, backend.label
     if devices.dtype != torch.bfloat16:
         raise RuntimeError(f"{label} weight requires --dtype bfloat16; TorchAO {label} kernels do not support float16 activations")
@@ -539,6 +564,14 @@ def apply_weight_quantization(backend, model, timer, source_path=None):
                 skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
                 skipped_names.append({"name": fqn, "reason": reason, "shape": tuple(module.weight.shape) if module.weight is not None else None})
     quant_filter = lambda module, fqn: id(module) in managed_ids
+    cache_source = source_path
+    if source_file_key is None or not all(
+        f"{fqn}.weight" in source_parameters
+        and (module.bias is None or f"{fqn}.bias" in source_parameters)
+        for fqn, module in managed_modules
+    ):
+        # A checkpoint digest cannot identify missing weights supplied by another file or by initialization.
+        cache_source = None
     cache_loaded = False
     try:
         try:
@@ -550,7 +583,9 @@ def apply_weight_quantization(backend, model, timer, source_path=None):
         backend.clear_prepared_markers(model)
 
         selected_coverage = sorted(selected_linear_coverage(backend))
-        cache_loaded = torchao_model_cache.load_into_model(backend, model, source_path, quant_filter, shared.device, selected_coverage)
+        cache_loaded = torchao_model_cache.load_into_model(
+            backend, model, cache_source, quant_filter, shared.device, selected_coverage, source_file_key=source_file_key,
+        )
         if not cache_loaded:
             from torchao.quantization import quantize_
             config = backend.make_config()
@@ -561,7 +596,16 @@ def apply_weight_quantization(backend, model, timer, source_path=None):
             # be tensor-subclass-backed, which hits unsupported shallow-copy dispatch.
             model.to(devices.device)
             quantize_(model, config, filter_fn=quant_filter)
-            torchao_model_cache.save_from_model(backend, model, source_path, quant_filter, eligible, skipped_linear, skipped_reasons, selected_coverage)
+            if cache_source is not None:
+                try:
+                    torchao_model_cache.save_from_model(
+                        backend, model, cache_source, quant_filter, eligible, skipped_linear, skipped_reasons,
+                        selected_coverage, source_file_key=source_file_key,
+                    )
+                except (OSError, RuntimeError) as error:
+                    print(f"Could not save {label} cache for {cache_source}: {error}", flush=True)
+        # Fresh or cache-verified weights already implement the empty adapter set.
+        setattr(model, f"network_{name}_new_base_config", (backend.config_name, tuple(selected_coverage)))
         setattr(model, f"{name}_quantization_stats", {"eligible_linear": eligible, "technical_compatible_linear": technical_compatible_linear, "policy_allowed_linear": eligible, "selected_linear_coverage": selected_coverage, "policy_skipped_linear": policy_skipped_linear, "incompatible_linear": incompatible_linear, "skipped_linear": skipped_linear, "skipped_reasons": skipped_reasons, "policy_skipped_reasons": policy_skipped_reasons, "incompatible_reasons": incompatible_reasons, "skipped_names": skipped_names, "config": backend.config_name, "cache_loaded": cache_loaded})
     finally:
         model.first_stage_model = first_stage
@@ -627,6 +671,9 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
 
     if state_dict is None:
         state_dict = get_checkpoint_state_dict(checkpoint_info, timer)
+    source_file_key = getattr(state_dict, "source_file_key", None)
+    if source_file_key is not None and cache.file_cache_key(checkpoint_info.filename) != source_file_key:
+        raise RuntimeError(f"Checkpoint source changed before applying weights: {checkpoint_info.filename}")
 
     # Some published checkpoints ship only the denoiser and conditioner. The meta loader materializes absent
     # parameters as zeros, so a successful strict=False load alone cannot certify a usable VAE.
@@ -660,12 +707,13 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     remap_sdxl_clip_text_model_state_dict_if_needed(model, state_dict)
 
     torchao_quant_enabled = torchao_weight_quant_requested(model)
-    if shared.opts.sd_checkpoint_cache > 0 and not torchao_quant_enabled:
+    source_parameters = set(state_dict) if torchao_quant_enabled and source_file_key is not None else ()
+    if shared.opts.sd_checkpoint_cache > 0 and not torchao_quant_enabled and source_file_key is not None:
         # cache newly loaded non-TorchAO-quantized model. MXFP8/NVFP4 reloads
         # need a pristine state_dict because LoadStateDictOnMeta intentionally
         # mutates its input and stale/meta cache entries can later fail with
         # "Cannot copy out of meta tensor; no data!".
-        cache_key = _state_dict_cache_key(checkpoint_info)
+        cache_key = _state_dict_cache_key(checkpoint_info, source_file_key)
         cache.drop_stale_file_entries(checkpoints_loaded, cache_key)
         checkpoints_loaded[cache_key] = state_dict.copy()
     elif torchao_quant_enabled:
@@ -679,6 +727,7 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     if hasattr(model, "before_load_weights"):
         model.before_load_weights(state_dict)
 
+    model.checkpoint_file_key = None
     restore_torchao_quantized_linears_for_reload(model)
     float32_text_encoders = float32_text_encoder_names(model) if devices.dtype != torch.float32 else ()
     for name in float32_text_encoders:
@@ -775,7 +824,10 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
         # devices.<backend name> records which backend the loaded model uses.
         setattr(devices, backend.name, enabled)
         if enabled:
-            apply_weight_quantization(backend, model, timer, checkpoint_info.filename)
+            apply_weight_quantization(
+                backend, model, timer, checkpoint_info.filename,
+                source_file_key=source_file_key, source_parameters=source_parameters,
+            )
 
     model.openclaw_torchao_quant_policy_signature = torchao_quant_policy_signature(model)
 
@@ -802,6 +854,8 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     sd_vae.clear_loaded_vae()
     sd_vae.load_vae(model, vae_file, vae_source)
     timer.record("load VAE")
+    model.checkpoint_file_key = source_file_key
+    model.checkpoint_load_token = object()
 
 
 def enable_midas_autodownload():
@@ -1022,8 +1076,7 @@ def model_has_torchao_quantization(m):
 def _model_acceleration_boundary(reason, model):
     """Drop captured UNet and VAE CUDA graphs, and keep graph replay/capture out, while `model` moves or is torn down."""
     details = getattr(getattr(model, "sd_checkpoint_info", None), "filename", None)
-    with openclaw_cuda_graphs.mutable_runtime_boundary(reason, details):
-        openclaw_vae_decode_graphs.invalidate(reason)
+    with openclaw_cuda_graphs.mutable_runtime_boundary(reason, details), openclaw_vae_decode_graphs.mutable_runtime_boundary(reason):
         yield
 
 
@@ -1351,17 +1404,18 @@ def reuse_model_from_already_loaded(sd_model, checkpoint_info, timer):
         timer.record("send model to cpu")
 
     already_loaded = None
+    file_key = cache.file_cache_key(checkpoint_info.filename)
     for i in reversed(range(len(model_data.loaded_sd_models))):
         loaded_model = model_data.loaded_sd_models[i]
         if loaded_model.sd_checkpoint_info.filename == checkpoint_info.filename:
-            if model_matches_torchao_quant_policy(loaded_model):
+            if _model_matches_checkpoint_file(loaded_model, file_key) and model_matches_torchao_quant_policy(loaded_model):
                 already_loaded = loaded_model
                 continue
 
-            print(f"Unloading cached model with stale TorchAO quantization policy: {loaded_model.sd_checkpoint_info.title}")
+            print(f"Unloading cached model with stale checkpoint source or quantization policy: {loaded_model.sd_checkpoint_info.title}")
             del model_data.loaded_sd_models[i]
             send_model_to_trash(loaded_model)
-            timer.record("send stale quant-policy model to trash")
+            timer.record("send stale checkpoint model to trash")
             continue
 
         if len(model_data.loaded_sd_models) > shared.opts.sd_checkpoints_limit > 0:
@@ -1414,6 +1468,7 @@ def reload_model_weights(sd_model=None, info=None, forced_reload=False):
 
 def _reload_model_weights(sd_model, info, forced_reload):
     checkpoint_info = info or select_checkpoint()
+    file_key = cache.file_cache_key(checkpoint_info.filename)
 
     timer = Timer()
 
@@ -1440,7 +1495,7 @@ def _reload_model_weights(sd_model, info, forced_reload):
             # copying BF16 checkpoint tensors into the quantized module tree.
             forced_reload = True
             torchao_quant_mode_changed = True
-        elif checkpoint_info.filename != sd_model.sd_checkpoint_info.filename and torchao_quantization_active_or_requested(sd_model):
+        elif not _model_matches_checkpoint_file(sd_model, file_key) and torchao_quantization_active_or_requested(sd_model):
             # Switching checkpoints while the current tree is TorchAO-mutated is
             # just as unsafe as changing quantization mode/coverage: the normal
             # reload path can copy BF16 checkpoint tensors into MXTensor/NVFP4Tensor
@@ -1456,7 +1511,7 @@ def _reload_model_weights(sd_model, info, forced_reload):
             # TorchAO tensor-backed modules. Treat any forced reload of an active
             # TorchAO quantized model as a fresh reload.
             torchao_quant_mode_changed = True
-        elif sd_model.sd_model_checkpoint == checkpoint_info.filename and not forced_reload:
+        elif not forced_reload and _model_matches_checkpoint_file(sd_model, file_key):
             return sd_model
 
     if forced_reload and torchao_quantization_active_or_requested(sd_model):
@@ -1471,16 +1526,11 @@ def _reload_model_weights(sd_model, info, forced_reload):
         # Drop UNet and VAE decode graphs (and their pool memory) before the old model is released.
         with _model_acceleration_boundary("quantization_changed", sd_model):
             pass
-        # LoadStateDictOnMeta mutates the dict it receives and get_checkpoint_state_dict()
-        # returns the cached dict by reference. If a cache entry from a previous
-        # optimized/meta load survives, a fresh model can still try to materialize
-        # parameters from meta checkpoint tensors and fail with
-        # "Cannot copy out of meta tensor; no data!". Invalidate every cache key
-        # for this checkpoint filename (CheckpointInfo object identity/equality is
-        # not a safe enough lookup here) and read directly from disk.
+        # Keep TorchAO model loads on the fresh checkpoint path. No old state dict
+        # should survive a transition into this mode.
         checkpoints_loaded.clear()
         print(f"Reloading TorchAO-quantized model from uncached checkpoint storage: {checkpoint_info.filename}")
-        state_dict = read_state_dict(checkpoint_info.filename)
+        state_dict = _read_checkpoint_state_dict(checkpoint_info.filename, file_key)
         timer.record("load weights from disk")
         checkpoint_config = sd_models_config.find_checkpoint_config(state_dict, checkpoint_info)
         timer.record("find config")
@@ -1506,9 +1556,15 @@ def _reload_model_weights(sd_model, info, forced_reload):
         return model_data.sd_model
 
     sd_model = reuse_model_from_already_loaded(sd_model, checkpoint_info, timer)
-    if not forced_reload and sd_model is not None and sd_model.sd_checkpoint_info.filename == checkpoint_info.filename:
+    if not forced_reload and sd_model is not None and _model_matches_checkpoint_file(sd_model, file_key):
         openclaw_cuda_graphs.note_model_loaded(sd_model)
         return sd_model
+
+    state_dict = get_checkpoint_state_dict(checkpoint_info, timer)
+
+    checkpoint_config = sd_models_config.find_checkpoint_config(state_dict, checkpoint_info)
+
+    timer.record("find config")
 
     if sd_model is not None:
         sd_unet.apply_unet("None")
@@ -1518,12 +1574,6 @@ def _reload_model_weights(sd_model, info, forced_reload):
         else:
             send_model_to_cpu(sd_model)
         sd_hijack.model_hijack.undo_hijack(sd_model)
-
-    state_dict = get_checkpoint_state_dict(checkpoint_info, timer)
-
-    checkpoint_config = sd_models_config.find_checkpoint_config(state_dict, checkpoint_info)
-
-    timer.record("find config")
 
     if sd_model is None or checkpoint_config != sd_model.used_config:
         if sd_model is not None:

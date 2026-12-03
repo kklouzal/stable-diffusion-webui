@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from modules.torchao_weight_quant import MXFP8, NVFP4
+from test.helpers import patch_lora_parser
 
 
 def _base_network(networks, name="alpha"):
@@ -26,7 +27,7 @@ def test_lora_off_on_change_off_crosses_each_applied_boundary_once(lora_networks
     base.source_key = ("opaque", ("sha256", "a"), networks.LORA_SOURCE_SCHEMA_REVISION, ())
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "a"))
     monkeypatch.setattr(networks, "network_source_key", lambda *_args: base.source_key)
-    monkeypatch.setattr(networks, "load_network", lambda *_args: base)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: base)
 
     before = dict(networks.openclaw_cache_epochs.epoch_subset(("lora_applied_epoch",)))["lora_applied_epoch"]
     networks.load_networks(["alpha"], [0.5], [0.5], [None])
@@ -39,7 +40,7 @@ def test_lora_off_on_change_off_crosses_each_applied_boundary_once(lora_networks
 def test_duplicate_lora_mentions_keep_independent_multiplier_owners(lora_networks, monkeypatch):
     networks = lora_networks
     base, module, tensor_payload = _base_network(networks)
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: base)
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: base)
 
     networks.load_networks(["alpha", "alpha"], [0.25, 0.75], [0.5, 1.5], [4, 8])
 
@@ -61,7 +62,7 @@ def test_duplicate_lora_mentions_keep_independent_multiplier_owners(lora_network
 def test_duplicate_alias_mentions_clone_module_backrefs(lora_networks, monkeypatch):
     networks = lora_networks
     base, _module, _payload = _base_network(networks, name="alpha-alias")
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: base)
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: base)
 
     networks.load_networks(["alpha-alias", "alpha-alias"], [0.1, 0.9], [0.2, 1.8], [2, 6])
 
@@ -212,7 +213,7 @@ def test_duplicate_aliases_to_same_lora_keep_independent_multiplier_owners(lora_
     base, _module, _payload = _base_network(networks)
     calls = []
     monkeypatch.setattr(networks, "network_file_signature", lambda filename: base.source_signature)
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: calls.append(name) or base)
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: calls.append(name) or base)
 
     networks.load_networks(["alpha", "alpha-alias"], [0.2, 0.8], [0.3, 1.3], [3, 9])
 
@@ -234,7 +235,7 @@ def test_repeated_requested_name_reuses_cache_despite_alias_insertion_order(lora
     base, _module, tensor_payload = _base_network(networks)
     calls = []
     monkeypatch.setattr(networks, "network_file_signature", lambda filename: base.source_signature)
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: calls.append(name) or base)
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: calls.append(name) or base)
 
     networks.load_networks(["alpha"], [0.2], [0.3], [3])
     first = networks.loaded_networks[0]
@@ -255,9 +256,9 @@ def test_in_memory_cache_evicts_least_recently_requested(lora_networks, monkeypa
     disks = {name: SimpleNamespace(filename=f"{name}.safetensors", shorthash="", read_hash=lambda: None) for name in "abc"}
     monkeypatch.setattr(networks, "available_networks", disks, raising=False)
     monkeypatch.setattr(networks, "available_network_aliases", disks, raising=False)
-    monkeypatch.setattr(networks, "network_file_signature", lambda filename: ("sha256", os.fspath(filename)))
+    monkeypatch.setattr(networks, "network_file_signature", lambda filename: ("sha256", os.path.realpath(filename)))
     parsed = []
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: parsed.append(name) or SimpleNamespace(network_on_disk=on_disk, modules={}, bundle_embeddings={}))
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: parsed.append(name) or SimpleNamespace(network_on_disk=on_disk, modules={}, bundle_embeddings={}))
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
     monkeypatch.setitem(networks.shared.opts.data, "lora_in_memory_limit", 2)
     gcs = []
@@ -276,7 +277,7 @@ def test_alias_switch_reuses_source_tensors_and_multiplier_owner(lora_networks, 
     base, _module, tensor_payload = _base_network(networks)
     calls = []
     monkeypatch.setattr(networks, "network_file_signature", lambda filename: base.source_signature)
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: calls.append(name) or base)
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: calls.append(name) or base)
 
     networks.load_networks(["alpha"], [0.2], [0.3], [3])
     networks.load_networks(["alpha-alias"], [0.8], [1.3], [9])
@@ -303,7 +304,7 @@ def test_changed_source_signature_forces_reload(lora_networks, monkeypatch):
         return net
 
     monkeypatch.setattr(networks, "network_file_signature", lambda filename: signature[0])
-    monkeypatch.setattr(networks, "load_network", load_network)
+    patch_lora_parser(monkeypatch, networks, load_network)
 
     networks.load_networks(["alpha-alias"])
     first = networks.loaded_networks[0]
@@ -326,7 +327,7 @@ def test_applied_identity_change_only_bumps(lora_networks, monkeypatch):
     base.source_key = ("opaque", ("sha256", "a"), networks.LORA_SOURCE_SCHEMA_REVISION, ())
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "a"))
     monkeypatch.setattr(networks, "network_source_key", lambda *_args: base.source_key)
-    monkeypatch.setattr(networks, "load_network", lambda *_args: base)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: base)
 
     networks.load_networks(["alpha"], [0.5], [0.5], [4])
     first = _epoch(networks, "lora_applied_epoch")
@@ -605,6 +606,45 @@ def test_quant_lora_clear_rebuilds_managed_base_and_replaces_stale_active_config
     assert getattr(linear, f"network_{name}_merged_lora_applied") is False
     assert getattr(model, f"network_{name}_active_config_signature") != ("stale",)
     assert networks.network_quant_is_model_prepared(backend, model)
+
+
+@pytest.mark.parametrize("backend, device_name", [(MXFP8, "cpu"), (MXFP8, "cuda"), (NVFP4, "cuda")])
+def test_fresh_quantized_base_reuses_exact_empty_adapter_weights(lora_networks, monkeypatch, backend, device_name):
+    import torch
+    from torchao.quantization import quantize_
+
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires native GB10 quantization kernels")
+    networks = lora_networks
+    device = torch.device(device_name)
+    name = backend.name
+    model = torch.nn.Module()
+    model.linear = torch.nn.Linear(64, 64, dtype=torch.bfloat16, device=device)
+    model.linear.network_layer_name = "linear"
+    with torch.no_grad():
+        weight = (torch.arange(64 * 64, device=device) % 31 - 15).reshape(64, 64) / 64
+        model.linear.weight.copy_(weight)
+        model.linear.bias.zero_()
+    backend.capture_base(model.linear)
+    quantize_(model, backend.make_config(), filter_fn=lambda module, _fqn: module is model.linear)
+    original_weight = model.linear.weight
+    original_bias = model.linear.bias
+    setattr(model, f"network_{name}_new_base_config", (backend.config_name, ()))
+    monkeypatch.setattr(networks.devices, name, True)
+    monkeypatch.setattr(networks.devices, "device", device)
+    monkeypatch.setitem(networks.shared.opts.data, f"{name}_linear_coverage", [])
+    monkeypatch.setattr(networks.shared, "sd_model", model)
+
+    assert networks.prepare_quant_active_config(backend)
+    assert model.linear.weight is original_weight and model.linear.bias is original_bias
+    assert networks.network_quant_is_model_prepared(backend, model)
+    assert not hasattr(model, f"network_{name}_new_base_config")
+
+    backend.clear_prepared_markers(model)
+    assert networks.prepare_quant_active_config(backend)
+    assert model.linear.weight is not original_weight
+    assert torch.equal(model.linear.weight.dequantize(), original_weight.dequantize())
+    assert torch.equal(model.linear.bias, original_bias)
 
 
 def test_quant_prepared_check_rejects_same_signature_module_marker_mismatch(lora_networks, monkeypatch):
@@ -935,7 +975,7 @@ def test_current_text_encoder_state_identity_reuses_semantically_identical_lifec
     base.source_key = ("opaque", ("sha256", "same"), networks.LORA_SOURCE_SCHEMA_REVISION, ())
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "same"))
     monkeypatch.setattr(networks, "network_source_key", lambda *_args: base.source_key)
-    monkeypatch.setattr(networks, "load_network", lambda *_args: base)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: base)
 
     networks.load_networks(["alpha"], [0.75], [1.25], [4])
     first = networks.current_text_encoder_state_identity()
@@ -1077,7 +1117,7 @@ def test_identical_load_is_physical_noop_and_semantic_changes_invalidate(lora_ne
     monkeypatch.setattr(networks, "forbidden_network_aliases", {}, raising=False)
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: (10, 20, "digest"))
     parsed = SimpleNamespace(network_on_disk=on_disk, modules={}, bundle_embeddings={})
-    monkeypatch.setattr(networks, "load_network", lambda *_args: parsed)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: parsed)
     physical = []
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: physical.append("apply"))
 
@@ -1233,7 +1273,7 @@ def test_bundled_ti_dropped_by_ti_reload_is_registered_again(lora_networks, monk
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: (10, 20, "digest"))
     hero = _embedding("hero")
     parsed = SimpleNamespace(network_on_disk=on_disk, modules={}, bundle_embeddings={"hero": hero})
-    monkeypatch.setattr(networks, "load_network", lambda *_args: parsed)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: parsed)
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
 
     assert networks.load_networks(["alpha"], [1.0], [1.0], [None])
@@ -1283,7 +1323,7 @@ def _activation(networks, monkeypatch, parsed):
     from modules import extra_networks
 
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "a"))
-    monkeypatch.setattr(networks, "load_network", lambda *_args: parsed)
+    patch_lora_parser(monkeypatch, networks, lambda *_args: parsed)
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
     monkeypatch.setitem(networks.shared.opts.data, "lora_add_hashes_to_infotext", True)
     lora = extra_networks_lora.ExtraNetworkLora()
@@ -1370,7 +1410,7 @@ def test_parsed_networks_and_applied_state_belong_to_one_model(lora_networks, mo
         return net
 
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "a"))
-    monkeypatch.setattr(networks, "load_network", load_network)
+    patch_lora_parser(monkeypatch, networks, load_network)
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
     first, second = _sd1_like_model(torch), _sd1_like_model(torch)
 
@@ -1459,6 +1499,96 @@ def test_filename_takes_precedence_over_another_networks_alias(lora_networks, mo
     assert networks.available_networks["a"].get_alias() == "a"
     assert networks.available_networks["b"].get_alias() == "c"
 
-    monkeypatch.setattr(networks, "load_network", networks.network.Network)
+    patch_lora_parser(monkeypatch, networks, networks.network.Network)
     networks.load_networks(["b"])
     assert networks.loaded_networks[0].network_on_disk.filename == paths["b"]
+
+
+@pytest.mark.parametrize("when", ["before_parse", "during_read"])
+def test_source_replacement_never_publishes_mismatched_lora_weights(lora_networks, monkeypatch, tmp_path, when):
+    import torch
+    from safetensors.torch import save_file
+
+    networks = lora_networks
+    key = "diffusion_model_layer"
+    layer = torch.nn.Linear(1, 1, bias=False)
+    layer.network_layer_name = key
+    monkeypatch.setattr(networks.shared.sd_model, "network_layer_mapping", {key: layer})
+    source, replacement = tmp_path / "adapter.safetensors", tmp_path / "replacement.safetensors"
+    save_file({key + ".diff": torch.ones(1, 1)}, source)
+    save_file({key + ".diff": torch.full((1, 1), 2.0)}, replacement)
+    disk = SimpleNamespace(filename=str(source), shorthash="", read_hash=lambda: None)
+    monkeypatch.setattr(networks, "available_networks", {"adapter": disk})
+    monkeypatch.setattr(networks, "available_network_aliases", {"adapter": disk})
+
+    with monkeypatch.context() as patch:
+        if when == "before_parse":
+            load_network = networks.load_network
+
+            def replace_then_parse(name, item):
+                replacement.replace(source)
+                return load_network(name, item)
+
+            patch.setattr(networks, "load_network", replace_then_parse)
+        else:
+            read_state_dict = networks.sd_models.read_state_dict
+
+            def replace_during_read(filename):
+                weights = read_state_dict(filename)
+                replacement.replace(source)
+                return weights
+
+            patch.setattr(networks.sd_models, "read_state_dict", replace_during_read)
+
+        with pytest.raises(RuntimeError, match="LoRA source parse rejected") as error:
+            networks.load_networks(["adapter"])
+        assert "source changed" in str(error.value.__cause__)
+        assert networks.loaded_networks == []
+        assert not networks.networks_in_memory
+
+    assert networks.load_networks(["adapter"])
+    assert torch.equal(networks.loaded_networks[0].modules[key].weight, torch.full((1, 1), 2.0))
+
+
+def test_in_place_checkpoint_load_invalidates_published_lora_state(lora_networks, monkeypatch):
+    networks = lora_networks
+    base, _, _ = _base_network(networks)
+    monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "immutable"))
+    patch_lora_parser(monkeypatch, networks, lambda *_args: base)
+    assert networks.load_networks(["alpha"])
+    assert not networks.load_networks(["alpha"])
+    monkeypatch.setattr(networks.shared.sd_model, "checkpoint_load_token", object(), raising=False)
+    assert networks.load_networks(["alpha"])
+    assert networks.loaded_networks
+
+
+def test_adapter_symlink_resolution_and_hash_keep_the_same_source(lora_networks, monkeypatch, tmp_path):
+    networks = lora_networks
+    original, other = tmp_path / "a.safetensors", tmp_path / "b.safetensors"
+    original.write_bytes(b"a")
+    other.write_bytes(b"b")
+    link = tmp_path / "adapter.safetensors"
+    link.symlink_to(original)
+    disk = SimpleNamespace(filename=str(link), shorthash="", read_hash=lambda: None)
+    monkeypatch.setattr(networks, "available_networks", {"adapter": disk})
+    monkeypatch.setattr(networks, "available_network_aliases", {"adapter": disk})
+    patch_lora_parser(monkeypatch, networks, networks.network.Network)
+
+    assert networks.load_networks(["adapter"])
+    selected = networks.loaded_networks[0].source_key
+    sign = networks.network_file_signatures
+
+    def retarget_after_hashing(filenames):
+        result = sign(filenames)
+        link.unlink()
+        link.symlink_to(other)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(networks, "network_file_signatures", retarget_after_hashing)
+        assert not networks.load_networks(["adapter"])
+        assert networks.loaded_networks[0].source_key == selected
+
+    assert networks.load_networks(["adapter"])
+    assert networks.loaded_networks[0].source_key[0] == str(other)
+    assert networks.loaded_networks[0].source_key[1] == networks.network_file_signature(other)

@@ -7,10 +7,12 @@ resident on the GPU, which is the case the in-place path exists for.
 """
 
 import contextlib
+import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from test.helpers import init_shared
 
@@ -119,11 +121,16 @@ def empty_prompt_of(model):
     return model.cond_stage_model[0].weight.detach().float().sum().reshape(1, 1, 1)
 
 
-def _loaded_model():
+def _loaded_model(directory=None):
     """A model as a previous load leaves it: base checkpoint weights converted, on the device, registered."""
     torch.manual_seed(0)
     model = TinySD()
     base_info, base_state_dict = _checkpoint("base", 1)
+    if directory is not None:
+        path = directory / base_info.filename
+        save_file(base_state_dict, path)
+        base_info.filename = str(path)
+        base_state_dict = sd_models.get_checkpoint_state_dict(base_info, sd_models.Timer())
     sd_models.load_model_weights(model, base_info, base_state_dict, sd_models.Timer())
     sd_models.send_model_to_device(model)
     sd_models.model_data.set_sd_model(model)
@@ -255,12 +262,16 @@ def test_unified_memory_probe_never_touches_cuda_for_other_devices():
     assert sd_models._device_has_unified_memory(torch.device("meta")) is False
 
 
-def test_limit_two_keeps_outgoing_model_cached_on_cpu(monkeypatch):
+def test_limit_two_keeps_outgoing_model_cached_on_cpu(monkeypatch, tmp_path):
     recorder = _environment(monkeypatch, torch.device("cpu"), unified=True, limit=2)
     model, _ = _loaded_model()
-    alternate_info, _ = _checkpoint("alternate", 2)
+    alternate_info, alternate_state_dict = _checkpoint("alternate", 2)
+    path = tmp_path / alternate_info.filename
+    save_file(alternate_state_dict, path)
+    alternate_info.filename = str(path)
     fresh_model = TinySD()
     fresh_model.sd_checkpoint_info = alternate_info
+    fresh_model.checkpoint_file_key = sd_models.cache.file_cache_key(path)
 
     def load_model(checkpoint_info):
         assert checkpoint_info is alternate_info
@@ -300,11 +311,11 @@ def test_in_place_failure_rolls_back_and_finalizes_like_the_cpu_path(monkeypatch
     ]  # no CPU move; checkpoint commits stay success-only, as on the CPU path
 
 
-def test_reload_waits_for_a_model_load_in_progress(monkeypatch):
+def test_reload_waits_for_a_model_load_in_progress(monkeypatch, tmp_path):
     import threading
 
     _environment(monkeypatch, torch.device("cpu"), unified=False)
-    model, base_info = _loaded_model()
+    model, base_info = _loaded_model(tmp_path)
     loading, finish_loading = threading.Event(), threading.Event()
 
     def load_in_progress():  # holds model_data.lock as SdModelData.get_sd_model does for the startup load
@@ -329,9 +340,9 @@ def test_reload_waits_for_a_model_load_in_progress(monkeypatch):
     assert results == [model]
 
 
-def test_reload_inside_a_model_load_on_the_same_thread_does_not_deadlock(monkeypatch):
+def test_reload_inside_a_model_load_on_the_same_thread_does_not_deadlock(monkeypatch, tmp_path):
     _environment(monkeypatch, torch.device("cpu"), unified=False)
-    model, base_info = _loaded_model()
+    model, base_info = _loaded_model(tmp_path)
 
     with sd_models.model_data.lock:  # e.g. a model_loaded callback of a load reloading the checkpoint
         assert sd_models.reload_model_weights(model, base_info) is model
@@ -542,3 +553,57 @@ class SD3Like(torch.nn.Module):
 
 def test_sd3_text_encoders_are_not_float32_text_encoders():
     assert sd_models.float32_text_encoder_names(SD3Like()) == ()
+
+
+def test_stable_checkpoint_cache_read_isolated_from_meta_loader_mutation(monkeypatch, tmp_path):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    monkeypatch.setitem(shared.opts.data, "sd_checkpoint_cache", 1)
+    monkeypatch.setattr(sd_models, "checkpoints_loaded", sd_models.collections.OrderedDict())
+    model, info = _loaded_model(tmp_path)
+    first = sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
+    popped = first.pop("model.diffusion_model.0.weight")
+    second = sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
+    assert torch.equal(second["model.diffusion_model.0.weight"], popped)
+    assert second.source_file_key == model.checkpoint_file_key
+
+
+def test_same_name_replacement_reloads_weights_and_invalidates_the_old_dictionary(monkeypatch, tmp_path):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    monkeypatch.setitem(shared.opts.data, "sd_checkpoint_cache", 1)
+    monkeypatch.setattr(sd_models, "checkpoints_loaded", sd_models.collections.OrderedDict())
+    model, info = _loaded_model(tmp_path)
+    first_file_key, first_load = model.checkpoint_file_key, model.checkpoint_load_token
+    old_weight = model.model.diffusion_model[0].weight.detach().clone()
+    _, replacement_weights = _checkpoint("replacement", 3)
+    replacement = tmp_path / "replacement.safetensors"
+    save_file(replacement_weights, replacement)
+    before = os.stat(info.filename)
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(replacement, info.filename)
+
+    assert sd_models.reload_model_weights(model, info) is model
+    assert model.checkpoint_file_key != first_file_key
+    assert model.checkpoint_load_token is not first_load
+    expected = replacement_weights["model.diffusion_model.0.weight"].to(model.model.diffusion_model[0].weight.dtype)
+    assert not torch.equal(old_weight, expected)
+    assert torch.equal(model.model.diffusion_model[0].weight, expected)
+    assert list(sd_models.checkpoints_loaded)[0][:2] == model.checkpoint_file_key
+
+
+def test_checkpoint_replacement_during_read_does_not_certify_old_weights(monkeypatch, tmp_path):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    model, info = _loaded_model(tmp_path)
+    first_key = model.checkpoint_file_key
+    read_state_dict = sd_models.read_state_dict
+
+    def replace_while_reading(filename):
+        data = read_state_dict(filename)
+        replacement = tmp_path / "replacement.safetensors"
+        save_file(_checkpoint("replacement", 3)[1], replacement)
+        os.replace(replacement, filename)
+        return data
+
+    monkeypatch.setattr(sd_models, "read_state_dict", replace_while_reading)
+    with pytest.raises(RuntimeError, match="Checkpoint source changed while reading weights"):
+        sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
+    assert model.checkpoint_file_key == first_key

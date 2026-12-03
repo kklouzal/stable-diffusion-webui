@@ -201,7 +201,13 @@ def _adopt_model(sd_model, layers_replaced=False):
     own merge state (network_current_names and backups), so the next publication reconciles every layer.
     """
     global _applied_state_key, _model_token
-    if not layers_replaced and _model_token is not None and getattr(sd_model, "network_lora_model_token", None) is _model_token:
+    checkpoint_token = getattr(sd_model, "checkpoint_load_token", None)
+    if (
+        not layers_replaced
+        and _model_token is not None
+        and getattr(sd_model, "network_lora_model_token", None) is _model_token
+        and getattr(sd_model, "network_lora_checkpoint_token", None) is checkpoint_token
+    ):
         return
     with openclaw_cache_epochs.epoch_transaction():
         with _network_application_lock:
@@ -215,6 +221,7 @@ def _adopt_model(sd_model, layers_replaced=False):
             _applied_state_key = None
             _model_token = object()
             sd_model.network_lora_model_token = _model_token
+            sd_model.network_lora_checkpoint_token = checkpoint_token
             if dropped_sources:
                 openclaw_cache_epochs.bump_epoch("lora_source_epoch", reason="checkpoint_loaded")
             if had_applied_state:
@@ -242,7 +249,7 @@ def network_file_signature(filename):
     A digest is reused while the file revision (device, inode, size, mtime_ns, ctime_ns; the validity contract of
     modules.hashes) read from the opened file is unchanged: every write or utime changes ctime, and NFS
     close-to-open consistency revalidates attributes at open. Re-hashing cost 0.1-0.2 s per LoRA per activation
-    from page cache and seconds from the NAS. A file whose revision changes while it is read is not memoized.
+    from page cache and seconds from the NAS. A file whose revision changes during hashing has no verified digest.
     """
     key = os.path.realpath(os.fspath(filename))
     try:
@@ -256,13 +263,14 @@ def network_file_signature(filename):
             unchanged = cache.file_revision(os.fstat(source.fileno())) == revision
     except OSError:
         return None
+    if not unchanged:
+        return None
     signature = ("sha256", digest.hexdigest())
-    if unchanged:
-        with _file_signature_lock:
-            _file_signature_memo.pop(key, None)
-            _file_signature_memo[key] = (revision, signature)
-            while len(_file_signature_memo) > _file_signature_memo_capacity:
-                _file_signature_memo.pop(next(iter(_file_signature_memo)))
+    with _file_signature_lock:
+        _file_signature_memo.pop(key, None)
+        _file_signature_memo[key] = (revision, signature)
+        while len(_file_signature_memo) > _file_signature_memo_capacity:
+            _file_signature_memo.pop(next(iter(_file_signature_memo)))
     return signature
 
 
@@ -345,11 +353,11 @@ def clone_network_for_use(net):
     return cloned
 
 
-def network_source_key(network_on_disk, source_signature=None):
+def network_source_key(network_on_disk, source_signature=None, resolved_filename=None):
     """Semantic parsed-artifact key: canonical source bytes plus parser contract."""
     if network_on_disk is None:
         return None
-    filename = os.path.realpath(os.fspath(network_on_disk.filename))
+    filename = resolved_filename if resolved_filename is not None else os.path.realpath(os.fspath(network_on_disk.filename))
     if source_signature is None:
         source_signature = network_file_signature(filename)
     # Parsed source identity is bytes + parser contract. Runtime lifecycle
@@ -566,12 +574,18 @@ def network_layer_for_key(layer_mapping, key):
 
 
 def load_network(name, network_on_disk):
+    filename = os.path.realpath(network_on_disk.filename)
+    before = os.stat(filename)
     net = network.Network(name, network_on_disk)
-    net.mtime = os.path.getmtime(network_on_disk.filename)
-    net.source_signature = network_file_signature(network_on_disk.filename)
-    net.source_key = network_source_key(network_on_disk, net.source_signature)
+    net.mtime = before.st_mtime
+    net.source_signature = network_file_signature(filename)
+    if net.source_signature is None:
+        raise RuntimeError(f"LoRA {name}: unable to verify the source revision")
+    net.source_key = network_source_key(network_on_disk, net.source_signature, filename)
 
-    sd = sd_models.read_state_dict(network_on_disk.filename)
+    sd = sd_models.read_state_dict(filename)
+    if cache.file_revision(os.stat(filename)) != cache.file_revision(before):
+        raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
 
     # this should not be needed but is here as an emergency fix for an unknown error people are experiencing in 1.2.0
     if not hasattr(shared.sd_model, 'network_layer_mapping'):
@@ -724,8 +738,9 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
         openclaw_cache_epochs.observe("E12", "reject", reason="rejected", semantic_key=("missing", len(names)))
         raise RuntimeError("one or more requested LoRA sources are unavailable")
 
-    signatures = network_file_signatures(item.filename for item in networks_on_disk)
-    source_keys = [network_source_key(item, signature) for item, signature in zip(networks_on_disk, signatures)]
+    filenames = [os.path.realpath(item.filename) for item in networks_on_disk]
+    signatures = network_file_signatures(filenames)
+    source_keys = [network_source_key(item, signature, filename) for item, signature, filename in zip(networks_on_disk, signatures, filenames)]
     identity_done = time.perf_counter()
     te_values = te_multipliers or [1.0] * len(names)
     unet_values = unet_multipliers or [1.0] * len(names)
@@ -746,7 +761,7 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
     prepared = []
 
     # Disk parsing is intentionally outside epoch_transaction and application lock.
-    for index, (name, item, signature, source_key) in enumerate(zip(names, networks_on_disk, signatures, source_keys)):
+    for index, (name, item, source_key) in enumerate(zip(names, networks_on_disk, source_keys)):
         net = active_by_key.get(source_key) or staged_cache.get(source_key) or networks_in_memory.get(source_key)
         if net is not None:
             openclaw_cache_epochs.observe("E12", "hit", reason="cache_hit", semantic_key=source_key)
@@ -754,8 +769,8 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
             openclaw_cache_epochs.observe("E12", "miss", reason="cache_miss", semantic_key=source_key)
             try:
                 net = load_network(name, item)
-                net.source_signature = signature
-                net.source_key = source_key
+                if net.source_key != source_key:
+                    raise RuntimeError(f"LoRA {name}: source changed before reading adapter tensors")
             except Exception as error:
                 openclaw_cache_epochs.observe("E12", "reject", reason="rejected", semantic_key=source_key)
                 raise RuntimeError("LoRA source parse rejected") from error
@@ -1315,6 +1330,28 @@ def prepare_quant_active_config(backend):
     if not managed_modules:
         network_quant_mark_model_unprepared(backend, model)
         return True
+
+    # A just-loaded, unchanged base is already quantized. Only the first activation can claim this token;
+    # subsequent adapter changes and explicit invalidations use the normal rebuild transaction.
+    base_attr = f"network_{name}_new_base_config"
+    new_base = getattr(model, base_attr, None)
+    if new_base is not None:
+        delattr(model, base_attr)
+        _checkpoint, coverage, config, adapters = signature
+        if not adapters and new_base == (config, coverage) and all(
+            backend.is_quant_tensor(module.weight)
+            and (module.bias is None or module.bias.dtype == torch.bfloat16)
+            and not getattr(module, "network_current_names", ())
+            for _fqn, module in managed_modules
+        ):
+            setattr(model, f"network_{name}_prepare_stats", {
+                "signature": signature, "prepared_linear": 0, "quantized_linear": len(managed_modules),
+                "untouched_linear": 0, "failed_linear": 0, "failed_layers": [],
+                "active_lora_count": 0, f"{name}_linear_coverage": list(coverage),
+            })
+            setattr(model, f"network_{name}_active_config_signature", signature)
+            setattr(model, f"network_{name}_active_config_ready", True)
+            return True
 
     # Rebuilding replaces the weight and bias Parameter of every managed module (quantize_ swaps the weight for a
     # TorchAO tensor subclass, so nothing can be updated in place). CUDA graphs captured on the previous parameters

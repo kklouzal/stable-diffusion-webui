@@ -29,7 +29,7 @@ LINEAR_COVERAGE_CHOICES = [
 LINEAR_COVERAGE_DEFAULT = [LINEAR_COVERAGE_UNET_OTHER]
 OUT_FEATURE_MULTIPLE = 16
 # Suffixes of the model attributes `network_<name>_<suffix>` that mark the Lora extension's prepared active config.
-PREPARED_MARKERS = ("active_config_signature", "prepare_stats", "prepare_error", "active_config_ready")
+PREPARED_MARKERS = ("active_config_signature", "prepare_stats", "prepare_error", "active_config_ready", "new_base_config")
 
 
 @dataclasses.dataclass(frozen=True)

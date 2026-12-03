@@ -136,8 +136,7 @@ def test_artifact_contract_survives_weights_only_load(tmp_path):
     assert loaded["contract"]["runtime"]["torch"] == str(torch.__version__)
 
 
-def test_torchao_cache_rehash_records_the_identity_seen_before_hashing(monkeypatch, tmp_path):
-    # A file replaced (same size, other bytes) while it is being re-hashed must not become trusted under its new identity.
+def test_torchao_cache_rehash_rejects_a_file_replaced_while_hashing(monkeypatch, tmp_path):
     source = tmp_path / "model.safetensors"
     source.write_bytes(b"aaaa")
     metadata = torchao_model_cache.stat_source(str(source))
@@ -152,7 +151,9 @@ def test_torchao_cache_rehash_records_the_identity_seen_before_hashing(monkeypat
         return digest
 
     monkeypatch.setattr(torchao_model_cache, "sha256_file", hash_then_replace)
-    assert torchao_model_cache.file_metadata_matches(str(source), metadata)  # the bytes it hashed were the recorded ones
+    original_metadata = metadata.copy()
+    assert not torchao_model_cache.file_metadata_matches(str(source), metadata)
+    assert metadata == original_metadata
     monkeypatch.setattr(torchao_model_cache, "sha256_file", real_hash)
     assert not torchao_model_cache.file_metadata_matches(str(source), metadata)
 
@@ -231,6 +232,39 @@ def test_torchao_cache_rejects_a_payload_built_from_other_bytes(tmp_path):
 
     assert torchao_model_cache.verified_sidecar(str(source), cache_path, backend.cache_version, backend.config_name, backend.sidecar_suffix) is not None
     assert not torchao_model_cache.load_into_model(backend, _linear_model(), str(source), _only_linear, "cpu", None)
+
+
+def test_torchao_cache_rejects_replacement_during_payload_load(monkeypatch, tmp_path):
+    backend, source, _, cache_path = _saved_mxfp8_cache(tmp_path, None)
+    real_load = torchao_model_cache.torch_load_cache
+
+    def load_then_replace(filename, *args):
+        result = real_load(filename, *args)
+        replacement = tmp_path / "replacement.pt"
+        replacement.write_bytes(b"replacement")
+        os.replace(replacement, filename)
+        return result
+
+    monkeypatch.setattr(torchao_model_cache, "torch_load_cache", load_then_replace)
+    model = _linear_model()
+    original_weight, original_bias = model.linear.weight, model.linear.bias
+    assert not torchao_model_cache.load_into_model(backend, model, str(source), _only_linear, "cpu")
+    assert model.linear.weight is original_weight and model.linear.bias is original_bias
+    assert os.path.isfile(cache_path)
+
+
+def test_torchao_writer_rejects_weights_loaded_from_an_older_file_revision(tmp_path):
+    backend, source, quantized, cache_path = _saved_mxfp8_cache(tmp_path, None)
+    source_key = torchao_model_cache.cache.file_cache_key(source)
+    sidecar_path = torchao_model_cache.sidecar_path(cache_path, backend.sidecar_suffix)
+    with open(sidecar_path, "rb") as stream:
+        original_sidecar = stream.read()
+    source.write_bytes(b"replacement checkpoint")
+    assert torchao_model_cache.save_from_model(
+        backend, quantized, str(source), _only_linear, 1, 0, {}, source_file_key=source_key,
+    ) is None
+    with open(sidecar_path, "rb") as stream:
+        assert stream.read() == original_sidecar
 
 
 def test_torchao_cache_quota_covers_every_artifact_of_the_backend(monkeypatch, tmp_path):

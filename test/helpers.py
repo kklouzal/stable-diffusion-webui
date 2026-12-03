@@ -209,3 +209,14 @@ def stubbed_generation_last(data_path: str | Path) -> Iterator[tuple[types.Modul
     with stub_modules({"modules": package, "modules.paths": paths, "modules.shared": shared, "modules.scripts": scripts}):
         package.persistent_artifact_cache = load_source("modules.persistent_artifact_cache", "modules/persistent_artifact_cache.py")
         yield load_source("modules.generation_last", "modules/generation_last.py"), shared
+
+
+def patch_lora_parser(monkeypatch, networks, parse):
+    """Stand in for disk parsing with the current source identity of the fixture."""
+    def load(name, on_disk):
+        net = parse(name, on_disk)
+        net.source_key = networks.network_source_key(on_disk)
+        net.source_signature = net.source_key[1]
+        return net
+
+    monkeypatch.setattr(networks, "load_network", load)

@@ -161,7 +161,8 @@ def test_torchao_device_helper_moves_ordinary_params_and_buffers_without_module_
     assert model.ordinary_buffer.device.type == "meta"
 
 
-def test_mxfp8_cache_miss_pre_moves_model_and_does_not_pass_device_to_quantize(monkeypatch):
+@pytest.mark.parametrize("source_parameters", [{"linear.weight", "linear.bias"}, {"linear.weight"}])
+def test_mxfp8_cache_miss_pre_moves_model_and_does_not_pass_device_to_quantize(monkeypatch, source_parameters):
     import sys
 
     class QuantizeModel(torch.nn.Module):
@@ -205,11 +206,14 @@ def test_mxfp8_cache_miss_pre_moves_model_and_does_not_pass_device_to_quantize(m
     monkeypatch.setattr(sd_models.torchao_model_cache, "save_from_model", lambda *args, **kwargs: save_calls.append((args, kwargs)))
 
     timer = Timer()
-    sd_models.apply_weight_quantization(backend, model, timer, source_path="cache-miss.safetensors")
+    sd_models.apply_weight_quantization(
+        backend, model, timer, source_path="cache-miss.safetensors", source_file_key=("cache-miss.safetensors", (1,)),
+        source_parameters=source_parameters,
+    )
 
     assert model.to_calls == [((torch.device("cpu"),), {})]
     assert quantize_calls == [(model, "mxfp8-config", {"filter_fn": quantize_calls[0][2]["filter_fn"]})]
-    assert save_calls
+    assert bool(save_calls) == ("linear.bias" in source_parameters)
     assert model.first_stage_model is not None
     assert model.mxfp8_quantization_stats["cache_loaded"] is False
 

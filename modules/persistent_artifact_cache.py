@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import hashlib
 import os
 import time
@@ -52,14 +53,21 @@ def atomic_write(path: str | os.PathLike[str], data: bytes) -> None:
 
 
 @contextlib.contextmanager
-def exclusive_lock(path: str | os.PathLike[str]):
+def exclusive_lock(path: str | os.PathLike[str], *, blocking: bool = True):
     import fcntl
 
     lock_path = os.fspath(path) + ".lock"
     os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
     with open(lock_path, "a+b") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(stream, flags)
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+        else:
+            yield True
 
 
 @contextlib.contextmanager
@@ -67,11 +75,11 @@ def active_lease(path: str | os.PathLike[str]):
     lease = os.fspath(path) + ".lease." + str(os.getpid()) + "." + uuid.uuid4().hex
     fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        os.write(fd, str(time.time_ns()).encode("ascii"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
+        try:
+            os.write(fd, str(time.time_ns()).encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         yield lease
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -80,7 +88,7 @@ def active_lease(path: str | os.PathLike[str]):
 
 def has_active_lease(path: str | os.PathLike[str]) -> bool:
     base = Path(path)
-    return any(base.parent.glob(base.name + ".lease.*"))
+    return any(base.parent.glob(glob.escape(base.name) + ".lease.*"))
 
 
 def enforce_quota(
@@ -88,11 +96,12 @@ def enforce_quota(
     *,
     max_bytes: int,
     dry_run: bool = True,
+    sidecar_suffix: str = ".json",
 ) -> dict:
     """Evict oldest inactive artifact groups until total bytes fit max_bytes.
 
-    Each input is the primary artifact. Its sidecars (same path plus ``.json``)
-    are counted/deleted with it. Active leases make a group ineligible.
+    Each input is the primary artifact. Its exact sidecar path (same path plus ``sidecar_suffix``)
+    is counted and deleted with it. Active leases and concurrent writers make a group ineligible.
     """
     groups = []
     for value in artifacts:
@@ -100,27 +109,44 @@ def enforce_quota(
         if not primary.is_file():
             continue
         members = [primary]
-        members.extend(sorted(path for path in primary.parent.glob(primary.name + "*.json") if path.is_file()))
-        size = sum(member.stat().st_size for member in members)
-        atime = max(member.stat().st_atime_ns for member in members)
-        groups.append({"primary": str(primary), "members": [str(x) for x in members], "bytes": size, "atime_ns": atime, "active": has_active_lease(primary)})
-    total = sum(group["bytes"] for group in groups)
+        sidecar = Path(f"{primary}{sidecar_suffix}")
+        if sidecar.is_file():
+            members.append(sidecar)
+        try:
+            stats = [member.stat() for member in members]
+        except FileNotFoundError:
+            continue
+        size = sum(stat.st_size for stat in stats)
+        atime = max(stat.st_atime_ns for stat in stats)
+        versions = [(stat.st_dev, stat.st_ino, stat.st_ctime_ns) for stat in stats]
+        groups.append(({"primary": str(primary), "members": [str(x) for x in members], "bytes": size, "atime_ns": atime, "active": has_active_lease(primary)}, versions))
+    total = sum(group["bytes"] for group, _ in groups)
     evicted = []
     remaining = total
-    for group in sorted(groups, key=lambda item: (item["atime_ns"], item["primary"])):
+    for group, versions in sorted(groups, key=lambda item: (item[0]["atime_ns"], item[0]["primary"])):
         if remaining <= max_bytes:
             break
         if group["active"]:
             continue
+        if not dry_run:
+            with exclusive_lock(group["primary"], blocking=False) as acquired:
+                if not acquired or has_active_lease(group["primary"]):
+                    group["active"] = True
+                    continue
+                try:
+                    current = [os.stat(member) for member in group["members"]]
+                except FileNotFoundError:
+                    continue
+                if [(stat.st_dev, stat.st_ino, stat.st_ctime_ns) for stat in current] != versions:
+                    continue
+                for member in group["members"]:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(member)
         evicted.append(group)
         remaining -= group["bytes"]
-        if not dry_run:
-            for member in group["members"]:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(member)
-    return {"schema_version": SCHEMA_VERSION, "dry_run": dry_run, "max_bytes": max_bytes, "before_bytes": total, "after_bytes": remaining, "evicted": evicted, "protected": [g["primary"] for g in groups if g["active"]], "within_quota": remaining <= max_bytes}
+    return {"schema_version": SCHEMA_VERSION, "dry_run": dry_run, "max_bytes": max_bytes, "before_bytes": total, "after_bytes": remaining, "evicted": evicted, "protected": [g["primary"] for g, _ in groups if g["active"]], "within_quota": remaining <= max_bytes}
 
 
-def enforce_directory_quota(root: str | os.PathLike[str], *, max_bytes: int, dry_run: bool = True) -> dict:
+def enforce_directory_quota(root: str | os.PathLike[str], *, max_bytes: int, dry_run: bool = True, sidecar_suffix: str = ".json") -> dict:
     root = Path(root)
-    return enforce_quota(root.rglob("*.pt") if root.is_dir() else (), max_bytes=max_bytes, dry_run=dry_run)
+    return enforce_quota(root.rglob("*.pt") if root.is_dir() else (), max_bytes=max_bytes, dry_run=dry_run, sidecar_suffix=sidecar_suffix)

@@ -12,7 +12,7 @@ import torch
 from modules import cache, openclaw_env, persistent_artifact_cache, safe
 
 SUPPORTED_ROOT_NAMES = ("Stable-diffusion",)
-ARTIFACT_SCHEMA_VERSION = 2
+ARTIFACT_SCHEMA_VERSION = 3
 _CACHE_QUOTA_BYTES = openclaw_env.env_int("OPENCLAW_TORCHAO_CACHE_MAX_BYTES", 256 * 1024 ** 3, minimum=0)
 _CACHE_QUOTA_DRY_RUN = openclaw_env.env_bool("OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN", False)
 
@@ -68,9 +68,13 @@ def file_identity(filename: str) -> dict:
 
 
 def stat_source(filename: str, *, identity_trusted: bool = True) -> dict:
+    identity = file_identity(filename)
+    digest = sha256_file(filename)
+    if file_identity(filename) != identity:
+        raise RuntimeError(f"File changed while hashing TorchAO artifact input: {filename}")
     return {
-        **file_identity(filename),
-        "sha256": sha256_file(filename),
+        **identity,
+        "sha256": digest,
         "identity_trusted": identity_trusted,
     }
 
@@ -85,10 +89,9 @@ def _same_identity(identity: dict, metadata: dict) -> bool:
 def file_metadata_matches(filename: str, metadata: dict | None) -> bool:
     """True when `filename` has the bytes `metadata["sha256"]` describes; re-hashes only after its identity changed.
 
-    On a re-hash match, `metadata` takes the identity observed *before* hashing: a file replaced while it was being
-    hashed then fails the identity check next time and is hashed again, instead of being trusted under the new identity.
+    A replacement during hashing invalidates the current read and leaves `metadata` alone.
     """
-    if not metadata or not metadata.get("sha256"):
+    if not isinstance(metadata, dict) or not metadata.get("sha256"):
         return False
 
     current = file_identity(filename)
@@ -97,12 +100,12 @@ def file_metadata_matches(filename: str, metadata: dict | None) -> bool:
         # strong-hashed file. The recorded SHA-256 remains part of the trusted
         # metadata, so this path skips repeat hashing but never accepts metadata
         # that was not originally hash-backed.
-        return bool(metadata.get("identity_trusted"))
+        return metadata.get("identity_trusted") is True
 
     if current.get("path") != metadata.get("path") or current.get("size") != metadata.get("size"):
         return False
 
-    if sha256_file(filename) != metadata.get("sha256"):
+    if sha256_file(filename) != metadata.get("sha256") or file_identity(filename) != current:
         return False
 
     metadata.update(current)
@@ -201,37 +204,29 @@ def verified_sidecar(filename: str, cache_path: str, cache_version: int, config_
         return None
 
     sidecar = load_sidecar(cache_path, sidecar_suffix)
-    if not sidecar:
+    if not isinstance(sidecar, dict):
+        return None
+
+    expected_coverage = sorted(coverage) if coverage is not None else None
+    if not (
+        sidecar.get("cache_version") == cache_version
+        and sidecar.get("config") == config_name
+        and contract_matches(sidecar.get("contract"), artifact_contract(config_name, coverage))
+        and (coverage is None or sidecar.get("coverage") in (None, expected_coverage))
+    ):
         return None
 
     sidecar_source = sidecar.get("source")
     sidecar_cache = sidecar.get("cache")
-    original_source = dict(sidecar_source or {})
-    original_cache = dict(sidecar_cache or {})
-    source_matches = file_metadata_matches(filename, sidecar_source)
-    cache_matches = file_metadata_matches(cache_path, sidecar_cache)
-    if source_matches or cache_matches:
-        updated = False
-        if source_matches and sidecar_source != original_source:
-            sidecar["source"] = sidecar_source
-            updated = True
-        if cache_matches and sidecar_cache != original_cache:
-            sidecar["cache"] = sidecar_cache
-            updated = True
-        if updated:
-            persistent_artifact_cache.atomic_write(sidecar_path(cache_path, sidecar_suffix), json.dumps(sidecar, indent=2, sort_keys=True).encode("utf8"))
-
-    expected_coverage = sorted(coverage) if coverage is not None else None
-    coverage_matches = coverage is None or sidecar.get("coverage") in (None, expected_coverage)
-    matches = (
-        sidecar.get("cache_version") == cache_version
-        and sidecar.get("config") == config_name
-        and contract_matches(sidecar.get("contract"), artifact_contract(config_name, coverage))
-        and source_matches
-        and coverage_matches
-        and cache_matches
-    )
-    return sidecar if matches else None
+    if not isinstance(sidecar_source, dict) or not isinstance(sidecar_cache, dict):
+        return None
+    original_source = sidecar_source.copy()
+    original_cache = sidecar_cache.copy()
+    if not file_metadata_matches(filename, sidecar_source) or not file_metadata_matches(cache_path, sidecar_cache):
+        return None
+    if sidecar_source != original_source or sidecar_cache != original_cache:
+        persistent_artifact_cache.atomic_write(sidecar_path(cache_path, sidecar_suffix), json.dumps(sidecar, indent=2, sort_keys=True).encode("utf8"))
+    return sidecar
 
 
 def payload_source_matches(payload_source, verified_source: dict) -> bool:
@@ -271,24 +266,31 @@ def load_into_model(
     filter_fn: Callable,
     device: torch.device | str,
     coverage=None,
+    *,
+    source_file_key=None,
 ) -> bool:
     """Assign a cached quantized state for `backend` (a torchao_weight_quant.Backend) if one matches."""
     cache_dir_name, cache_version, config_name = backend.cache_dir_name, backend.cache_version, backend.config_name
     sidecar_suffix, label, is_quant_tensor = backend.sidecar_suffix, backend.label, backend.is_quant_tensor
     register_safe_globals = backend.register_safe_globals
     cache_path = cache_path_for(source_path, cache_dir_name)
-    if cache_path is None or source_path is None:
-        return False
-    sidecar = verified_sidecar(source_path, cache_path, cache_version, config_name, sidecar_suffix, coverage)
-    if sidecar is None:
+    if cache_path is None or source_path is None or not os.path.isfile(cache_path):
         return False
 
-    print(f"Loading {label} cache for {source_path} from {cache_path}", flush=True)
     try:
-        # Retention tooling treats the lease as an in-use barrier. Once the
-        # payload is deserialized, removal of the disk artifact is harmless.
-        with persistent_artifact_cache.active_lease(cache_path):
-            payload = torch_load_cache(cache_path, device, register_safe_globals)
+        # The payload and its verified sidecar belong to one commit. Hold the writer/eviction lock until the
+        # payload has been deserialized, including any durable update to the sidecar's stat fields.
+        with persistent_artifact_cache.exclusive_lock(cache_path):
+            if source_file_key is not None and cache.file_cache_key(source_path) != source_file_key:
+                return False
+            sidecar = verified_sidecar(source_path, cache_path, cache_version, config_name, sidecar_suffix, coverage)
+            if sidecar is None:
+                return False
+            print(f"Loading {label} cache for {source_path} from {cache_path}", flush=True)
+            with persistent_artifact_cache.active_lease(cache_path):
+                payload = torch_load_cache(cache_path, device, register_safe_globals)
+            if any(not _same_identity(file_identity(path), sidecar[key]) for path, key in ((source_path, "source"), (cache_path, "cache"))):
+                return False
     except Exception as e:
         print(f"Ignoring unreadable {label} cache {cache_path}: {e}")
         return False
@@ -311,23 +313,33 @@ def load_into_model(
 
     tensors = payload.get("tensors", {})
     metadata = payload.get("metadata", {})
+    if not isinstance(tensors, dict) or not isinstance(metadata, dict):
+        print(f"Ignoring malformed {label} cache {cache_path}: the tensor and metadata fields must be mappings")
+        return False
     eligible_modules = list(iter_eligible_linear_modules(model, filter_fn))
     print(f"Validating {label} cache for {source_path}: expected {len(eligible_modules)} Linear modules", flush=True)
     missing = []
     incompatible = []
     for fqn, module in eligible_modules:
         entry = tensors.get(fqn)
-        weight = entry.get("weight") if entry is not None else None
+        weight = entry.get("weight") if isinstance(entry, dict) else None
         if not is_quant_tensor(weight):
             missing.append(fqn)
             continue
         expected_shape = list(module.weight.shape) if module.weight is not None else []
-        weight_meta = metadata.get(fqn, {}).get("weight", {})
+        layer_meta = metadata.get(fqn, {})
+        if not isinstance(layer_meta, dict):
+            return False
+        weight_meta = layer_meta.get("weight", {})
+        if not isinstance(weight_meta, dict):
+            return False
         cached_shape = list(getattr(weight, "shape", []) or weight_meta.get("shape", []))
         if cached_shape != expected_shape or not metadata_matches(weight, weight_meta, device):
             incompatible.append({"name": fqn, "expected": expected_shape, "cached": tensor_meta(weight)})
         bias = entry.get("bias")
-        bias_meta = metadata.get(fqn, {}).get("bias")
+        bias_meta = layer_meta.get("bias")
+        if (bias is not None and not torch.is_tensor(bias)) or (bias_meta is not None and not isinstance(bias_meta, dict)):
+            return False
         if not cached_bias_matches(bias, bias_meta, module, device):
             expected_bias = None if module.bias is None else list(module.bias.shape)
             cached_bias = None if bias is None else tensor_meta(bias)
@@ -340,17 +352,21 @@ def load_into_model(
         print(f"Ignoring incompatible {label} cache {cache_path}: {incompatible[:5]}")
         return False
 
+    # Materialize every Parameter wrapper before assignment so a failure cannot leave a partially cached model.
+    try:
+        replacements = [
+            (module, torch.nn.Parameter(tensors[fqn]["weight"], requires_grad=False),
+             parameter_on_device(bias, device) if (bias := tensors[fqn].get("bias")) is not None else None)
+            for fqn, module in eligible_modules
+        ]
+    except (TypeError, RuntimeError, ValueError) as error:
+        print(f"Ignoring incompatible {label} cache {cache_path}: {error}")
+        return False
+
     print(f"Assigning {label} cache for {source_path}: {len(eligible_modules)} Linear modules", flush=True)
-    with torch.no_grad():
-        for fqn, module in eligible_modules:
-            entry = tensors[fqn]
-            # The same frozen Parameter wrapper quantize_() installs, so a cached load leaves the module as a fresh one.
-            module._parameters["weight"] = torch.nn.Parameter(entry["weight"], requires_grad=False)
-            bias = entry.get("bias")
-            if bias is not None:
-                module._parameters["bias"] = parameter_on_device(bias, device)
-            elif module.bias is not None:
-                module._parameters["bias"] = None
+    for module, weight, bias in replacements:
+        module._parameters["weight"] = weight
+        module._parameters["bias"] = bias
 
     print(f"Loaded {label} cache for {source_path} from {cache_path}", flush=True)
     return True
@@ -365,6 +381,8 @@ def save_from_model(
     skipped_linear: int,
     skipped_reasons: dict,
     coverage=None,
+    *,
+    source_file_key=None,
 ) -> Optional[str]:
     """Persist `model`'s quantized Linear state for `backend` (a torchao_weight_quant.Backend)."""
     cache_dir_name, cache_version, config_name = backend.cache_dir_name, backend.cache_version, backend.config_name
@@ -387,7 +405,11 @@ def save_from_model(
             "bias": tensor_meta(module.bias) if module.bias is not None else None,
         }
 
+    if source_file_key is not None and cache.file_cache_key(source_path) != source_file_key:
+        return None
     source_stat = stat_source(source_path)
+    if source_file_key is not None and cache.file_cache_key(source_path) != source_file_key:
+        return None
     payload = {
         "cache_version": cache_version,
         "config": config_name,
@@ -402,6 +424,8 @@ def save_from_model(
     }
 
     with persistent_artifact_cache.exclusive_lock(cache_path):
+        if source_file_key is not None and cache.file_cache_key(source_path) != source_file_key:
+            return None
         # Readers never observe a partially serialized artifact (atomic replace). The sidecar is the commit record: a
         # crash before it is published leaves an artifact that validation rejects. Writers are serialized per destination.
         persistent_artifact_cache.atomic_write_with(cache_path, lambda stream: torch.save(payload, stream))
@@ -422,7 +446,9 @@ def save_from_model(
     # just the subdirectory of this checkpoint.
     parts = Path(cache_path).parts
     quota_root = Path(*parts[:parts.index(cache_dir_name) + 1])
-    quota = persistent_artifact_cache.enforce_directory_quota(quota_root, max_bytes=_CACHE_QUOTA_BYTES, dry_run=_CACHE_QUOTA_DRY_RUN)
+    quota = persistent_artifact_cache.enforce_directory_quota(
+        quota_root, max_bytes=_CACHE_QUOTA_BYTES, dry_run=_CACHE_QUOTA_DRY_RUN, sidecar_suffix=sidecar_suffix,
+    )
     if quota["evicted"] or not quota["within_quota"]:
         print(f"{label} cache quota: {json.dumps(quota, sort_keys=True)}", flush=True)
     print(f"Created {label} cache for {source_path} -> {cache_path}")

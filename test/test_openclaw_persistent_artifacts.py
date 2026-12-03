@@ -44,6 +44,22 @@ def test_quota_order_bounds_dry_run_and_active_lease(tmp_path):
         assert paths[0].exists() and not paths[1].exists() and not paths[2].exists()
 
 
+def test_quota_respects_writer_lock_and_exact_sidecar_names(tmp_path):
+    artifact = tmp_path / "artifact [1].pt"
+    sidecar = Path(f"{artifact}.json")
+    unrelated = Path(f"{artifact}.another.pt.json")
+    for path in (artifact, sidecar, unrelated):
+        path.write_bytes(b"data")
+    with persistent_artifact_cache.exclusive_lock(artifact):
+        report = persistent_artifact_cache.enforce_quota([artifact], max_bytes=0, dry_run=False)
+        assert report["protected"] == [str(artifact)]
+        assert not report["within_quota"] and artifact.exists() and sidecar.exists()
+
+    report = persistent_artifact_cache.enforce_quota([artifact], max_bytes=0, dry_run=False)
+    assert report["within_quota"] and not artifact.exists() and not sidecar.exists()
+    assert unrelated.read_bytes() == b"data"
+
+
 def test_atomic_write_with_failing_writer_keeps_the_old_file_and_no_partial(tmp_path):
     path = tmp_path / "artifact.pt"
     path.write_bytes(b"old")

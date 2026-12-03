@@ -1,9 +1,12 @@
 """The conditioning cache keys on the LoRA state the text encoders run with: U-Net-only changes hit, text encoder
 changes miss (networks.current_text_encoder_state_identity)."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from test.helpers import patch_lora_parser
 
 
 TE_LAYER = "0_transformer_text_model_encoder_layers_0_mlp_fc1"
@@ -22,8 +25,8 @@ def networks(lora_networks, monkeypatch):
         parsed[name] = net
     monkeypatch.setattr(networks, "available_networks", {name: net.network_on_disk for name, net in parsed.items()}, raising=False)
     monkeypatch.setattr(networks, "available_network_aliases", dict(networks.available_networks), raising=False)
-    monkeypatch.setattr(networks, "network_file_signature", lambda filename: ("sha256", str(filename)))
-    monkeypatch.setattr(networks, "load_network", lambda name, on_disk: parsed[name])
+    monkeypatch.setattr(networks, "network_file_signature", lambda filename: ("sha256", Path(filename).name))
+    patch_lora_parser(monkeypatch, networks, lambda name, on_disk: parsed[name])
     monkeypatch.setitem(networks.shared.opts.data, "lora_functional", False)
     return networks
 
