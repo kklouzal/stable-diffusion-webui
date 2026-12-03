@@ -708,7 +708,7 @@ def load_network(name, network_on_disk):
     if aliases_by_layer and shared.opts.disable_mmap_load_safetensors and filename.lower().endswith(".safetensors"):
         from safetensors import safe_open
 
-        with safe_open(filename, framework="pt", device="cpu") as adapter:
+        with safe_open(filename, framework="pt", device="cpu", backend="pread") as adapter:
             offsets = {key: index for index, key in enumerate(adapter.offset_keys())}
         if cache.file_revision(os.stat(filename)) != cache.file_revision(before):
             raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensor order")
