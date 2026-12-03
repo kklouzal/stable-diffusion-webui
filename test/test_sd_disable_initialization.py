@@ -196,6 +196,36 @@ def test_root_level_parameter_keys_load_with_the_default_dtype(ram_optimization,
     torch.testing.assert_close(model.scale.detach(), torch.tensor([1.5, 2.5], dtype=torch.float64))
 
 
+def test_meta_packed_attention_uses_the_converted_checkpoint_dtype(ram_optimization, class_dicts):
+    def model():
+        parent = torch.nn.Module()
+        parent.conditioner = torch.nn.MultiheadAttention(4, 1, batch_first=True, dtype=torch.float32)
+        parent.conditioner.register_buffer("neg_mask", torch.zeros(1, dtype=torch.float64))
+        return parent
+
+    reference = model()
+    checkpoint = {
+        name: torch.linspace(-0.5, 0.5, weight.numel()).reshape_as(weight).to(torch.bfloat16)
+        for name, weight in reference.named_parameters()
+    }
+    checkpoint["conditioner.neg_mask"] = torch.tensor([1.0 + 2**-40], dtype=torch.float64)
+    reference.load_state_dict(checkpoint)
+
+    with sd_disable_initialization.InitializeOnMeta():
+        loaded = model()
+    assert loaded.conditioner.in_proj_weight.is_meta
+
+    with sd_disable_initialization.LoadStateDictOnMeta(checkpoint, device="cpu", weight_dtype_conversion={"conditioner": torch.float32}):
+        loaded.load_state_dict(checkpoint)
+
+    assert not checkpoint
+    assert all(weight.dtype == torch.float32 for weight in loaded.conditioner.parameters())
+    torch.testing.assert_close(loaded.conditioner.neg_mask, reference.conditioner.neg_mask, rtol=0, atol=0)
+    q = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded.conditioner(q, q, q), reference.conditioner(q, q, q), rtol=0, atol=0)
+
+
 def test_failed_install_restores_everything_and_releases_the_lock(monkeypatch, class_dicts):
     class BrokenOpenClip:
         def __getattr__(self, name):

@@ -253,7 +253,8 @@ class LoadStateDictOnMeta(ReplaceHelper):
                 key = prefix + name
                 sd_param = sd.pop(key, None)
                 if sd_param is not None:
-                    state_dict[key] = sd_param.to(dtype=self.get_weight_dtype(key))
+                    sd_param = sd_param.to(dtype=self.get_weight_dtype(key))
+                    state_dict[key] = sd_param
                     used_param_keys.append(key)
 
                 if param.is_meta:
