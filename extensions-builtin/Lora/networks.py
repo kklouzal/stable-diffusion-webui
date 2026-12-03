@@ -1572,12 +1572,21 @@ def network_LayerNorm_load_state_dict(self, *args, **kwargs):
     return originals.LayerNorm_load_state_dict(self, *args, **kwargs)
 
 
-def network_MultiheadAttention_forward(self, *args, **kwargs):
+def network_MultiheadAttention_forward(self, query, key, value, *args, **kwargs):
     network_apply_weights(self)
     if shared.opts.lora_functional:
         # Stock MHA reads out_proj's parameters directly, bypassing Linear.forward.
         network_apply_weights(self.out_proj)
-    return originals.MultiheadAttention_forward(self, *args, **kwargs)
+    if (
+        self.in_proj_bias is not None and self.out_proj.bias is None
+        and query is key is value and self.batch_first and query.ndim == 3 and not self.training
+    ):
+        # Batched self-attention can take the native fast path, which requires an output bias when there is an input
+        # bias. Give key and value a same-shape view to select MHA's ordinary path with the same input elements.
+        if query.is_nested or query.layout != torch.strided:
+            raise RuntimeError("Mixed-bias LoRA attention requires dense query, key and value tensors")
+        key = value = query.view_as(query)
+    return originals.MultiheadAttention_forward(self, query, key, value, *args, **kwargs)
 
 
 def network_MultiheadAttention_load_state_dict(self, *args, **kwargs):

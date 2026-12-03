@@ -348,6 +348,67 @@ def _vae_file(tmp_path, seed):
     return str(path), state_dict
 
 
+def test_checkpoint_without_vae_fails_before_load_when_no_external_vae_resolves(monkeypatch):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    model = TinySD()
+    original = {key: value.clone() for key, value in model.state_dict().items()}
+    info, checkpoint = _checkpoint("without-vae", 7)
+    checkpoint = {key: value for key, value in checkpoint.items() if not key.startswith("first_stage_model.")}
+
+    with pytest.raises(RuntimeError, match="without-vae.*no embedded VAE weights"):
+        sd_models.load_model_weights(model, info, checkpoint, sd_models.Timer())
+
+    assert model.state_dict().keys() == original.keys()
+    assert all(torch.equal(value, original[key]) for key, value in model.state_dict().items())
+    assert not hasattr(model, "sd_checkpoint_info")
+
+
+def test_automatic_external_vae_has_no_embedded_restore_target(monkeypatch, tmp_path):
+    resolve = sd_vae.resolve_vae
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=False)
+    monkeypatch.setattr(sd_vae, "resolve_vae", resolve)
+    monkeypatch.setattr(sd_vae, "load_vae", _REAL_LOAD_VAE)
+    monkeypatch.setitem(shared.opts.data, "sd_vae", "Automatic")
+    monkeypatch.setitem(shared.opts.data, "sd_vae_checkpoint_cache", 0)
+    monkeypatch.setattr(shared.cmd_opts, "vae_path", None)
+
+    sidecar, sidecar_weights = _vae_file(tmp_path, 7)
+    replacement, replacement_weights = _vae_file(tmp_path, 8)
+    monkeypatch.setattr(sd_vae, "vae_dict", {"vae7.safetensors": sidecar})
+    weights_by_path = {sidecar: sidecar_weights, replacement: replacement_weights}
+    monkeypatch.setattr(sd_vae, "load_vae_dict", lambda filename, map_location: weights_by_path[filename])
+    info, checkpoint = _checkpoint("vae7", 1)
+    checkpoint = {key: value for key, value in checkpoint.items() if not key.startswith("first_stage_model.")}
+    model = TinySD()
+
+    sd_models.load_model_weights(model, info, checkpoint, sd_models.Timer())
+    assert model.loaded_vae_file == sidecar
+    assert model.base_vae is None
+    assert all(torch.equal(value, sidecar_weights[key].to(value.dtype)) for key, value in model.first_stage_model.state_dict().items())
+
+    assert sd_vae.reload_vae_weights(model, vae_file=replacement) is model
+    recorder.events.clear()
+    with pytest.raises(RuntimeError, match="vae7.*no embedded VAE weights"):
+        sd_vae.reload_vae_weights(model, vae_file=None)
+
+    assert recorder.events == []
+    assert sd_vae.loaded_vae_file == model.loaded_vae_file == replacement
+    assert model.base_vae is None
+    assert all(torch.equal(value, replacement_weights[key].to(value.dtype)) for key, value in model.first_stage_model.state_dict().items())
+
+
+def test_parameterless_first_stage_does_not_require_external_weights(monkeypatch):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    info, checkpoint = _checkpoint("identity", 4)
+    checkpoint = {key: value for key, value in checkpoint.items() if not key.startswith("first_stage_model.")}
+    model = TinySD()
+    model.first_stage_model = torch.nn.Identity()
+
+    sd_models.load_model_weights(model, info, checkpoint, sd_models.Timer())
+    assert model.sd_checkpoint_info is info
+    assert not model.requires_external_vae
+
+
 def _switch_vae(monkeypatch, tmp_path, device, *, unified):
     """reload_vae_weights to a VAE file and back to the checkpoint's own VAE, through the real load_vae."""
     recorder = _environment(monkeypatch, device, unified=unified)

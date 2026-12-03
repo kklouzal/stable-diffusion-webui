@@ -99,7 +99,7 @@ def test_unmarked_uncond_is_padded_with_the_empty_prompt_as_before(denoiser):
 
 
 def test_padding_uses_the_active_text_lora_and_refreshes_after_publication(denoiser, monkeypatch):
-    from modules import openclaw_cache_epochs, sd_hijack
+    from modules import devices, openclaw_cache_epochs, sd_hijack
 
     denoiser, baseline = denoiser
     uncond = prompt_parser.reconstruct_cond_batch(learned_uncond(["", "blurry"]), 1)
@@ -114,6 +114,7 @@ def test_padding_uses_the_active_text_lora_and_refreshes_after_publication(denoi
         return {"crossattn": torch.full_like(baseline, publication)}
 
     monkeypatch.setattr(shared.sd_model, "get_learned_conditioning", encode_active, raising=False)
+    monkeypatch.setattr(devices, "dtype", torch.float32)
     monkeypatch.setattr(sd_hijack.model_hijack, "extra_generation_params", {"Emphasis": "request"})
     monkeypatch.setattr(openclaw_cache_epochs, "epoch_subset", lambda dimensions: tuple((key, publication) for key in dimensions))
     monkeypatch.setitem(sys.modules, "networks", SimpleNamespace(
@@ -131,6 +132,12 @@ def test_padding_uses_the_active_text_lora_and_refreshes_after_publication(denoi
     _, padded = denoiser.pad_cond_uncond(cond, uncond)
     assert torch.equal(padded["crossattn"][1, TOKENS:], torch.full_like(baseline[0], 3))
     assert encoded == [2, 3]
+
+    denoiser.p = SimpleNamespace(get_conds=lambda: (cond, uncond))
+    denoiser.sampler.sampler_extra_args = {}
+    denoiser.update_inner_model()
+    denoiser.pad_cond_uncond(cond, uncond)
+    assert encoded == [2, 3, 3]
     assert shared.sd_model.cond_stage_model_empty_prompt is baseline
     assert sd_hijack.model_hijack.extra_generation_params == {"Emphasis": "request"}
 

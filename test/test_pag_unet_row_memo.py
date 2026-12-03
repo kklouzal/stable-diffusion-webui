@@ -269,6 +269,7 @@ class Harness:
             "modules.script_callbacks": self.script_callbacks,
             "modules.sd_unet_row_memo": self.row_memo,
             "modules.sd_sampler_step": load_source("modules.sd_sampler_step", "modules/sd_sampler_step.py"),
+            "modules.openclaw_cache_epochs": load_source("modules.openclaw_cache_epochs", "modules/openclaw_cache_epochs.py"),
             "modules.processing": stub("modules.processing", StableDiffusionProcessing=type("StableDiffusionProcessing", (), {})),
         }
         self.modules["modules.devices"] = stub(

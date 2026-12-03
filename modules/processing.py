@@ -845,7 +845,7 @@ def decoded_images_device():
 
 def decode_latent_batch(model, batch):
     """Decode a latent batch with the VAE onto decoded_images_device(), checking the UNet output and the decode for
-    NaNs (a NaN decode retries once in the auto_vae_precision dtype; an OOM decodes one sample at a time)."""
+    nonfinite values. A nonfinite decode retries once in the auto_vae_precision dtype. An OOM decodes one sample at a time."""
     target_device = decoded_images_device()
 
     def decode_single_samples(current_batch):

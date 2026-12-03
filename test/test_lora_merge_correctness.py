@@ -781,6 +781,37 @@ def test_quant_projection_bias_is_part_of_effective_weights(bf16_lora, monkeypat
     assert torch.equal(seen_bias[0], torch.cat([torch.zeros(8), vector, torch.zeros(8)]).bfloat16())
 
 
+def test_biasless_mha_inference_accepts_a_lora_input_bias(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    monkeypatch.setattr(networks, "originals", SimpleNamespace(MultiheadAttention_forward=torch.nn.MultiheadAttention.forward))
+    layer, _ = _qkv_layer("mha")
+    layer.eval()
+    with torch.no_grad():
+        layer.in_proj_weight.zero_()
+        layer.out_proj.weight.copy_(torch.eye(8, dtype=torch.bfloat16))
+
+    adapter = _net(networks, "value-bias")
+    key = f"{layer.network_layer_name}_v_proj"
+    bias = torch.arange(1, 9, dtype=torch.float32) / 16
+    weights = networks.network.NetworkWeights(key, key, {"diff": torch.zeros(8, 8), "diff_b": bias}, layer)
+    adapter.modules[key] = networks.network_full.NetworkModuleFull(adapter, weights)
+    networks._set_loaded_networks([adapter])
+    enabled = torch.backends.mha.get_fastpath_enabled()
+
+    # Two identical value rows and zero queries/keys give exact 1/2 attention weights.
+    x = torch.ones((1, 8, 2), dtype=torch.bfloat16).transpose(1, 2)
+    with torch.inference_mode():
+        result, _ = networks.network_MultiheadAttention_forward(layer, query=x, key=x, value=x, need_weights=False)
+        assert layer.in_proj_bias is not None and layer.out_proj.bias is None
+        assert torch.equal(result, bias.bfloat16().expand_as(x))
+
+        networks._set_loaded_networks([])
+        cleared, _ = networks.network_MultiheadAttention_forward(layer, x, x, x, need_weights=False)
+        assert layer.in_proj_bias is None
+        assert torch.equal(cleared, torch.zeros_like(x))
+    assert torch.backends.mha.get_fastpath_enabled() == enabled
+
+
 def test_functional_empty_stack_restores_previous_merge(bf16_lora, monkeypatch):
     networks = bf16_lora
     layer = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
