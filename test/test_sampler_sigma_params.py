@@ -10,6 +10,7 @@ import inspect
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from test.helpers import add_repositories_to_sys_path, init_shared
 
@@ -25,7 +26,7 @@ DEFAULTS = dict(s_churn=0.0, s_tmin=0.0, s_tmax=0.0, s_noise=1.0)
 @pytest.fixture
 def make_sampler(monkeypatch):
     model_data = sd_models.SdModelData()
-    model_data.sd_model = SimpleNamespace(model=SimpleNamespace(conditioning_key="crossattn"), create_denoiser=lambda: SimpleNamespace())
+    model_data.sd_model = SimpleNamespace(model=SimpleNamespace(conditioning_key="crossattn"), alphas_cumprod=torch.ones(1), create_denoiser=lambda: SimpleNamespace())
     model_data.was_loaded_at_least_once = True
     monkeypatch.setattr(sd_models, "model_data", model_data)
 

@@ -28,6 +28,7 @@ def load_kdiffusion_module():
     )
     opts = types.SimpleNamespace(
         always_discard_next_to_last_sigma=False,
+        enable_quantization=False,
         use_old_karras_scheduler_sigmas=False,
         sigma_min=0,
         sigma_max=0,
@@ -71,6 +72,14 @@ def load_kdiffusion_module():
         default_rho=-1,
         need_inner_model=True,
     )
+    class CFGDenoiser(torch.nn.Module):
+        def __init__(self, sampler):
+            super().__init__()
+            self.reset_model_wrap()
+
+        def reset_model_wrap(self):
+            self.model_wrap = None
+
     stubs = {
         # A package on the real directory: the unstubbed submodules the loaded files import (openclaw_cache_epochs,
         # openclaw_env) come from disk.
@@ -90,7 +99,7 @@ def load_kdiffusion_module():
         "modules.sd_samplers_extra": module("modules.sd_samplers_extra", restart_sampler=lambda *args, **kwargs: None),
         "modules.sd_samplers_cfg_denoiser": module(
             "modules.sd_samplers_cfg_denoiser",
-            CFGDenoiser=type("CFGDenoiser", (torch.nn.Module,), {"__init__": lambda self, sampler: torch.nn.Module.__init__(self)}),
+            CFGDenoiser=CFGDenoiser,
         ),
         "modules.sd_schedulers": module("modules.sd_schedulers", schedulers=[], schedulers_map={"Align Your Steps": scheduler}),
         "modules.script_callbacks": module(
@@ -111,13 +120,15 @@ def load_kdiffusion_module():
 
 
 def make_sampler(module, model_sigmas=None, quantize=False):
-    sampler = object.__new__(module.KDiffusionSampler)
-    sampler.config = types.SimpleNamespace(name="DPM++ SDE", options={})
-    sampler.funcname = "sample_euler"
-    sampler.model_wrap = types.SimpleNamespace(
-        sigmas=model_sigmas if model_sigmas is not None else torch.tensor([0.1, 1.0, 10.0]),
-        quantize=quantize,
+    shared = module.shared
+    shared.opts.enable_quantization = quantize
+    shared.sd_model.alphas_cumprod = model_sigmas if model_sigmas is not None else torch.tensor([0.1, 1.0, 10.0])
+    shared.sd_model.create_denoiser = lambda: types.SimpleNamespace(
+        sigmas=shared.sd_model.alphas_cumprod.clone(),
+        quantize=shared.opts.enable_quantization,
     )
+    sampler = module.KDiffusionSampler(lambda *args, **kwargs: None, shared.sd_model)
+    sampler.config = types.SimpleNamespace(name="DPM++ SDE", options={})
     return sampler
 
 
@@ -185,6 +196,8 @@ class KDiffusionSigmasCacheTests(unittest.TestCase):
             parameterization="eps",
             sd_checkpoint_info=types.SimpleNamespace(filename="sdxl.safetensors", shorthash="sdxl"),
             model=types.SimpleNamespace(conditioning_key="crossattn"),
+            alphas_cumprod=shared.sd_model.alphas_cumprod,
+            create_denoiser=shared.sd_model.create_denoiser,
         )
         sdxl_sigmas = sampler.get_sigmas(make_processing(), 20)
 

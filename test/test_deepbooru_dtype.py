@@ -1,5 +1,6 @@
 import contextlib
 
+import pytest
 import torch
 from PIL import Image
 
@@ -30,3 +31,33 @@ def test_tag_multi_accepts_bfloat16_model_output(monkeypatch):
     tagger.model = FakeDeepDanbooru()
 
     assert tagger.tag_multi(Image.new("RGB", (64, 64))) == "(1girl:0.898), (sky:0.699)"
+
+
+
+def test_cached_deepbooru_validates_checkpoint_before_publication_and_tracks_source(tmp_path, monkeypatch):
+    path = tmp_path / "model.pt"
+    torch.save({}, path)
+    monkeypatch.setattr(deepbooru.modelloader, "load_models", lambda **_kwargs: [str(path)])
+    monkeypatch.setattr(deepbooru.deepbooru_model, "DeepDanbooruModel", lambda: torch.nn.Linear(1, 1, bias=False))
+    monkeypatch.setattr(devices, "dtype", torch.float32)
+    tagger = deepbooru.DeepDanbooru()
+
+    with pytest.raises(RuntimeError, match="Missing key"):
+        tagger.load()
+    assert tagger.model is None
+
+    torch.save({"weight": torch.tensor([[2.0]])}, path)
+    tagger.load()
+    first = tagger.model
+    tagger.load()
+    assert tagger.model is first and tagger.model.weight.item() == 2
+
+    replacement = tmp_path / "replacement.pt"
+    torch.save({"weight": torch.tensor([[3.0]])}, replacement)
+    replacement.replace(path)
+    tagger.load()
+    assert tagger.model is not first and tagger.model.weight.item() == 3
+
+    monkeypatch.setattr(devices, "dtype", torch.bfloat16)
+    tagger.load()
+    assert tagger.model.weight.dtype == torch.bfloat16 and tagger.model.weight.item() == 3

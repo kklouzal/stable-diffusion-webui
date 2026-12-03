@@ -41,8 +41,11 @@ def load_timesteps_sampler_module(device=None):
             self.model_wrap = None
             self.p = None
 
-        def update_inner_model(self):
+        def reset_model_wrap(self):
             self.model_wrap = None
+
+        def update_inner_model(self):
+            self.reset_model_wrap()
             cond, uncond = self.p.get_conds()
             self.sampler.sampler_extra_args["cond"] = cond
             self.sampler.sampler_extra_args["uncond"] = uncond
@@ -51,6 +54,10 @@ def load_timesteps_sampler_module(device=None):
         def __init__(self, funcname):
             self.funcname = funcname
             self.config = None
+
+        def refresh_model_wrap(self):
+            # The timestep tests supply the denoiser rather than loading actual checkpoints.
+            pass
 
     class SamplerData(tuple):
         def __new__(cls, name, constructor, aliases, options):

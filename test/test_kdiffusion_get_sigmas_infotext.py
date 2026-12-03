@@ -18,8 +18,7 @@ from modules import sd_models, sd_samplers, sd_samplers_common, sd_samplers_kdif
 class Wrapper:
     """A k-diffusion wrapper stand-in: its device sigma table and its own schedule (the model default)."""
 
-    def __init__(self):
-        alphas = torch.linspace(0.9991, 0.0047, 1000, dtype=torch.float64).float()
+    def __init__(self, alphas):
         self.sigmas = ((1 - alphas) / alphas) ** 0.5
         self.quantize = False
 
@@ -29,7 +28,12 @@ class Wrapper:
 
 @pytest.fixture
 def make_sampler(monkeypatch):
-    model = SimpleNamespace(model=SimpleNamespace(conditioning_key="crossattn"), create_denoiser=Wrapper, sd_checkpoint_info=None)
+    alphas = torch.linspace(0.9991, 0.0047, 1000, dtype=torch.float64).float()
+    model = SimpleNamespace(
+        model=SimpleNamespace(conditioning_key="crossattn"), sd_checkpoint_info=None,
+        alphas_cumprod=alphas, alphas_cumprod_original=alphas,
+    )
+    model.create_denoiser = lambda: Wrapper(model.alphas_cumprod)
     model_data = sd_models.SdModelData()
     model_data.sd_model, model_data.was_loaded_at_least_once = model, True
     monkeypatch.setattr(sd_models, "model_data", model_data)
@@ -103,3 +107,47 @@ def test_sigma_table_is_copied_to_the_host_once_per_wrapper(make_sampler, monkey
     with torch.no_grad():
         sampler.model_wrap.sigmas.add_(1)  # tracked in-place change (outside inference mode)
     assert torch.equal(sd_samplers_common.cpu_sigmas(sampler.model_wrap), table * 2 + 1)
+
+
+
+def test_img2img_schedule_reconciles_the_current_override_before_using_cached_sigmas(make_sampler, monkeypatch):
+    monkeypatch.setattr(shared, "device", torch.device("cpu"))
+    monkeypatch.setitem(shared.opts.data, "use_downcasted_alpha_bar", False)
+    monkeypatch.setitem(shared.opts.data, "sd_noise_schedule", "Default")
+    model = shared.sd_model
+    before_override = make_sampler("Euler a")
+    p = processing()
+    original = before_override.get_sigmas(p, 12)
+
+    monkeypatch.setitem(shared.opts.data, "sd_noise_schedule", "Zero Terminal SNR")
+    sd_models.apply_alpha_schedule_override(model, p)
+    overridden = before_override.get_sigmas(p, 12)
+    assert torch.equal(overridden, make_sampler("Euler a").get_sigmas(p, 12))
+    assert not torch.equal(overridden, original)
+
+    # Img2img builds the next sampler before applying its own options, while the previous
+    # request's alpha tensor can still be on the model.
+    previous_request_sampler = make_sampler("Euler a")
+    monkeypatch.setitem(shared.opts.data, "sd_noise_schedule", "Default")
+    sd_models.apply_alpha_schedule_override(model, p)
+    restored = previous_request_sampler.get_sigmas(p, 12)
+    assert torch.equal(restored, original)
+    assert previous_request_sampler.model_wrap is previous_request_sampler.model_wrap_cfg.inner_model
+
+
+def test_sampling_stage_rebinds_to_base_after_refiner_consumed_the_cfg_wrapper(make_sampler, monkeypatch):
+    sampler = make_sampler("Euler a")
+    base = shared.sd_model
+    p = processing()
+    expected = sampler.get_sigmas(p, 12)
+    cfg = sampler.model_wrap_cfg
+    refiner = SimpleNamespace(model=base.model, alphas_cumprod=base.alphas_cumprod / 2)
+    refiner.create_denoiser = lambda: Wrapper(refiner.alphas_cumprod)
+    monkeypatch.setattr(sd_models.model_data, "sd_model", refiner)
+    cfg.reset_model_wrap()
+    refiner_wrapper = cfg.inner_model
+
+    monkeypatch.setattr(sd_models.model_data, "sd_model", base)
+    assert torch.equal(sampler.get_sigmas(p, 12), expected)
+    assert sampler.model_wrap is cfg.inner_model
+    assert sampler.model_wrap is not refiner_wrapper

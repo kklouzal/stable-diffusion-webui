@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from test.helpers import load_source, module
+from test.helpers import load_source, module, stub_modules
 
 torch = pytest.importorskip("torch")
 cv2 = pytest.importorskip("cv2")
@@ -17,10 +17,13 @@ cv2 = pytest.importorskip("cv2")
 
 @pytest.fixture()
 def fr_utils():
+    from modules import cache
+
     stubs = {
         "modules": module("modules", package=True),
         "modules.shared": module("modules.shared", opts=SimpleNamespace(face_restoration_unload=False, face_restoration_model=None), face_restorers=[]),
         "modules.devices": module("modules.devices", torch_gc=lambda: None, cpu=torch.device("cpu")),
+        "modules.cache": cache,
     }
     stubs["modules.face_restoration"] = load_source("modules.face_restoration", "modules/face_restoration.py", stubs)
     return load_source("modules.face_restoration_utils", "modules/face_restoration_utils.py", stubs)
@@ -103,3 +106,47 @@ def test_failed_face_inference_fails_instead_of_pasting_the_unrestored_crop(fr_u
         fr_utils.restore_with_face_helper(np.zeros((8, 8, 3), dtype=np.uint8), helper, broken, torch.device("cpu"))
     assert helper.restored == []
     assert helper.cleaned == 2  # before detection and in the finally block
+
+
+
+def test_face_restoration_reloads_changed_restorer_and_detection_sources(fr_utils, tmp_path, monkeypatch):
+    weights = tmp_path / "restorer.pth"
+    detector = tmp_path / "detection_Resnet50_Final.pth"
+    parser = tmp_path / "parsing_parsenet.pth"
+    for path in (weights, detector, parser):
+        path.write_bytes(b"first")
+
+    restorer_loads = []
+    helper_loads = []
+
+    def load_spandrel_model(path, **kwargs):
+        restorer_loads.append(path.read_bytes())
+        return SimpleNamespace(model=torch.nn.Identity())
+
+    def load_helper(device, root):
+        assert root == tmp_path
+        helper_loads.append((detector.read_bytes(), parser.read_bytes()))
+        return SimpleNamespace(face_det=torch.nn.Identity(), face_parse=torch.nn.Identity())
+
+    monkeypatch.setattr(fr_utils, "create_face_helper", load_helper)
+    monkeypatch.setattr(fr_utils, "restore_with_face_helper", lambda image, helper, restore_face, device: image)
+
+    class Restorer(fr_utils.CommonFaceRestoration):
+        def get_device(self):
+            return torch.device("cpu")
+
+        def load_net(self):
+            return self.load_spandrel_net(weights, "Test")
+
+    loader = module("modules.modelloader", load_spandrel_model=load_spandrel_model)
+    stubs = {"modules": module("modules", package=True, modelloader=loader), "modules.modelloader": loader}
+    restorer = Restorer(str(tmp_path), helper_path=tmp_path)
+    with stub_modules(stubs):
+        for _ in range(2):
+            restorer.restore_with_helper(None, None)
+        weights.write_bytes(b"second")
+        parser.write_bytes(b"updated")
+        restorer.restore_with_helper(None, None)
+
+    assert restorer_loads == [b"first", b"second"]
+    assert helper_loads == [(b"first", b"first"), (b"first", b"updated")]

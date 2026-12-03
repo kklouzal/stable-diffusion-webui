@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,3 +59,27 @@ def test_failed_category_download_is_retried_instead_of_cached(tmp_path, monkeyp
     assert model.categories() == expected
     assert model.categories() == expected
     assert attempts == [destination, destination]
+
+
+
+def test_category_cache_tracks_same_size_file_replacement_and_mutated_skip_options(tmp_path, monkeypatch):
+    from modules import interrogate
+
+    path = tmp_path / "flavors.txt"
+    path.write_text("warm\n")
+    skipped = []
+    monkeypatch.setattr(interrogate.shared, "opts", SimpleNamespace(interrogate_clip_skip_categories=skipped))
+    model = interrogate.InterrogateModels(tmp_path)
+
+    assert model.categories() == [interrogate.Category("flavors", 1, ["warm"])]
+    stat = path.stat()
+    replacement = tmp_path / "revised"
+    replacement.write_text("cool\n")
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(path)
+    assert model.categories() == [interrogate.Category("flavors", 1, ["cool"])]
+
+    skipped.append("flavors")
+    assert model.categories() == []
+    skipped.clear()
+    assert model.categories() == [interrogate.Category("flavors", 1, ["cool"])]
