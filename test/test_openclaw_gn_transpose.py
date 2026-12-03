@@ -5,12 +5,12 @@ CPU tests:
 - the wrapper: which tensors it covers (CUDA, channels_last and not also NCHW-contiguous, bf16/fp16/fp32, no autograd)
   and that it returns everything else unchanged (the same object), CPU included;
 - the call sites: GroupNorm32 / SpatialTransformer.norm on the bf16-native path and VaeGroupNorm hand ATen the copy,
-  with outputs bitwise equal to the switch-off path (CPU group_norm made to copy like ATen's CUDA one);
+  with outputs bitwise equal to an explicit NCHW input copy;
 - the real kernel in Triton's interpreter (tools/gn_transpose_interpreter_check.py): tails, storage offsets, size-1
   dimensions with odd strides, bf16/fp16/fp32 bit for bit against x.contiguous();
 - the kernel's sm_121 PTX: no conversion or arithmetic on the values, vectorized global loads and stores.
 CUDA tests (GPU host): bit-for-bit equality with x.contiguous() and of the GroupNorm outputs at the production shapes,
-odd shapes and every dtype, the ATen layout facts the contract relies on, and the hijacked modules end to end:
+odd shapes and every dtype, the deployed NCHW reference, and the hijacked modules end to end:
     OPENCLAW_GN_FAST_TRANSPOSE=1 python -m pytest -q test/test_openclaw_gn_transpose.py -k cuda
 Timing: tools/benchmark_gn_transpose.py.
 """
@@ -266,37 +266,36 @@ def test_cuda_transpose_equals_contiguous_bit_for_bit(cuda_switch_on, shape, dty
 
 
 @needs_cuda
-def test_cuda_aten_group_norm_copies_channels_last_input_to_nchw():
-    """The fact the switch relies on: ATen's CUDA group_norm on channels_last input equals its result on the NCHW copy,
-    bit for bit, and returns NCHW (if a torch upgrade adds an NHWC kernel this fails and the switch must be revisited)."""
+def test_cuda_group_norm_matches_the_nchw_reference_for_special_values(cuda_switch_on):
     for dtype in _CUDA_DTYPES:
         x = _cuda_cl((2, 320, 40, 40), dtype)
         weight = torch.randn(320, device="cuda", dtype=dtype)
         bias = torch.randn(320, device="cuda", dtype=dtype)
         with torch.inference_mode():
-            y = F.group_norm(x, 32, weight, bias, 1e-5)
+            y = F.group_norm(gn_transpose.for_group_norm(x), 32, weight, bias, 1e-5)
             reference = F.group_norm(x.contiguous(), 32, weight, bias, 1e-5)
-            # Bitwise, so the NaN the special inputs produce compares equal to itself.
-            assert y.is_contiguous() and torch.equal(y.view(_BITS[dtype]), reference.view(_BITS[dtype]))
+            # Compare bit patterns including NaNs produced by the special inputs.
+            assert y.stride() == reference.stride()
+            assert torch.equal(y.view(_BITS[dtype]), reference.view(_BITS[dtype]))
 
 
 @needs_cuda
 @pytest.mark.parametrize("dtype", _CUDA_DTYPES, ids=str)
 @pytest.mark.parametrize("shape", [s for s in _CUDA_SHAPES if s[1] % 32 == 0], ids=str)
-def test_cuda_group_norm_outputs_are_bitwise_unchanged(cuda_switch_on, shape, dtype):
+def test_cuda_group_norm_matches_the_nchw_reference(cuda_switch_on, shape, dtype):
     x = _cuda_cl(shape, dtype, seed=1, special=False)  # finite statistics
     channels = shape[1]
     weight = torch.randn(channels, device="cuda", dtype=dtype)
     bias = torch.randn(channels, device="cuda", dtype=dtype)
     with torch.inference_mode():
-        expected = F.group_norm(x, 32, weight, bias, 1e-6)
+        expected = F.group_norm(x.contiguous(), 32, weight, bias, 1e-6)
         actual = F.group_norm(gn_transpose.for_group_norm(x), 32, weight, bias, 1e-6)
     assert actual.stride() == expected.stride() and torch.equal(actual, expected)
 
 
 @needs_cuda
 @pytest.mark.parametrize("kind", ["vae-normalize", "groupnorm32-bf16-native"])
-def test_cuda_hijacked_norms_are_bitwise_unchanged(cuda_switch_on, default_runtime, monkeypatch, kind):
+def test_cuda_hijacked_norms_match_the_nchw_reference(cuda_switch_on, default_runtime, monkeypatch, kind):
     if kind == "vae-normalize":
         norm, shape, autocast = sgm_vae.Normalize(128), (1, 128, 1280, 1280), False
     else:
@@ -307,5 +306,5 @@ def test_cuda_hijacked_norms_are_bitwise_unchanged(cuda_switch_on, default_runti
     with torch.inference_mode(), torch.autocast("cuda", dtype=BF16, enabled=autocast):
         on = norm(x)
         monkeypatch.setattr(gn_transpose, "ENABLED", False)
-        off = reference(x)
-    assert on.stride() == off.stride() and torch.equal(on, off)
+        expected = reference(x.contiguous())
+    assert on.stride() == expected.stride() and torch.equal(on, expected)

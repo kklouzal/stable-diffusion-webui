@@ -2,10 +2,10 @@
 """NHWC -> NCHW transpose kernel (modules/openclaw_gn_transpose.py) vs ATen's .contiguous() on CUDA, production shapes.
 
 Per shape and dtype:
-  contiguous      x.contiguous(): the copy ATen's group_norm makes of a channels_last input today
+  contiguous      x.contiguous(): the reference copy for the deployed NCHW input
   kernel          the Triton transpose at the module's tile (BLOCK_C x BLOCK_HW, NUM_WARPS)
   kernel <tile>   with --sweep, every tile in TILES as well (the fastest is printed per shape)
-  gn_today        F.group_norm(x_cl): ATen's copy + the NCHW GroupNorm kernel
+  gn_today        F.group_norm(x_cl.contiguous()): reference copy + NCHW GroupNorm (historical result key)
   gn_switch       F.group_norm(transpose(x_cl)): what the switch runs
 GB/s counts the bytes moved (read + write of the tensor). Every variant is checked bit for bit against .contiguous()
 (and the GroupNorm outputs against each other) before it is timed.
@@ -87,10 +87,10 @@ def measure(shape, dtype, args):
         if isinstance(value, dict):
             value["GB_per_s"] = round(gigabytes / (value["median_ms"] / 1e3), 1)
     if c % 32 == 0:
-        today = F.group_norm(x, 32, weight, bias, 1e-6)
+        baseline = F.group_norm(x.contiguous(), 32, weight, bias, 1e-6)
         switch = F.group_norm(gn_transpose.transpose(x), 32, weight, bias, 1e-6)
-        assert today.stride() == switch.stride() and torch.equal(today, switch), "GroupNorm outputs differ"
-        row["gn_today"] = timings_ms(lambda: F.group_norm(x, 32, weight, bias, 1e-6), args.iters, args.warmup)
+        assert baseline.stride() == switch.stride() and torch.equal(baseline, switch), "GroupNorm outputs differ"
+        row["gn_today"] = timings_ms(lambda: F.group_norm(x.contiguous(), 32, weight, bias, 1e-6), args.iters, args.warmup)
         row["gn_switch"] = timings_ms(lambda: F.group_norm(gn_transpose.transpose(x), 32, weight, bias, 1e-6), args.iters, args.warmup)
     return row
 
@@ -113,7 +113,7 @@ def main():
                         f"{row['contiguous']['GB_per_s']:7.1f} GB/s | {best} {kernels[best]['median_ms']:8.3f} ms "
                         f"{kernels[best]['GB_per_s']:7.1f} GB/s")
                 if "gn_today" in row:
-                    line += f" | GN today {row['gn_today']['median_ms']:8.3f} ms, switch {row['gn_switch']['median_ms']:8.3f} ms"
+                    line += f" | GN NCHW {row['gn_today']['median_ms']:8.3f} ms, switch {row['gn_switch']['median_ms']:8.3f} ms"
                 print(line, flush=True)
     if args.json:
         args.json.write_text(json.dumps({"torch": torch.__version__, "device": torch.cuda.get_device_name(), "rows": rows}, indent=1))

@@ -1,21 +1,16 @@
-"""Fast NHWC -> NCHW copy of a GroupNorm input on CUDA, bitwise identical to what ATen's group_norm does today.
+"""Fast NHWC -> NCHW copy for the deployed CUDA GroupNorm path.
 
-Why: with --opt-channelslast the convolutions write channels_last activations, but ATen's CUDA group_norm computes NCHW
-only: it calls input.contiguous() and normalizes that copy (its output is NCHW). That copy runs on ATen's generic strided
-copy kernel, which reaches about 10-20 GB/s at the VAE's full-resolution sizes (n-w1 nsys profile: 1.74 s of
-direct_copy per request). The kernel in modules/openclaw_gn_transpose_kernel.py writes the same NCHW tensor with a tiled
-transpose (coalesced loads along C, coalesced stores along H*W), and the unchanged ATen group_norm then reads it; its
-own contiguous() is a no-op on an NCHW tensor.
+With --opt-channelslast the convolutions write channels_last activations. The default here selects NCHW for the
+covered CUDA GroupNorm call sites. It preserves the NCHW reduction and output layout used by the original NGC 26.08
+deployment. PyTorch in NGC 26.11 can normalize channels_last directly with a different reduction and output layout.
+The tiled transpose in modules/openclaw_gn_transpose_kernel.py replaces the generic strided copy used to prepare
+NCHW inputs (coalesced loads along C, coalesced stores along H*W).
 
-Contract: for_group_norm(x) returns a tensor equal to x.contiguous() element for element and bit for bit (a copy, no
-arithmetic: NaN payloads and signed zeros are kept), NCHW-contiguous, same dtype and device. GroupNorm outputs are
-therefore unchanged in values and layout. The layout policy (--opt-channelslast, the parked NHWC GroupNorm kernels) is
-unchanged too.
+For eligible tensors, for_group_norm(x) returns x.contiguous() bit for bit, including NaN payloads and signed zeros,
+with the same dtype and device. GroupNorm uses the same NCHW kernel after either copy.
 
-Scope: CUDA tensors that are channels_last and not also NCHW-contiguous (nhwc_group_norm.is_nhwc), bf16/fp16/fp32, no
-autograd. Anything else is returned unchanged and takes ATen's own copy. On CPU the switch does nothing: ATen's CPU
-group_norm keeps a channels_last input channels_last (its output too), so an NCHW copy would change its output layout
-and reduction order.
+Scope: CUDA channels_last tensors that are not also NCHW-contiguous, bf16/fp16/fp32, no active autograd for the input.
+Outside that scope or with the switch off, the caller receives the original tensor and ATen chooses its layout path.
 
 Callers: sd_hijack_unet.group_norm32_bf16_forward (UNet/ControlNet GroupNorm32 and SpatialTransformer.norm on the
 bf16-native path) and VaeGroupNorm.forward (every sgm VAE GroupNorm), right before the class-level GroupNorm.forward

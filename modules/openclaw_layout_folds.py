@@ -1,16 +1,12 @@
 """Layout folds: elementwise ops write the memory format their consumer reads, so the consumer does not copy (H-2).
 
-Why: under --opt-channelslast the convolutions read and write channels_last, while ATen's CUDA group_norm reads and
-writes NCHW. Today each GroupNorm -> SiLU -> conv chain copies the SiLU's NCHW output to channels_last inside the conv,
-and the ResBlock's `h + emb_out` (channels_last, like the conv output h) is copied to NCHW inside the next GroupNorm.
-Both copies run on ATen's generic strided copy kernel. The folds compute the same elementwise op straight into a tensor
-of the layout the consumer would have copied it to:
+Under --opt-channelslast the convolutions read and write channels_last. The deployed GroupNorm policy selects
+NCHW on the covered CUDA paths. The folds write each elementwise result in the layout selected for its consumer:
 - silu_for_conv: SiLU written channels_last when the following conv reads channels_last. ATen's convolution (cuDNN's
   cudnn_conv_suggest_memory_format, oneDNN likewise) computes channels_last whenever its weight is channels_last and
   copies an NCHW input with input.contiguous(channels_last) first; on a channels_last input that is a no-op, so the conv
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
-- add_for_group_norm: `h + other` written NCHW when a GroupNorm on CUDA reads it next (ATen's CUDA group_norm copies a
-  channels_last input to NCHW; see modules/openclaw_gn_transpose.py). The GroupNorm then normalizes the same NCHW values.
+- add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
 Bitwise contract: the folded op is the same ATen elementwise kernel (silu, add) on the same operands, so every value is
 identical; only the output strides differ, and the consumer would have produced exactly those strides itself. Block
 outputs keep their layouts. The layout policy (--opt-channelslast, the parked NHWC GroupNorm kernels) is unchanged; the
@@ -46,7 +42,7 @@ _TORCH_SILU_FORWARD = torch.nn.SiLU.forward
 
 
 def _gn_reads_nchw(x: torch.Tensor) -> bool:
-    """Whether ATen's group_norm reads x as an NCHW copy: on CUDA (CPU keeps channels_last). A seam for CPU tests."""
+    """Whether the fold prepares a CUDA NCHW GroupNorm input. A seam for CPU tests."""
     return x.is_cuda
 
 

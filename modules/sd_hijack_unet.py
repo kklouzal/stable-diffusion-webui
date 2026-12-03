@@ -195,7 +195,7 @@ def group_norm32_bf16_forward(orig_func, self, x):
     y = unet_nhwc_group_norm(self, x)
     if y is not None:
         return y
-    # ATen's CUDA group_norm copies a channels_last input to NCHW; gn_transpose makes that same copy faster (switch).
+    # The transpose selects the deployed NCHW GroupNorm path for eligible channels-last inputs.
     with torch.autocast("cuda", enabled=False):
         return torch.nn.GroupNorm.forward(self, gn_transpose.for_group_norm(x))
 
