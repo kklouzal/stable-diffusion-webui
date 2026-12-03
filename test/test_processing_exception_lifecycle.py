@@ -72,20 +72,15 @@ def test_extra_network_cleanup_is_owned_by_processing_finally():
     )
 
 
-def test_processing_tracks_activation_before_it_can_raise():
-    # activate can raise midway; process_images' finally deactivates only what was recorded, so the record comes first.
+def test_disabled_requests_reconcile_extra_networks_before_model_initialization():
+    # The dispatcher owns the effective activation record. Processing reconciles state before init and each batch.
     inner = _function(ast.parse(Path("modules/processing.py").read_text()), "process_images_inner")
-    [activate] = [node for node in ast.walk(inner) if isinstance(node, ast.Call) and ast.unparse(node.func) == "extra_networks.activate"]
-    assert ast.unparse(activate) == "extra_networks.activate(p, p.extra_network_data)"
-
-    # The statements directly before the one that (at any nesting level) activates.
-    preceding = []
-    for node in ast.walk(inner):
-        for body in (getattr(node, field, None) for field in ("body", "orelse")):
-            if isinstance(body, list):
-                preceding += [ast.unparse(body[index - 1]) for index, statement in enumerate(body) if index and activate in set(ast.walk(statement))]
-
-    assert "p._active_extra_network_data = p.extra_network_data" in preceding
+    calls = [node for node in ast.walk(inner) if isinstance(node, ast.Call) and ast.unparse(node.func) == "extra_networks.activate"]
+    assert {ast.unparse(call) for call in calls} == {
+        "extra_networks.activate(p, {})", "extra_networks.activate(p, p.extra_network_data)"
+    }
+    init = next(node for node in ast.walk(inner) if isinstance(node, ast.Call) and ast.unparse(node.func) == "p.init")
+    assert min(call.lineno for call in calls) < init.lineno < max(call.lineno for call in calls)
 
 
 def test_cleanup_failure_still_restores_model_and_overrides():

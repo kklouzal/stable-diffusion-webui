@@ -118,6 +118,20 @@ def test_decoded_images_stay_on_device_unless_lowvram(monkeypatch):
     assert processing.decoded_images_device() == devices.cpu
 
 
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_replacement_decoded_images_are_validated_before_clipping(monkeypatch, invalid):
+    monkeypatch.setattr(shared.cmd_opts, "disable_nan_check", False)
+    valid = torch.zeros(3, 4, 4)
+    bad = valid.clone()
+    bad[2, 3, 2] = invalid
+
+    with pytest.raises(devices.NansException, match="produced in VAE"):
+        processing.prepare_decoded_batch(SimpleNamespace(), processing.DecodedSamples([valid, bad]))
+
+    prepared = processing.prepare_decoded_batch(SimpleNamespace(), processing.DecodedSamples([valid]))
+    torch.testing.assert_close(prepared, torch.full((1, 3, 4, 4), 0.5))
+
+
 def test_every_generation_decode_uses_decoded_images_device():
     tree = ast.parse((Path(processing.__file__)).read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "decode_latent_batch"]

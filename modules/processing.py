@@ -886,7 +886,7 @@ def decode_latent_batch(model, batch):
             raise e
 
         errors.print_error_explanation(
-            "A tensor with all NaNs was produced in VAE.\n"
+            "The VAE produced a non-finite value.\n"
             f"Web UI will now convert VAE into {autofix_dtype_text} and retry.\n"
             f"To disable this behavior, disable the '{autofix_dtype_setting}' setting.{autofix_dtype_comment}"
         )
@@ -898,6 +898,20 @@ def decode_latent_batch(model, batch):
         devices.test_for_nans(decoded, "vae")
 
     return DecodedSamples(decoded.to(target_device))
+
+
+def prepare_decoded_batch(p, samples):
+    """Return a clamped float32 image batch, validating replacement images supplied by scripts."""
+    already_decoded = getattr(samples, 'already_decoded', False)
+    if not already_decoded:
+        if opts.sd_vae_decode_method != 'Full':
+            p.extra_generation_params['VAE Decoder'] = opts.sd_vae_decode_method
+        samples = decode_latent_batch(p.sd_model, samples)
+
+    images = torch.stack(samples).float()
+    if already_decoded:
+        devices.test_for_nans(images, "vae")
+    return torch.clamp((images + 1.0) / 2.0, min=0.0, max=1.0)
 
 
 def get_fixed_seed(seed):
@@ -1271,6 +1285,8 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     # Generation is pure inference; inference_mode avoids autograd view/version-counter overhead.
     with torch.inference_mode(), p.sd_model.ema_scope():
         with devices.autocast():
+            if p.disable_extra_networks:
+                extra_networks.activate(p, {})
             p.init(p.all_prompts, p.all_seeds, p.all_subseeds)
 
             # for OSX, loading the model during sampling changes the generated picture, so it is loaded here
@@ -1312,10 +1328,8 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
 
             p.parse_extra_network_prompts()
 
-            if not p.disable_extra_networks:
-                p._active_extra_network_data = p.extra_network_data
-                with devices.autocast():
-                    extra_networks.activate(p, p.extra_network_data)
+            with devices.autocast():
+                extra_networks.activate(p, p.extra_network_data)
 
             if p.scripts is not None:
                 p.scripts.process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
@@ -1353,18 +1367,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 p.scripts.post_sample(p, ps)
                 samples_ddim = ps.samples
 
-            if getattr(samples_ddim, 'already_decoded', False):
-                x_samples_ddim = samples_ddim
-            else:
-                devices.test_for_nans(samples_ddim, "unet")
-
-                if opts.sd_vae_decode_method != 'Full':
-                    p.extra_generation_params['VAE Decoder'] = opts.sd_vae_decode_method
-                x_samples_ddim = decode_latent_batch(p.sd_model, samples_ddim)
-
-            x_samples_ddim = torch.stack(x_samples_ddim).float()
-            x_samples_ddim = torch.clamp((x_samples_ddim + 1.0) / 2.0, min=0.0, max=1.0)
-
+            x_samples_ddim = prepare_decoded_batch(p, samples_ddim)
             del samples_ddim
 
             if lowvram.is_enabled(shared.sd_model):
@@ -1786,10 +1789,8 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.rng = rng.ImageRNG(samples.shape[1:], self.seeds, subseeds=self.subseeds, subseed_strength=self.subseed_strength, seed_resize_from_h=self.seed_resize_from_h, seed_resize_from_w=self.seed_resize_from_w)
         noise = self.rng.next()
 
-        if not self.disable_extra_networks:
-            self._active_extra_network_data = self.hr_extra_network_data
-            with devices.autocast():
-                extra_networks.activate(self, self.hr_extra_network_data)
+        with devices.autocast():
+            extra_networks.activate(self, self.hr_extra_network_data, for_hires=True)
 
         with devices.autocast():
             self.calculate_hr_conds()
@@ -1877,24 +1878,18 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_uc = None
         self.hr_c = None
 
-        if self.enable_hr and self.hr_checkpoint_info is None:
-            if shared.opts.hires_fix_use_firstpass_conds:
-                if not self.disable_extra_networks:
-                    with devices.autocast():
-                        extra_networks.activate(self, self.hr_extra_network_data)
-
-                self.calculate_hr_conds()
-
-                if not self.disable_extra_networks:
-                    with devices.autocast():
-                        extra_networks.activate(self, self.extra_network_data)
-
-            elif lowvram.is_enabled(shared.sd_model) and shared.sd_model.sd_checkpoint_info == sd_models.select_checkpoint():  # if in lowvram mode, we need to calculate conds right away, before the cond NN is unloaded
+        if self.enable_hr and self.hr_checkpoint_info is None and (
+            shared.opts.hires_fix_use_firstpass_conds
+            # In low-VRAM mode, compute before the conditioner is unloaded.
+            or lowvram.is_enabled(shared.sd_model) and shared.sd_model.sd_checkpoint_info == sd_models.select_checkpoint()
+        ):
+            if not self.disable_extra_networks:
                 with devices.autocast():
-                    extra_networks.activate(self, self.hr_extra_network_data)
+                    extra_networks.activate(self, self.hr_extra_network_data, for_hires=True)
 
-                self.calculate_hr_conds()
+            self.calculate_hr_conds()
 
+            if not self.disable_extra_networks:
                 with devices.autocast():
                     extra_networks.activate(self, self.extra_network_data)
 
@@ -2014,11 +2009,28 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         # below holds none of them.
         if self.image_mask is not None or self.latent_mask is not None:
             return "masked_request"
+        model = self.sd_model
+        vae = model.first_stage_model
+        # Hypertile draws tiles during encoder attention. Reusing a latent also skips the draws that later VAE
+        # and UNet passes expect after this encode.
+        if getattr(vae, "__webui_hypertile_enabled", False):
+            return "hypertile_vae"
         # Tiled VAE (VAEHook) replaces encoder.forward per request (in process(), before init); the key cannot see
         # what that Python override computes.
-        vae = self.sd_model.first_stage_model
         if openclaw_cuda_graphs.instance_overrides(vae, "encode") or openclaw_cuda_graphs.instance_overrides(vae.encoder, "forward"):
             return "vae_encoder_override"
+        conditioning_key = self.sampler.conditioning_key
+        # Full LDM and SD3 encodes sample a Gaussian posterior. TAESD supplies the init latent directly, but an
+        # LDM inpaint condition still calls the full encoder; Depth2Img uses TAESD for that encode as well.
+        ldm_kl = getattr(sys.modules.get("ldm.models.autoencoder"), "AutoencoderKL", ())
+        ldm_encoder = isinstance(vae, ldm_kl)
+        if opts.sd_vae_encode_method != "TAESD" and (ldm_encoder or getattr(model, "is_sd3", False)):
+            return "stochastic_vae_encoder"
+        if ldm_encoder and conditioning_key in {"hybrid", "concat"} and not isinstance(model, LatentDepth2ImageDiffusion):
+            return "stochastic_vae_encoder"
+        # UnCLIP's augmentation samples noise even at the configured noise level of zero.
+        if conditioning_key == "crossattn-adm" and getattr(model, "noise_augmentor", None) is not None:
+            return "stochastic_image_conditioning"
         return None
 
     def _img2img_init_cache_key(self, key_images, key_raw_images, repeat_init_latent, add_color_corrections):

@@ -518,6 +518,10 @@ def _graph_denoiser_bypass_reason(denoiser: Any | None, fn: Any | None = None) -
     if instance_overrides(fn, "forward") or instance_overrides(denoiser, "forward"):
         return "python_forward_override"
     for model in models:
+        # LowVRAM/MedVRAM move model storage in Python pre-hooks. Captured kernels keep the old GPU addresses
+        # and replay would skip the hooks that restore those modules to the device.
+        if getattr(model, "lowvram", False):
+            return "lowvram"
         wrapper = getattr(model, "model", None)
         if (
             instance_overrides(model, "apply_model")

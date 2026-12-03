@@ -101,7 +101,7 @@ def harness(monkeypatch):
         p.init([""], [1], [1])
         return p
 
-    return SimpleNamespace(make=make, encoded=encoded, flattened=flattened, model=model)
+    return SimpleNamespace(make=make, encoded=encoded, flattened=flattened, model=model, sampler=sampler)
 
 
 def test_raw_image_key_hits_before_flatten_and_matches_old_pipeline(harness):
@@ -224,6 +224,67 @@ def test_an_instance_encoder_forward_bypasses_the_init_cache(harness):
     harness.make([raw.copy()])
     assert harness.make([raw.copy()]).openclaw_img2img_init_cache_stats["last_hit"] is True
     assert len(harness.encoded) == 3
+
+
+def test_hypertile_vae_encodes_every_request_without_overwriting_plain_cache(harness):
+    raw = _random_image("RGB", (64, 48), 16)
+    plain = harness.make([raw])
+    vae = harness.model.first_stage_model
+    vae.__webui_hypertile_enabled = True
+    for _ in range(2):
+        tiled = harness.make([raw.copy()])
+        assert tiled.openclaw_img2img_init_cache_stats["bypass_reason"] == "hypertile_vae"
+        assert tiled.openclaw_img2img_init_cache_stats["last_hit"] is False
+        assert not torch.equal(tiled.init_latent, plain.init_latent)
+
+    vae.__webui_hypertile_enabled = False
+    repeat = harness.make([raw.copy()])
+    assert repeat.openclaw_img2img_init_cache_stats["last_hit"] is True
+    assert len(harness.encoded) == 3
+    assert torch.equal(repeat.init_latent, plain.init_latent)
+
+
+@pytest.mark.parametrize(("family", "method", "conditioning_key", "bypass_reason"), [
+    ("ldm", "Full", "crossattn", "stochastic_vae_encoder"),
+    ("ldm", "TAESD", "crossattn", None),
+    ("ldm", "TAESD", "hybrid", "stochastic_vae_encoder"),
+    ("sd3", "Full", "crossattn", "stochastic_vae_encoder"),
+    ("sd3", "TAESD", "crossattn", None),
+    ("unclip", "TAESD", "crossattn-adm", "stochastic_image_conditioning"),
+])
+def test_sampled_init_and_conditioning_are_not_reused(harness, monkeypatch, family, method, conditioning_key, bypass_reason):
+    if family == "ldm":
+        from ldm.models.autoencoder import AutoencoderKL
+
+        # Use the real model type without loading weights. The harness tracks encode invocations.
+        vae = AutoencoderKL.__new__(AutoencoderKL)
+        torch.nn.Module.__init__(vae)
+        vae.encoder = harness.model.first_stage_model.encoder
+        vae.decoder = harness.model.first_stage_model.decoder
+        harness.model.first_stage_model = vae
+        harness.model.encode_first_stage = lambda image: image[:, :, ::8, ::8]
+        harness.model.get_first_stage_encoding = lambda latent: latent
+        harness.model.dtype = torch.float32
+    elif family == "sd3":
+        harness.model.is_sd3 = True
+    else:
+        harness.model.embedder = lambda image: image.mean(dim=(2, 3))
+        harness.model.noise_augmentor = lambda cond, noise_level: (cond + torch.randn_like(cond), noise_level.unsqueeze(1))
+    harness.sampler.conditioning_key = conditioning_key
+    monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", method)
+
+    raw = _random_image("RGB", (64, 48), 17)
+    first = harness.make([raw])
+    second = harness.make([raw.copy()])
+    assert second.openclaw_img2img_init_cache_stats["bypass_reason"] == bypass_reason
+    if bypass_reason is None:
+        assert second.openclaw_img2img_init_cache_stats["last_hit"] is True
+        assert len(harness.encoded) == 1
+        assert torch.equal(first.init_latent, second.init_latent)
+    else:
+        assert second.openclaw_img2img_init_cache_stats["last_hit"] is False
+        assert len(harness.encoded) == 2
+        assert not torch.equal(first.init_latent, second.init_latent)
 
 
 @pytest.mark.parametrize("change", ["upcast_attn", "sdpa_backend", "attn_block_forward", "nhwc_group_norm"])

@@ -1431,3 +1431,34 @@ def test_network_listing_publishes_new_registries_under_iterating_readers(lora_n
     assert sorted(listing) == ["a", "b"]
     assert sorted(networks.available_networks) == ["a", "b", "c", "d"]
     assert networks.forbidden_network_aliases == {"none": 1, "Addams": 1}
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("incremental", [False, True], ids=["complete-scan", "incremental-scan"])
+def test_filename_takes_precedence_over_another_networks_alias(lora_networks, monkeypatch, tmp_path, order, incremental):
+    import torch
+    from safetensors.torch import save_file
+
+    networks = lora_networks
+    lora_dir = tmp_path / "Lora"
+    lora_dir.mkdir()
+    paths = {name: str(lora_dir / f"{name}.safetensors") for name in order}
+    save_file({"x": torch.zeros(1)}, paths["a"], metadata={"ss_output_name": "b"})
+    save_file({"x": torch.ones(1)}, paths["b"], metadata={"ss_output_name": "c"})
+    monkeypatch.setattr(networks.shared.cmd_opts, "lora_dir", str(lora_dir))
+    monkeypatch.setattr(networks.shared.cmd_opts, "lyco_dir_backcompat", str(tmp_path / "LyCORIS"))
+    monkeypatch.setitem(networks.shared.opts.data, "lora_preferred_name", "Alias from file")
+
+    visible = list(order[:1] if incremental else order)
+    monkeypatch.setattr(networks.shared, "walk_files", lambda root, **_: (paths[n] for n in visible) if root == str(lora_dir) else ())
+    networks.list_available_networks()
+    if incremental:
+        visible.append(order[1])
+        networks.update_available_networks_by_names([order[1]])
+
+    assert networks.available_networks["a"].get_alias() == "a"
+    assert networks.available_networks["b"].get_alias() == "c"
+
+    monkeypatch.setattr(networks, "load_network", networks.network.Network)
+    networks.load_networks(["b"])
+    assert networks.loaded_networks[0].network_on_disk.filename == paths["b"]

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import os
 from collections import namedtuple
 
@@ -6,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from modules import sd_models, cache, errors, hashes, shared
+from modules import sd_models, cache, devices, errors, hashes, shared
 import modules.models.sd3.mmdit
 
 NetworkWeights = namedtuple('NetworkWeights', ['network_key', 'sd_key', 'w', 'sd_module'])
@@ -105,17 +106,19 @@ class NetworkModule:
         self.sd_key = weights.sd_key
         self.sd_module = weights.sd_module
 
-        if isinstance(self.sd_module, modules.models.sd3.mmdit.QkvLinear):
-            s = self.sd_module.weight.shape
-            self.shape = (s[0] // 3, s[1])
-        elif hasattr(self.sd_module, 'weight'):
-            self.shape = self.sd_module.weight.shape
-        elif isinstance(self.sd_module, nn.MultiheadAttention):
-            # For now, only self-attn use Pytorch's MHA
-            # So assume all qkvo proj have same shape
-            self.shape = self.sd_module.out_proj.weight.shape
+        if isinstance(self.sd_module, nn.MultiheadAttention):
+            target = self.sd_module.in_proj_weight
         else:
-            self.shape = None
+            target = getattr(self.sd_module, "weight", None)
+        if target is None:
+            raise ValueError(f"LoRA layer {self.network_key} has no compatible weight on {type(self.sd_module).__name__}")
+
+        self.shape = target.shape
+        if isinstance(self.sd_module, (nn.MultiheadAttention, modules.models.sd3.mmdit.QkvLinear)):
+            # Split projection keys map to their packed parent when the model has no individual Q/K/V children.
+            layer_name = getattr(self.sd_module, "network_layer_name", None)
+            if any(self.sd_key == f"{layer_name}_{projection}_proj" for projection in "qkv"):
+                self.shape = (target.shape[0] // 3, target.shape[1])
 
         self.ops = None
         self.extra_kwargs = {}
@@ -144,6 +147,9 @@ class NetworkModule:
         self.bias = weights.w.get("bias")
         self.alpha = weights.w["alpha"].item() if "alpha" in weights.w else None
         self.scale = weights.w["scale"].item() if "scale" in weights.w else None
+        for name, value in (("alpha", self.alpha), ("scale", self.scale)):
+            if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value)):
+                raise ValueError(f"LoRA layer {self.network_key} has a non-finite or non-real {name}")
 
         self.dora_scale = weights.w.get("dora_scale", None)
         self.dora_norm_dims = len(self.shape) - 1
@@ -199,15 +205,16 @@ class NetworkModule:
 
     def finalize_updown(self, updown, orig_weight, output_shape, ex_bias=None):
         if self.bias is not None:
-            updown = updown.reshape(self.bias.shape)
-            updown += self.bias.to(orig_weight.device, dtype=updown.dtype)
+            # A full or normalization delta may alias the adapter tensor shared by multiple prompt occurrences.
+            updown = updown.reshape(self.bias.shape) + self.bias.to(orig_weight.device, dtype=updown.dtype)
             updown = updown.reshape(output_shape)
 
         if len(output_shape) == 4:
             updown = updown.reshape(output_shape)
 
-        if orig_weight.size().numel() == updown.size().numel():
-            updown = updown.reshape(orig_weight.shape)
+        # A matrix can represent a pointwise convolution without its two singleton spatial dimensions.
+        if orig_weight.ndim == 4 and orig_weight.shape[-2:] == (1, 1) and updown.shape == orig_weight.shape[:2]:
+            updown = updown[:, :, None, None]
 
         if ex_bias is not None:
             ex_bias = ex_bias * self.multiplier()
@@ -232,7 +239,9 @@ class NetworkModule:
         if self.ops is None:
             raise NotImplementedError()
         else:
-            updown, ex_bias = self.calc_updown(self.sd_module.weight)
+            target = self.sd_module.weight
+            with devices.ieee_matmul_precision(), torch.autocast(target.device.type, enabled=False):
+                updown, ex_bias = self.calc_updown(target)
             ex_bias = ex_bias.to(x.dtype) if ex_bias is not None else None
             return y + self.ops(x, weight=updown.to(x.dtype), bias=ex_bias, **self.extra_kwargs)
 

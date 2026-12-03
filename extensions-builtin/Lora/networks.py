@@ -650,7 +650,10 @@ def load_network(name, network_on_disk):
         if key not in matched_networks:
             matched_networks[key] = network.NetworkWeights(network_key=key_network, sd_key=key, w={}, sd_module=sd_module)
 
-        matched_networks[key].w[network_part] = weight
+        parts = matched_networks[key].w
+        if network_part in parts and not torch.equal(parts[network_part], weight):
+            raise ValueError(f"LoRA {name}: conflicting {network_part} tensors target {key}")
+        parts[network_part] = weight
 
     for key, weights in matched_networks.items():
         net_module = None
@@ -671,6 +674,8 @@ def load_network(name, network_on_disk):
         embedding.shorthash = BundledTIHash(name)
         embeddings[emb_name] = embedding
 
+    if not net.modules and not embeddings:
+        raise ValueError(f"LoRA {name}: no weights or bundled embeddings apply to the active model")
     net.bundle_embeddings = embeddings
     # Keys that name no layer of the loaded model: their weights cannot be applied. ExtraNetworkLora.activate reports
     # them in the "Lora errors" infotext of every request that uses the network (cached parses included).
@@ -697,22 +702,24 @@ def purge_networks_from_memory():
         devices.torch_gc()
 
 
+def resolve_network(name):
+    """Resolve names using the same filename precedence for every activation."""
+    return available_networks.get(name) if name.lower() in forbidden_network_aliases else available_network_aliases.get(name)
+
+
 def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=None):
     """Stage parsing off-lock, then atomically publish source and applied state."""
     started = time.perf_counter()
     emb_db = sd_hijack.model_hijack.embedding_db
     _adopt_model(shared.sd_model)
 
-    def resolve(name):
-        return available_networks.get(name) if name.lower() in forbidden_network_aliases else available_network_aliases.get(name)
-
-    unavailable = [name for name in names if resolve(name) is None]
+    unavailable = [name for name in names if resolve_network(name) is None]
     if unavailable:
         update_available_networks_by_names(unavailable)
-    networks_on_disk = [resolve(name) for name in names]
+    networks_on_disk = [resolve_network(name) for name in names]
     if any(item is None for item in networks_on_disk):
         list_available_networks()
-        networks_on_disk = [resolve(name) for name in names]
+        networks_on_disk = [resolve_network(name) for name in names]
     if any(item is None for item in networks_on_disk):
         openclaw_cache_epochs.observe("E12", "reject", reason="rejected", semantic_key=("missing", len(names)))
         raise RuntimeError("one or more requested LoRA sources are unavailable")
@@ -830,8 +837,8 @@ def network_restore_weights_from_backup(self: Union[torch.nn.Conv2d, torch.nn.Li
         else:
             restore_weights_backup(self, 'weight', weights_backup)
 
-    if not isinstance(self, torch.nn.MultiheadAttention):
-        restore_weights_backup(self, 'bias', bias_backup)
+    bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
+    restore_weights_backup(self, bias_field, bias_backup)
 
 
 def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn.GroupNorm, torch.nn.LayerNorm, torch.nn.MultiheadAttention]):
@@ -881,15 +888,9 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
 
         self.network_weights_backup = weights_backup
 
-    bias_backup = getattr(self, "network_bias_backup", None)
+    bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
     if take_backups:
-        if isinstance(self, torch.nn.MultiheadAttention):
-            # out_proj bias belongs to its separately mapped Linear lifecycle.
-            bias_backup = None
-        elif getattr(self, 'bias', None) is not None:
-            bias_backup = store_weights_backup(self.bias)
-        else:
-            bias_backup = None
+        bias_backup = store_weights_backup(getattr(self, bias_field, None))
 
         # Unlike weight which always has value, some modules don't have bias.
         # Only report if bias is not None and current bias are not unchanged.
@@ -904,26 +905,29 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         # the restore removes it, so every merge change there replaces the object graphs captured. The published-state
         # notification cannot see that when the state returns to an earlier key (a failed publish rolled back to the
         # previous networks), so a replaced bias drops the graphs itself.
-        bias_parameter = getattr(self, "bias", None)
+        bias_parameter = getattr(self, bias_field, None)
         try:
             network_restore_weights_from_backup(self)
             # The layer holds its base weights until the merge below completes; a merge that raises leaves it so.
             self.network_current_names = ()
 
             target = self.in_proj_weight if isinstance(self, torch.nn.MultiheadAttention) else self.weight
+            if target is None:
+                raise RuntimeError(f"LoRA target {network_layer_name} has no packed projection weight")
             # Forwards, and with them these lazy merges, run under bf16 autocast, which would round the float32
             # matmul/einsum results of calc_updown to bf16.
-            with torch.no_grad(), torch.autocast(target.device.type, enabled=False):
+            with torch.no_grad(), torch.autocast(target.device.type, enabled=False), devices.ieee_matmul_precision():
                 merged_weight, merged_bias = network_merge_loaded_deltas(self, network_layer_name)
                 if merged_weight is not None:
                     target.copy_(merged_weight)
                 if merged_bias is not None:
-                    if self.bias is None:
-                        self.bias = torch.nn.Parameter(merged_bias.to(self.weight.dtype), requires_grad=False)
+                    bias = getattr(self, bias_field)
+                    if bias is None:
+                        setattr(self, bias_field, torch.nn.Parameter(merged_bias.to(target.dtype), requires_grad=False))
                     else:
-                        self.bias.copy_(merged_bias)
+                        bias.copy_(merged_bias)
         finally:
-            if getattr(self, "bias", None) is not bias_parameter:
+            if getattr(self, bias_field, None) is not bias_parameter:
                 openclaw_cuda_graphs.invalidate("lora_bias_parameter_replaced", network_layer_name)
 
         self.network_current_names = wanted_names
@@ -941,35 +945,32 @@ def network_merge_loaded_deltas(self, network_layer_name):
     """
     merged_weight = None
     merged_bias = None
+    is_mha = isinstance(self, torch.nn.MultiheadAttention)
+    is_packed = is_mha or isinstance(self, modules.models.sd3.mmdit.QkvLinear)
+    weight_field = 'in_proj_weight' if is_mha else 'weight'
+    bias_field = 'in_proj_bias' if is_mha else 'bias'
 
     for net in loaded_networks:
-        module = net.modules.get(network_layer_name, None)
-        if module is not None and hasattr(self, 'weight') and not isinstance(module, modules.models.sd3.mmdit.QkvLinear):
-            weight = merged_weight if merged_weight is not None else network_merge_base(self, 'weight')
-            updown, ex_bias = network_layer_delta(net, network_layer_name, module, weight)
-            merged_weight = weight + updown
-            if ex_bias is not None and hasattr(self, 'bias'):
-                bias = merged_bias if merged_bias is not None else network_merge_base(self, 'bias')
-                if bias is not None and ex_bias.shape != bias.shape:
-                    raise RuntimeError(f"LoRA {net.name} cannot be applied to layer {network_layer_name}: bias delta shape {tuple(ex_bias.shape)} != bias shape {tuple(bias.shape)}")
-                merged_bias = ex_bias.float() if bias is None else bias + ex_bias
+        module = net.modules.get(network_layer_name)
+        projections = network_qkv_projections(net, network_layer_name) if is_packed or module is None else ()
+        if module is None and not any(projections):
             continue
+        if any(projections) and not is_packed:
+            raise RuntimeError(f"LoRA {net.name}: q/k/v projection keys for layer {network_layer_name}, which is a {type(self).__name__}, not a combined q/k/v projection")
+        if module is not None and any(projections):
+            raise RuntimeError(f"LoRA {net.name}: both packed and split q/k/v weights target {network_layer_name}")
 
-        projections = network_qkv_projections(net, network_layer_name)
-        if any(projections):
-            if not isinstance(self, (torch.nn.MultiheadAttention, modules.models.sd3.mmdit.QkvLinear)):
-                raise RuntimeError(f"LoRA {net.name}: q/k/v projection keys for layer {network_layer_name}, which is a {type(self).__name__}, not a combined q/k/v projection")
-            # Combined Q/K/V weight: MHA's in_proj_weight (its out_proj is applied exactly once through its
-            # separately mapped Linear module) or SD3 QkvLinear's weight.
-            field = 'in_proj_weight' if isinstance(self, torch.nn.MultiheadAttention) else 'weight'
-            weight = merged_weight if merged_weight is not None else network_merge_base(self, field)
-            merged_weight = weight + network_qkv_delta(net, network_layer_name, projections, weight)
-            continue
-
-        if module is None:
-            continue
-
-        raise RuntimeError(f"LoRA {net.name}: no supported way to apply {type(module).__name__} to layer {network_layer_name} ({type(self).__name__})")
+        weight = merged_weight if merged_weight is not None else network_merge_base(self, weight_field)
+        if weight is None:
+            raise RuntimeError(f"LoRA {net.name}: layer {network_layer_name} has no weight for this adapter")
+        if module is not None:
+            delta, bias_delta = network_layer_delta(net, network_layer_name, module, weight)
+        else:
+            delta, bias_delta = network_qkv_delta(net, network_layer_name, projections, weight)
+        merged_weight = weight + delta
+        if bias_delta is not None:
+            bias = merged_bias if merged_bias is not None else network_merge_base(self, bias_field)
+            merged_bias = network_merge_bias(net, network_layer_name, bias, bias_delta, weight.shape[0])
 
     return merged_weight, merged_bias
 
@@ -1001,15 +1002,34 @@ def network_qkv_projections(net, network_layer_name):
 
 
 def network_qkv_delta(net, network_layer_name, projections, weight):
-    """Delta of the combined [q; k; v] float32 weight `weight`. A LoRA may train only some projections (commonly q
-    and v); the others get a zero delta."""
+    """Return packed weight and optional bias deltas, with zeros for untouched projections."""
     deltas = []
-    for projection, module, chunk in zip("qkv", projections, weight.chunk(3, 0)):
+    biases = []
+    chunks = weight.chunk(3, 0)
+    for projection, module, chunk in zip("qkv", projections, chunks, strict=True):
         if module is None:
-            deltas.append(torch.zeros_like(chunk))
+            delta, bias = torch.zeros_like(chunk), None
         else:
-            deltas.append(network_layer_delta(net, f"{network_layer_name}_{projection}_proj", module, chunk)[0])
-    return torch.vstack(deltas)
+            projection_name = f"{network_layer_name}_{projection}_proj"
+            delta, bias = network_layer_delta(net, projection_name, module, chunk)
+            if bias is not None:
+                bias = network_merge_bias(net, projection_name, None, bias, chunk.shape[0])
+        deltas.append(delta)
+        biases.append(bias)
+
+    packed_bias = None
+    if any(bias is not None for bias in biases):
+        packed_bias = torch.cat([
+            bias if bias is not None else chunk.new_zeros(chunk.shape[0])
+            for bias, chunk in zip(biases, chunks, strict=True)
+        ])
+    return torch.cat(deltas), packed_bias
+
+
+def network_merge_bias(net, layer_name, base, delta, size):
+    if delta.shape != (size,):
+        raise RuntimeError(f"LoRA {net.name} cannot be applied to layer {layer_name}: bias delta shape {tuple(delta.shape)} != bias shape {(size,)}")
+    return delta.float() if base is None else base + delta
 
 
 def network_merge_base(self, field):
@@ -1033,21 +1053,31 @@ def network_forward(org_module, input, original_forward):
     Stacking many loras this way results in big performance degradation.
     """
 
-    if len(loaded_networks) == 0:
+    # A transition from merged to functional mode can leave a merge on a layer
+    # even when this request has no adapters at all.
+    if getattr(org_module, "network_current_names", ()):
+        bias_parameter = getattr(org_module, "bias", None)
+        network_restore_weights_from_backup(org_module)
+        network_reset_cached_weight(org_module)
+        if getattr(org_module, "bias", None) is not bias_parameter:
+            openclaw_cuda_graphs.invalidate("lora_bias_parameter_replaced", org_module.network_layer_name)
+
+    network_layer_name = getattr(org_module, "network_layer_name", None)
+    if not loaded_networks:
         return original_forward(org_module, input)
 
-    # cond_cast_unet casts to the UNet dtype; float32 text encoder layers (sd_models.float32_text_encoder_names)
-    # take their input as it is.
-    weight = org_module.in_proj_weight if isinstance(org_module, torch.nn.MultiheadAttention) else getattr(org_module, "weight", None)
-    if weight is None or weight.dtype != torch.float32:
-        input = devices.cond_cast_unet(input)
-
-    network_restore_weights_from_backup(org_module)
-    network_reset_cached_weight(org_module)
+    targeted = network_layer_wanted_names(network_layer_name)
+    # Preserve the UNet's functional upcast handling. Unmapped or unrelated
+    # layers, including VAE layers, keep the base forward input unchanged.
+    if targeted or (network_layer_name is not None and network_layer_name.startswith("diffusion_model_")):
+        weight = getattr(org_module, "weight", None)
+        if weight is None or weight.dtype != torch.float32:
+            input = devices.cond_cast_unet(input)
 
     y = original_forward(org_module, input)
+    if not targeted:
+        return y
 
-    network_layer_name = getattr(org_module, 'network_layer_name', None)
     for lora in loaded_networks:
         module = lora.modules.get(network_layer_name, None)
         if module is None:
@@ -1369,11 +1399,13 @@ def network_quant_lora_ops_for_layer(self, network_layer_name):
     unsupported = []
     for net in loaded_networks:
         module = net.modules.get(network_layer_name, None)
+        module_q, module_k, module_v = projections = network_qkv_projections(net, network_layer_name)
         if module is not None:
+            if any(projections) and isinstance(self, modules.models.sd3.mmdit.QkvLinear):
+                raise RuntimeError(f"LoRA {net.name}: both packed and split q/k/v weights target {network_layer_name}")
             ops.append(("direct", net, module))
             continue
 
-        module_q, module_k, module_v = projections = network_qkv_projections(net, network_layer_name)
         module_out = net.modules.get(network_layer_name + "_out_proj", None)
 
         if isinstance(self, modules.models.sd3.mmdit.QkvLinear) and any(projections) and module_out is None:
@@ -1394,11 +1426,10 @@ def network_apply_quant_merged_lora(backend, self, quantize_config=None, quantiz
         return False
 
     wanted_names = network_wanted_names()
-    ops_for_layer, unsupported_ops = network_quant_lora_ops_for_layer(self, network_layer_name)
-
     original_snapshot = network_quant_snapshot_state(backend, self)
 
     try:
+        ops_for_layer, unsupported_ops = network_quant_lora_ops_for_layer(self, network_layer_name)
         if unsupported_ops:
             details = ", ".join(f"{net.name}:{'/'.join(parts)}" for net, parts in unsupported_ops)
             raise RuntimeError(f"unsupported {label} LoRA split projection target(s): {details}")
@@ -1410,17 +1441,20 @@ def network_apply_quant_merged_lora(backend, self, quantize_config=None, quantiz
             base_bias = getattr(self, f'network_{name}_base_bias', None)
             bias = base_bias.to(device=devices.device, dtype=torch.float32) if base_bias is not None else None
 
-            with torch.autocast(devices.device.type, enabled=False):
+            with torch.autocast(devices.device.type, enabled=False), devices.ieee_matmul_precision():
                 for op_kind, net, payload in ops_for_layer:
                     if op_kind == "direct":
                         updown, ex_bias = network_layer_delta(net, network_layer_name, payload, weight)
                         weight = weight + updown
                         if ex_bias is not None:
-                            bias = ex_bias.to(device=devices.device, dtype=torch.float32) if bias is None else bias + ex_bias
+                            bias = network_merge_bias(net, network_layer_name, bias, ex_bias, weight.shape[0])
                         continue
 
                     if op_kind == "qkv":
-                        weight = weight + network_qkv_delta(net, network_layer_name, payload, weight)
+                        delta, bias_delta = network_qkv_delta(net, network_layer_name, payload, weight)
+                        weight = weight + delta
+                        if bias_delta is not None:
+                            bias = network_merge_bias(net, network_layer_name, bias, bias_delta, weight.shape[0])
                         continue
 
                     raise RuntimeError(f"unsupported {label} LoRA operation kind: {op_kind}")
@@ -1470,7 +1504,7 @@ def network_Linear_forward(self, input):
     if getattr(self, 'network_nvfp4_base_weight', None) is not None:
         return network_quant_prepared_forward(torchao_weight_quant.NVFP4, self, input)
 
-    if shared.opts.lora_functional:
+    if shared.opts.lora_functional and not isinstance(self, modules.models.sd3.mmdit.QkvLinear):
         return network_forward(self, input, originals.Linear_forward)
 
     network_apply_weights(self)
@@ -1540,7 +1574,9 @@ def network_LayerNorm_load_state_dict(self, *args, **kwargs):
 
 def network_MultiheadAttention_forward(self, *args, **kwargs):
     network_apply_weights(self)
-
+    if shared.opts.lora_functional:
+        # Stock MHA reads out_proj's parameters directly, bypassing Linear.forward.
+        network_apply_weights(self.out_proj)
     return originals.MultiheadAttention_forward(self, *args, **kwargs)
 
 
@@ -1569,6 +1605,10 @@ def process_network_files(names: list[str] | None, available: dict, aliases: dic
             errors.report(f"Failed to load network {name} from {filename}", exc_info=True)
             continue
 
+        # A filename may be scanned after a different file claimed it as an alias.
+        # In either order, get_alias() must fall back to the other file's actual name.
+        if name in aliases and aliases[name].name != name:
+            forbidden[name.lower()] = 1
         available[name] = entry
 
         if entry.alias in aliases:

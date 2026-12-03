@@ -625,6 +625,7 @@ def train_hypernetwork(id_task, hypernetwork_name: str, learn_rate: float, batch
                         batch, p_kwargs={"disable_extra_networks": True}, txt2img_preview=txt2img_preview, training_width=training_width, training_height=training_height,
                         unload=unload, offloaded_models=offloaded_models, images_dir=images_dir, forced_filename=f'{hypernetwork_name}-{steps_done}',
                         tensorboard_writer=tensorboard_writer, epoch_num=epoch_num, step=hypernetwork.step,
+                        training_hypernetwork=hypernetwork,
                     )
                     hypernetwork.train()
 

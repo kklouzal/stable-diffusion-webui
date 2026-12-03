@@ -31,8 +31,8 @@ class _DeviceValue:
     def detach(self):
         return self
 
-    def contiguous(self):
-        return self
+    def stride(self):
+        return (1,)
 
     def copy_(self, other, non_blocking=False):
         self.events.append("copy")

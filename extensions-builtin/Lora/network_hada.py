@@ -16,9 +16,6 @@ class NetworkModuleHada(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        if hasattr(self.sd_module, 'weight'):
-            self.shape = self.sd_module.weight.shape
-
         self.w1a = weights.w["hada_w1_a"]
         self.w1b = weights.w["hada_w1_b"]
         self.dim = self.w1b.shape[0]

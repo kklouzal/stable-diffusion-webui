@@ -260,7 +260,7 @@ def apply_refiner(cfg_denoiser, sigma=None):
     active_extra_network_data = getattr(cfg_denoiser.p, "_active_extra_network_data", None)
     if active_extra_network_data is not None:
         with devices.autocast():
-            extra_networks.activate(cfg_denoiser.p, active_extra_network_data)
+            extra_networks.activate(cfg_denoiser.p, active_extra_network_data, for_hires=getattr(cfg_denoiser.p, "is_hr_pass", False))
 
     devices.torch_gc()
     cfg_denoiser.p.setup_conds()

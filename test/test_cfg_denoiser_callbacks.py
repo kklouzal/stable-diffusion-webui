@@ -216,10 +216,50 @@ class CFGDenoiserCallbackTests(unittest.TestCase):
         self.assertEqual(padded_uncond["crossattn"].shape, (1, 4, 3))
         self.assertTrue(denoiser.padded_cond_uncond_v0)
 
+    def test_and_preview_aligns_a_combined_or_skipped_uncond_row_with_each_image(self):
+        for content, skip_uncond, expected in (
+            ("Combined", 0.0, [14.5, 43.0]),
+            ("Negative prompt", 1.0, [12.0, 29.0]),
+        ):
+            with self.subTest(content=content):
+                module = load_cfg_denoiser(lambda _params: None)
+                module.shared.opts.live_preview_content = content
+                module.shared.opts.skip_early_cond = skip_uncond
+                module.prompt_parser.reconstruct_multicond_batch = lambda cond, _step: (
+                    [[(0, 1.0), (1, 0.25)], [(2, 1.0), (3, 0.5)]], cond
+                )
+                previews = []
+                module.sd_samplers_common.store_latent = previews.append
+
+                class TestDenoiser(module.CFGDenoiser):
+                    @property
+                    def inner_model(self):
+                        return object()
+
+                    def run_inner_model(self, x, sigma, cond):
+                        return cond["c_crossattn"][0].reshape_as(x)
+
+                    def get_pred_x0(self, x_in, x_out, sigma):
+                        return x_in + x_out
+
+                denoiser = TestDenoiser(types.SimpleNamespace(last_latent=None))
+                denoiser.p = types.SimpleNamespace(extra_generation_params={}, scripts=None)
+                denoiser.total_steps = 1
+                x = torch.tensor([10.0, 20.0]).reshape(2, 1, 1, 1)
+                cond = torch.tensor([2.0, 4.0, 9.0, 11.0]).reshape(4, 1, 1)
+                uncond = torch.tensor([1.0, 3.0]).reshape(2, 1, 1)
+                image_cond = torch.zeros_like(x)
+
+                denoiser(x, torch.ones(2), uncond, cond, 2.0, 0.0, image_cond)
+
+                self.assertEqual(len(previews), 1)
+                torch.testing.assert_close(previews[0].flatten(), torch.tensor(expected))
+
     def test_edit_model_unpadded_unequal_prompt_lengths_are_denoised_in_aligned_slices(self):
         module = load_cfg_denoiser(lambda params: None)
         module.shared.sd_model.cond_stage_key = "edit"
         module.shared.opts.batch_cond_uncond = False
+        module.shared.opts.skip_early_cond = 1.0
 
         class TestDenoiser(module.CFGDenoiser):
             @property
@@ -256,6 +296,7 @@ class CFGDenoiserCallbackTests(unittest.TestCase):
         denoised = denoiser(x, sigma, uncond, cond, 2.0, 0.0, image_cond)
 
         torch.testing.assert_close(denoised, torch.tensor([[[[17.5]]]]))
+        self.assertNotIn("Skip Early CFG", denoiser.p.extra_generation_params)
         self.assertEqual([call[0].shape[0] for call in denoiser.calls], [1, 1, 1])
         self.assertEqual([call[2].shape[1] for call in denoiser.calls], [3, 2, 2])
         self.assertEqual([float(call[3][0, 0, 0, 0]) for call in denoiser.calls], [5.0, 5.0, 0.0])

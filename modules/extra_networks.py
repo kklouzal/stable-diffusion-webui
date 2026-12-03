@@ -120,7 +120,15 @@ def lookup_extra_networks(extra_network_data):
     return res
 
 
-def activate(p, extra_network_data):
+def record_default_network_tag(p, tag):
+    # Record the implicit tag in the active batch only. Hires precomputes its conditioning before is_hr_pass is set.
+    prompts = p.all_hr_prompts if getattr(p, "_active_extra_network_hires", False) else p.all_prompts
+    start = p.iteration * p.batch_size
+    end = start + p.batch_size
+    prompts[start:end] = [prompt if tag in prompt else f"{prompt}{tag}" for prompt in prompts[start:end]]
+
+
+def activate(p, extra_network_data, *, for_hires=False):
     """call activate for extra networks in extra_network_data in specified order, then call
     activate for all remaining registered networks with an empty argument list
 
@@ -129,8 +137,14 @@ def activate(p, extra_network_data):
     not happen while infotext still named the network. processing.process_images still runs deactivate() for the
     request."""
 
-    activated = []
+    disabled = getattr(p, "disable_extra_networks", False)
+    if disabled:
+        extra_network_data = {}
+    # Record the effective stage before activation can fail partway through.
+    p._active_extra_network_data = extra_network_data
+    p._active_extra_network_hires = for_hires
 
+    activated = []
     for extra_network, extra_network_args in lookup_extra_networks(extra_network_data).items():
         extra_network.activate(p, extra_network_args)
         activated.append(extra_network)
@@ -141,7 +155,7 @@ def activate(p, extra_network_data):
 
         extra_network.activate(p, [])
 
-    if p.scripts is not None:
+    if not disabled and p.scripts is not None:
         p.scripts.after_extra_networks_activate(p, batch_number=p.iteration, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds, extra_network_data=extra_network_data)
 
 

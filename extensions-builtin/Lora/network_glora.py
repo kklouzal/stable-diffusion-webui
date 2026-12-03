@@ -15,9 +15,6 @@ class NetworkModuleGLora(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        if hasattr(self.sd_module, 'weight'):
-            self.shape = self.sd_module.weight.shape
-
         self.w1a = weights.w["a1.weight"]
         self.w1b = weights.w["b1.weight"]
         self.w2a = weights.w["a2.weight"]

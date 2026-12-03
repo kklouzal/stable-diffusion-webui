@@ -561,7 +561,7 @@ def training_session(error_message, unload, offloaded_models, network=None):
         shared.parallel_processing_allowed = old_parallel_processing_allowed
 
 
-def render_training_preview(batch, *, p_kwargs, txt2img_preview, training_width, training_height, unload, offloaded_models, images_dir, forced_filename, tensorboard_writer, epoch_num, step):
+def render_training_preview(batch, *, p_kwargs, txt2img_preview, training_width, training_height, unload, offloaded_models, images_dir, forced_filename, tensorboard_writer, epoch_num, step, training_hypernetwork=None):
     """Generate, show and save one training preview; return (image or None, text naming the saved image).
 
     `txt2img_preview` holds the preview arguments of apply_txt2img_preview_params, or is None to preview the batch
@@ -579,6 +579,7 @@ def render_training_preview(batch, *, p_kwargs, txt2img_preview, training_width,
 
         p = processing.StableDiffusionProcessingTxt2Img(sd_model=shared.sd_model, do_not_save_grid=True, do_not_save_samples=True, **p_kwargs)
 
+        p._training_preview_hypernetwork = training_hypernetwork
         if txt2img_preview is not None:
             apply_txt2img_preview_params(p, *txt2img_preview)
         else:

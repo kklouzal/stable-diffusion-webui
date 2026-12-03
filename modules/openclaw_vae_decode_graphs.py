@@ -15,8 +15,8 @@ from modules.sd_unet_row_memo import tensor_version
 # Read once at import (T2): an invalid value fails startup instead of being logged and ignored.
 _ENABLED = openclaw_env.env_bool("OPENCLAW_VAE_DECODE_GRAPHS", False)
 _GRAPH_CONTRACT_VERSION = 3
-# lora_applied_epoch is added only while LoRA can reach the VAE; see _lora_reaches_vae(). Hooks, precision and the
-# attention backend are keyed directly (_module_revision, _runtime_identity, _attention_identity).
+# LoRA maps only text encoders and the UNet. Both application modes leave the unmapped VAE inputs and weights alone.
+# Hooks, precision and the attention backend are keyed directly.
 _EPOCH_DIMENSIONS = (
     "checkpoint_object_epoch",
     "model_movement_epoch",
@@ -155,8 +155,8 @@ def _module_revision(module: Any) -> tuple[Any, ...]:
 
 
 def _tensor_key(x: torch.Tensor) -> tuple[Any, ...]:
-    # The capture reads a contiguous clone and replay copies into it, so the input's own layout never matters.
-    return (tuple(x.shape), str(x.dtype), str(x.device))
+    # Input layout can select a different decoder kernel and reduction order on the same device.
+    return (tuple(x.shape), tuple(x.stride()), str(x.dtype), str(x.device))
 
 
 def _option_identity() -> tuple[Any, ...]:
@@ -219,22 +219,8 @@ def _runtime_identity(model: Any) -> tuple[Any, ...]:
     return (model_identity, vae_identity, device_identity)
 
 
-def _lora_reaches_vae() -> bool:
-    """Whether the loaded LoRA set can change a VAE decode.
-
-    LoRA never edits VAE weights: networks.assign_network_names_to_compvis_modules maps only the text encoders and
-    sd_model.model (the UNet), and network_apply_weights returns at once for modules without a network_layer_name.
-    The legacy lora_functional path (networks.network_forward) is the exception: while any LoRA is loaded it routes
-    every Linear/Conv/norm input, VAE ones included, through devices.cond_cast_unet.
-    """
-    from modules import shared
-
-    return bool(getattr(shared.opts, "lora_functional", False))
-
-
 def _mutation_epochs() -> tuple[tuple[str, int], ...]:
-    dimensions = _EPOCH_DIMENSIONS + (("lora_applied_epoch",) if _lora_reaches_vae() else ())
-    return openclaw_cache_epochs.epoch_subset(dimensions)
+    return openclaw_cache_epochs.epoch_subset(_EPOCH_DIMENSIONS)
 
 
 def _bypass_reason(model: Any, x: Any, approximation: int) -> str | None:
@@ -268,6 +254,8 @@ def _bypass_reason(model: Any, x: Any, approximation: int) -> str | None:
     vae = getattr(model, "first_stage_model", None)
     if vae is None or not hasattr(model, "decode_first_stage"):
         return "missing_vae"
+    if getattr(vae, "__webui_hypertile_enabled", False):
+        return "hypertile_vae"
     if bool(getattr(vae, "training", False)):
         return "vae_training"
     # Tiled VAE (VAEHook) and similar extensions replace decoder.forward per request. The key does not see that
@@ -355,7 +343,13 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
         try:
-            static_input = x.detach().contiguous().clone()
+            static_input = x.detach().clone()
+            if static_input.stride() != x.stride():
+                # clone() preserves dense layouts such as NCHW and channels-last. Let eager decode handle layouts
+                # it would reinterpret as contiguous, since the resulting graph need not match eager numerics.
+                with _LOCK:
+                    _observe_bypass("unsupported_input_layout")
+                return None
             stream = torch.cuda.Stream(device=x.device)
             stream.wait_stream(torch.cuda.current_stream(x.device))
             with torch.cuda.stream(stream):

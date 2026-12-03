@@ -711,3 +711,125 @@ def test_failed_publish_rollback_drops_graphs_that_read_a_replaced_bias(bf16_lor
     assert networks._publish_applied_state([])
     assert biasless.bias is None and biased.bias is own_bias
     assert invalidations == [("lora_bias_parameter_replaced", "diffusion_model_biasless")]
+
+
+@pytest.mark.parametrize("layer_kind", ["mha", "sd3_qkv_linear"])
+@pytest.mark.parametrize("original_bias", [False, True])
+def test_eight_packed_adapters_merge_bias_once_and_restore_base(bf16_lora, layer_kind, original_bias):
+    networks = bf16_lora
+    layer, weight_field = _qkv_layer(layer_kind)
+    bias_field = "in_proj_bias" if layer_kind == "mha" else "bias"
+    starting_bias = torch.arange(24, dtype=torch.bfloat16) / 32 if original_bias else None
+    if starting_bias is not None:
+        setattr(layer, bias_field, torch.nn.Parameter(starting_bias.clone()))
+    base_weight = getattr(layer, weight_field).detach().clone()
+    expected_weight = base_weight.double()
+    expected_bias = starting_bias.double() if original_bias else torch.zeros(24, dtype=torch.float64)
+    generator = torch.Generator().manual_seed(901)
+    adapters = []
+    for index in range(8):
+        adapter = _net(networks, f"adapter-{index}", (-1.0 if index == 3 else 0.5))
+        if index % 2:
+            projection = ("q", "k", "v")[index % 3]
+            offset = "qkv".index(projection) * 8
+            key = f"{layer.network_layer_name}_{projection}_proj"
+            out_features = 8
+        else:
+            offset = 0
+            key = layer.network_layer_name
+            out_features = 24
+        weight = _grid((out_features, 8), generator)
+        bias = _grid((out_features,), generator)
+        weights = networks.network.NetworkWeights(key, key, {"diff": weight, "diff_b": bias}, layer)
+        adapter.modules[key] = networks.network_full.NetworkModuleFull(adapter, weights)
+        expected_weight[offset:offset + out_features] += weight.double() * adapter.unet_multiplier
+        expected_bias[offset:offset + out_features] += bias.double() * adapter.unet_multiplier
+        adapters.append(adapter)
+
+    networks._set_loaded_networks(adapters)
+    networks.network_apply_weights(layer)
+    assert torch.equal(getattr(layer, weight_field), expected_weight.to(torch.bfloat16))
+    assert torch.equal(getattr(layer, bias_field), expected_bias.to(torch.bfloat16))
+
+    networks._set_loaded_networks([])
+    networks.network_apply_weights(layer)
+    assert torch.equal(getattr(layer, weight_field), base_weight)
+    restored_bias = getattr(layer, bias_field)
+    if starting_bias is None:
+        assert restored_bias is None
+    else:
+        assert torch.equal(restored_bias, starting_bias)
+
+
+def test_quant_projection_bias_is_part_of_effective_weights(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    layer, _weight_field = _qkv_layer("sd3_qkv_linear")
+    layer.network_nvfp4_base_weight = layer.weight.detach().clone()
+    layer.network_nvfp4_base_bias = None
+    net = _net(networks, "biased")
+    key = f"{layer.network_layer_name}_k_proj"
+    vector = torch.arange(1, 9, dtype=torch.float32) / 16
+    params = networks.network.NetworkWeights(key, key, {"diff": torch.zeros(8, 8), "diff_b": vector}, layer)
+    net.modules[key] = networks.network_full.NetworkModuleFull(net, params)
+    networks._set_loaded_networks([net])
+    seen_bias = []
+
+    def quantize(module, *_args, **_kwargs):
+        seen_bias.append(module.bias.detach().clone())
+
+    assert networks.network_apply_quant_merged_lora(NVFP4, layer, quantize_config=object(), quantize_fn=quantize)
+    assert torch.equal(seen_bias[0], torch.cat([torch.zeros(8), vector, torch.zeros(8)]).bfloat16())
+
+
+def test_functional_empty_stack_restores_previous_merge(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    layer = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    layer.network_layer_name = "diffusion_model_layer"
+    original_weight = layer.weight.detach().clone()
+    _publish_layers(networks, monkeypatch, layer)
+    factor = torch.full((4, 1), 0.5)
+    net = _lora(networks, layer, "merge", factor, factor.T, 1.0, 1.0)
+    assert networks._publish_applied_state([net])
+    assert not torch.equal(layer.weight, original_weight)
+
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
+    assert networks._publish_applied_state([])
+    x = torch.ones(1, 4, dtype=torch.bfloat16)
+    actual = networks.network_forward(layer, x, torch.nn.Linear.forward)
+    assert torch.equal(actual, torch.nn.functional.linear(x, original_weight))
+    assert torch.equal(layer.weight, original_weight)
+
+
+def test_functional_unrelated_layer_keeps_its_input(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    layer = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+    layer.network_layer_name = "first_stage_model_layer"
+    x = torch.ones(1, 4)
+    networks._set_loaded_networks([_net(networks, "unrelated")])
+
+    def forbidden_cast(_tensor):
+        pytest.fail("An unrelated layer must keep its original precision")
+
+    monkeypatch.setattr(networks.devices, "cond_cast_unet", forbidden_cast)
+    assert networks.network_forward(layer, x, lambda _layer, value: value) is x
+
+
+def test_functional_mha_applies_and_removes_output_projection_adapter(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    monkeypatch.setattr(networks, "originals", SimpleNamespace(MultiheadAttention_forward=torch.nn.MultiheadAttention.forward))
+    layer, _ = _qkv_layer("mha")
+    layer.out_proj.network_layer_name = layer.network_layer_name + "_out_proj"
+    adapter = _net(networks, "out")
+    base = layer.out_proj.weight.detach().clone()
+    delta = torch.full_like(base, 0.125)
+    _add_module(networks, adapter, layer.out_proj, {"diff": delta}, networks.network_full.NetworkModuleFull)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
+
+    networks._set_loaded_networks([adapter])
+    x = torch.ones(1, 2, 8, dtype=torch.bfloat16)
+    networks.network_MultiheadAttention_forward(layer, x, x, x)
+    assert torch.equal(layer.out_proj.weight, base + delta)
+
+    networks._set_loaded_networks([])
+    networks.network_MultiheadAttention_forward(layer, x, x, x)
+    assert torch.equal(layer.out_proj.weight, base)

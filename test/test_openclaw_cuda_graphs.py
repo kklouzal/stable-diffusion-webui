@@ -421,8 +421,7 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
         with mock.patch.object(self.graphs, "_mutation_epochs", return_value=(("vae_object_epoch", 1),)):
             base = self.graphs._key(model_a, x)
             self.assertNotEqual(base, self.graphs._key(model_b, x))
-            # The capture reads a contiguous clone and a replay copies into it: the input layout never splits keys.
-            self.assertEqual(base, self.graphs._key(model_a, transposed))
+            self.assertNotEqual(base, self.graphs._key(model_a, transposed))
             with mock.patch.object(self.graphs, "_mutation_epochs", return_value=(("vae_object_epoch", 2),)):
                 self.assertNotEqual(base, self.graphs._key(model_a, x))
 
@@ -509,7 +508,7 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
     def test_cold_publish_then_hit_and_forced_clean_equivalence(self):
         self.graphs.set_enabled(True, clear_cache=True)
         key = ("equivalence",)
-        source = types.SimpleNamespace(value=2.0, device="cuda:0", detach=lambda: source, contiguous=lambda: source, clone=lambda: StaticInput())
+        source = types.SimpleNamespace(value=2.0, device="cuda:0", detach=lambda: source, stride=lambda: (1,), clone=lambda: StaticInput())
 
         class StaticInput:
             def __init__(self):
@@ -517,6 +516,9 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
 
             def copy_(self, value, non_blocking=False):
                 self.value = value.value
+
+            def stride(self):
+                return source.stride()
 
         class Output:
             def __init__(self, static_input):
@@ -587,8 +589,8 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
                 for index in range(4):
                     fake = types.SimpleNamespace(
                         detach=lambda: fake,
-                        contiguous=lambda: fake,
                         clone=lambda: fake,
+                        stride=lambda: (1,),
                         device="cuda:0",
                     )
                     with mock.patch.object(self.graphs, "_key", return_value=("failed", index)), mock.patch.object(self.graphs.torch.cuda, "Stream", side_effect=RuntimeError("capture failed")):
@@ -666,6 +668,13 @@ class CudaGraphRequestOverrideTests(GraphTestCase):
 
     def test_plain_request_is_graphable(self):
         self.assertIsNone(self.reason())
+
+    def test_model_callbacks_that_move_weights_bypass_cuda_graphs(self):
+        self.model.lowvram = True
+        self.assertEqual(self.reason(), "lowvram")
+        other = FakeModel(self.alphas)
+        self.assertEqual(self.reason(unmasked_denoiser(other)), "lowvram")
+        self.assertEqual(self.reason(fn=FakeScheduleWrapper(other, self.alphas)), "lowvram")
 
     def test_multidiffusion_inner_model_forward_override_bypasses(self):
         self.fn.forward = lambda x, sigma, cond=None: x  # MultiDiffusion: inner_model.forward = delegate.kdiff_forward
@@ -1151,6 +1160,10 @@ class VaeDecodeGraphSafetyTests(GraphTestCase):
     def test_plain_decode_is_graphable(self):
         self.assertIsNone(self.graphs._bypass_reason(self.model, self.x, 0))
 
+    def test_live_hypertile_marker_bypasses_even_after_setting_is_off(self):
+        setattr(self.vae, "__webui_hypertile_enabled", True)
+        self.assertEqual(self.graphs._bypass_reason(self.model, self.x, 0), "hypertile_vae")
+
     def test_tiled_vae_decoder_forward_override_bypasses(self):
         self.vae.decoder.forward = lambda z: z  # Tiled VAE: decoder.forward = VAEHook(...)
         self.assertEqual(self.graphs._bypass_reason(self.model, self.x, 0), "vae_forward_override")
@@ -1165,14 +1178,15 @@ class VaeDecodeGraphSafetyTests(GraphTestCase):
         with mock.patch.object(self.graphs, "on_default_stream", return_value=False):
             self.assertEqual(self.graphs._bypass_reason(self.model, self.x, 0), "non_default_stream")
 
-    def test_lora_epoch_enters_vae_key_only_when_lora_can_reach_the_vae(self):
-        with mock.patch.object(self.graphs.openclaw_cache_epochs, "epoch_subset", side_effect=lambda dims: tuple((dim, 0) for dim in dims)):
-            plain = dict(self.graphs._mutation_epochs())
+    def test_vae_key_does_not_depend_on_lora_mode_or_publication(self):
+        epochs = {"vae_object_epoch": 0, "lora_applied_epoch": 0}
+        with mock.patch.object(self.graphs.openclaw_cache_epochs, "epoch_subset", side_effect=lambda dims: tuple((dim, epochs.get(dim, 0)) for dim in dims)):
+            key = self.graphs._key(self.model, torch.zeros(1, 4, 8, 8))
             self.shared.opts.lora_functional = True
-            functional = dict(self.graphs._mutation_epochs())
-        self.assertNotIn("lora_applied_epoch", plain)
-        self.assertIn("vae_object_epoch", plain)
-        self.assertIn("lora_applied_epoch", functional)
+            epochs["lora_applied_epoch"] += 1
+            self.assertEqual(key, self.graphs._key(self.model, torch.zeros(1, 4, 8, 8)))
+            epochs["vae_object_epoch"] += 1
+            self.assertNotEqual(key, self.graphs._key(self.model, torch.zeros(1, 4, 8, 8)))
 
     def test_fast_interrupt_decode_bypasses(self):
         # An interrupted request with live_preview_fast_interrupt decodes with the preview method; a full-VAE graph
@@ -1233,10 +1247,12 @@ class VaeDecodeGraphSafetyTests(GraphTestCase):
             def clone(static):
                 return Static(static.value)
 
+            def stride(static):
+                return (1,)
+
         def source(value):
             item = Static(value)
             item.detach = lambda: item
-            item.contiguous = lambda: item
             item.device = "cuda:0"
             return item
 

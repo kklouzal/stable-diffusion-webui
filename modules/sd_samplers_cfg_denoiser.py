@@ -270,12 +270,13 @@ class CFGDenoiser(torch.nn.Module):
         tensor = denoiser_params.text_cond
         uncond = denoiser_params.text_uncond
         skip_uncond = False
-        can_skip_uncond = not self.need_last_noise_uncond
+        # Edit guidance needs both its image-only and unconditional rows.
+        can_skip_uncond = not (self.need_last_noise_uncond or is_edit_model)
 
         if can_skip_uncond and shared.opts.skip_early_cond != 0. and self.step / self.total_steps <= shared.opts.skip_early_cond:
             skip_uncond = True
             self.p.extra_generation_params["Skip Early CFG"] = shared.opts.skip_early_cond
-        elif can_skip_uncond and (self.step % 2 or shared.opts.s_min_uncond_all) and s_min_uncond > 0 and sigma[0] < s_min_uncond and not is_edit_model:
+        elif can_skip_uncond and (self.step % 2 or shared.opts.s_min_uncond_all) and s_min_uncond > 0 and sigma[0] < s_min_uncond:
             skip_uncond = True
             self.p.extra_generation_params["NGMS"] = s_min_uncond
             if shared.opts.s_min_uncond_all:
@@ -360,10 +361,12 @@ class CFGDenoiser(torch.nn.Module):
         if opts.live_preview_content == "Prompt":
             preview = self.sampler.last_latent
         elif opts.live_preview_content == "Negative prompt":
-            preview = self.get_pred_x0(x_in[-uncond.shape[0]:], x_out[-uncond.shape[0]:], sigma)
+            # When skipping the unconditional call, its output rows came from each image's first conditional row.
+            preview_input = x_in_denoised if skip_uncond else x_in[-uncond.shape[0]:]
+            preview = self.get_pred_x0(preview_input, x_out[-uncond.shape[0]:], sigma)
         else:
-            _, denoised_image_indexes_preview = self.batch_index_tensors(repeats, denoised_image_indexes, denoised.device)
-            preview = self.get_pred_x0(x_in_denoised, denoised.index_select(0, denoised_image_indexes_preview), sigma)
+            # The CFG sum already has one output per image, including for AND prompts.
+            preview = self.get_pred_x0(x_in_denoised, denoised, sigma)
 
         sd_samplers_common.store_latent(preview)
 

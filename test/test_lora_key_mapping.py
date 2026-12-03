@@ -81,3 +81,27 @@ def test_text_model_layout_keys_resolve_to_the_flat_transformers_clip_layers(loa
     q_proj = f"{prefix}encoder_layers_0_self_attn_q_proj"
     assert sorted(net.modules) == sorted([q_proj, f"{prefix}encoder_layers_0_mlp_fc1"])
     assert net.modules[q_proj].sd_module is mapping[q_proj]
+
+
+def test_adapter_without_applicable_weights_is_rejected(load, tmp_path):
+    on_disk = _lora_file(tmp_path, ["lora_unet_nonexistent"])
+    with pytest.raises(ValueError, match="no weights or bundled embeddings apply"):
+        load({}, on_disk)
+
+
+def test_conflicting_alias_keys_do_not_overwrite_a_layer(load, tmp_path):
+    clip = transformers.CLIPTextModel(transformers.CLIPTextConfig(
+        vocab_size=16, hidden_size=4, intermediate_size=8, num_hidden_layers=1,
+        num_attention_heads=2, max_position_embeddings=8,
+    ))
+    mapping = _layer_mapping(**{"0": torch.nn.ModuleDict({"transformer": clip})})
+    if hasattr(clip, "text_model"):
+        pytest.skip("Tests aliases of the flat Transformers CLIP layout")
+    key = "lora_te1_text_model_encoder_layers_0_self_attn_q_proj"
+    flat_key = "0_transformer_encoder_layers_0_self_attn_q_proj"
+    on_disk = _lora_file(tmp_path, [key, flat_key])
+    tensors = safetensors.torch.load_file(on_disk.filename)
+    tensors[f"{flat_key}.lora_down.weight"] = torch.ones((1, 4))
+    safetensors.torch.save_file(tensors, on_disk.filename)
+    with pytest.raises(ValueError, match="conflicting lora_down.weight"):
+        load(mapping, on_disk)

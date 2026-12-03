@@ -18,10 +18,14 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
     remove_symbols = str.maketrans('', '', ":,")
 
     def activate(self, p, params_list):
-        additional = shared.opts.sd_lora
+        additional = "None" if getattr(p, "disable_extra_networks", False) else shared.opts.sd_lora
 
-        if additional != "None" and additional in networks.available_networks and not any(x for x in params_list if x.items[0] == additional):
-            p.all_prompts = [x + f"<lora:{additional}:{shared.opts.extra_networks_default_multiplier}>" for x in p.all_prompts]
+        default_network = networks.available_networks.get(additional) if additional != "None" else None
+        if default_network is not None and not any(
+            params.positional and networks.resolve_network(params.positional[0]) is default_network
+            for params in params_list
+        ):
+            extra_networks.record_default_network_tag(p, f"<lora:{additional}:{shared.opts.extra_networks_default_multiplier}>")
             params_list.append(extra_networks.ExtraNetworkParams(items=[additional, shared.opts.extra_networks_default_multiplier]))
 
         names = []

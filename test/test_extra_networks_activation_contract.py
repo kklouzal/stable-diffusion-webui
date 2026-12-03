@@ -43,9 +43,11 @@ def test_failing_requested_network_fails_the_request_instead_of_generating_witho
     extra_networks.register_extra_network(RecordingNetwork("lora", events))
     _, data = extra_networks.parse_prompt("a cat <hypernet:style:x>")
 
+    processing = SimpleNamespace(scripts=None)
     with pytest.raises(ValueError, match="could not convert"):
-        extra_networks.activate(SimpleNamespace(scripts=None), data)
+        extra_networks.activate(processing, data)
 
+    assert processing._active_extra_network_data == data
     # Before the fix the error was only displayed and the reset pass re-activated hypernet with no networks.
     assert ("hypernet", []) not in events
 
@@ -104,3 +106,78 @@ def test_deactivation_errors_fail_the_request_after_all_callbacks(registry, anot
         assert inactive_error.__notes__ == ["deactivating unmentioned extra network hypernet"]
     else:
         assert captured.value is active_error
+
+
+def test_default_networks_stay_separate_by_pass_and_batch(registry, lora_networks, monkeypatch):
+    import extra_networks_lora
+    from modules import shared
+    from modules.extra_networks_hypernet import ExtraNetworkHypernet, hypernetwork
+
+    lora_calls = []
+    hypernet_calls = []
+    monkeypatch.setitem(shared.opts.data, "sd_lora", "alpha")
+    monkeypatch.setitem(shared.opts.data, "sd_hypernetwork", "style")
+    monkeypatch.setitem(shared.opts.data, "extra_networks_default_multiplier", 0.5)
+    monkeypatch.setattr(shared, "hypernetworks", {"style": "style.pt"})
+    monkeypatch.setattr(lora_networks, "load_networks", lambda names, te, *_: lora_calls.append((names, te)))
+    monkeypatch.setattr(lora_networks, "prepare_quant_active_config", lambda _backend: True)
+    monkeypatch.setattr(hypernetwork, "load_hypernetworks", lambda names, weights: hypernet_calls.append((names, weights)))
+    extra_networks.register_extra_network(ExtraNetworkHypernet())
+    extra_networks.register_extra_network(extra_networks_lora.ExtraNetworkLora())
+
+    explicit = "second<lora:alpha-alias:0.2><lora:alpha-alias:0.1><hypernet:style:0.3>"
+    processing = SimpleNamespace(
+        all_prompts=["first", explicit],
+        all_hr_prompts=["enlarge", "enlarge second"],
+        batch_size=1, iteration=0, scripts=None, extra_generation_params={},
+    )
+    _, first = extra_networks.parse_prompt(processing.all_prompts[0])
+    _, hires = extra_networks.parse_prompt(processing.all_hr_prompts[0])
+    extra_networks.activate(processing, first)
+    # Hires conditioning can be prepared before sampling has set is_hr_pass.
+    extra_networks.activate(processing, hires, for_hires=True)
+    extra_networks.activate(processing, first)
+    extra_networks.activate(processing, hires, for_hires=True)
+    processing.iteration = 1
+    _, second = extra_networks.parse_prompt(processing.all_prompts[1])
+    extra_networks.activate(processing, second)
+
+    assert processing.all_prompts == ["first<hypernet:style:0.5><lora:alpha:0.5>", explicit]
+    assert processing.all_hr_prompts == ["enlarge<hypernet:style:0.5><lora:alpha:0.5>", "enlarge second"]
+    assert lora_calls == [(["alpha"], [0.5])] * 4 + [(["alpha-alias", "alpha-alias"], [0.2, 0.1])]
+    assert hypernet_calls == [(["style"], [0.5])] * 4 + [(["style"], [0.3])]
+
+
+def test_disabled_networks_clear_prior_and_configured_state_except_training_hypernetwork(registry, lora_networks, monkeypatch):
+    import extra_networks_lora
+    from modules import shared
+    from modules.extra_networks_hypernet import ExtraNetworkHypernet
+
+    lora_calls = []
+    lora_default = "alpha"
+    monkeypatch.setitem(shared.opts.data, "sd_lora", lora_default)
+    monkeypatch.setitem(shared.opts.data, "sd_hypernetwork", "style")
+    monkeypatch.setattr(shared, "hypernetworks", {"style": "style.pt"})
+    monkeypatch.setattr(shared, "loaded_hypernetworks", [object()])
+    monkeypatch.setattr(lora_networks, "load_networks", lambda names, *_: lora_calls.append(names))
+    monkeypatch.setattr(lora_networks, "prepare_quant_active_config", lambda _backend: True)
+    extra_networks.register_extra_network(ExtraNetworkHypernet())
+    extra_networks.register_extra_network(extra_networks_lora.ExtraNetworkLora())
+
+    original = "sample<lora:alpha:0.7><hypernet:style:0.5>"
+    _, data = extra_networks.parse_prompt(original)
+    # A disabled request reconciles empty state even when the incoming prompt contains tags.
+    # The absent after-activate method guards the contract that it is never called here.
+    processing = SimpleNamespace(
+        all_prompts=[original], disable_extra_networks=True, scripts=object(), extra_generation_params={},
+    )
+    extra_networks.activate(processing, data)
+    assert shared.loaded_hypernetworks == []
+    assert processing.all_prompts == [original]
+    assert processing._active_extra_network_data == {}
+
+    current_training = object()
+    processing._training_preview_hypernetwork = current_training
+    extra_networks.activate(processing, data, for_hires=True)
+    assert shared.loaded_hypernetworks == [current_training]
+    assert lora_calls == [[], []]

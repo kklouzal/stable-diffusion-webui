@@ -109,3 +109,38 @@ def test_vae_graph_replay_never_crosses_tiling_states(hijacked):
         after = graphs.status()
     assert after["captures"] - before["captures"] == 2
     assert after["replays"] - before["replays"] == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="VAE graph capture requires CUDA")
+def test_vae_graph_preserves_eager_decode_layout(monkeypatch):
+    class LayoutModel(TinyModel):
+        lowvram = False
+
+        def decode_first_stage(self, x):
+            return torch.nn.functional.group_norm(x, 2)
+
+    model = LayoutModel().cuda()
+    x = torch.randn(2, 4, 16, 32, device="cuda", generator=torch.Generator(device="cuda").manual_seed(0))
+    layouts = (x, x.contiguous(memory_format=torch.channels_last))
+    graphs = openclaw_vae_decode_graphs
+    enabled = graphs.status()["enabled"]
+    monkeypatch.setattr(graphs, "_CACHE_MAX", 2)
+    monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
+    monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
+    graphs.set_enabled(True, clear_cache=True)
+    try:
+        before = graphs.status()
+        with torch.no_grad():
+            for input_tensor in (*layouts, *[item * 2 for item in layouts]):
+                expected = model.decode_first_stage(input_tensor)
+                actual = graphs.run(model, input_tensor)
+                assert actual is not None, graphs.status()
+                assert actual.stride() == expected.stride()
+                assert torch.equal(actual, expected)
+            assert graphs.run(model, x[..., ::2]) is None  # its strided view would clone as contiguous
+        after = graphs.status()
+        assert after["captures"] - before["captures"] == 2
+        assert after["replays"] - before["replays"] == 2
+        assert after["bypass_reasons"].get("unsupported_input_layout", 0) - before["bypass_reasons"].get("unsupported_input_layout", 0) == 1
+    finally:
+        graphs.set_enabled(enabled, clear_cache=True)

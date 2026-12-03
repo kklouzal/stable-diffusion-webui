@@ -979,7 +979,7 @@ model_data = SdModelData()
 
 def get_empty_cond(sd_model):
 
-    p = processing.StableDiffusionProcessingTxt2Img()
+    p = processing.StableDiffusionProcessingTxt2Img(disable_extra_networks=True)
     extra_networks.activate(p, {})
 
     if hasattr(sd_model, 'get_learned_conditioning'):

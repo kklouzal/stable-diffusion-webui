@@ -1,4 +1,5 @@
 import contextlib
+import threading
 from functools import lru_cache
 
 import torch
@@ -83,6 +84,30 @@ def enable_tf32():
 
 
 errors.run(enable_tf32, "Enabling TF32")
+
+# PyTorch matmul precision is process-wide. These scopes share a reentrant lock so nested
+# or overlapping text encoding and adapter calculations restore state in the correct order.
+_matmul_precision_lock = threading.RLock()
+
+
+@contextlib.contextmanager
+def ieee_matmul_precision():
+    """Use IEEE FP32 matmul within this scope and restore the caller's precision settings."""
+    backends = torch.backends
+    with _matmul_precision_lock:
+        previous = (torch.get_float32_matmul_precision(), backends.cuda.matmul.fp32_precision,
+                    backends.mkldnn.matmul.fp32_precision)
+        if previous == ("highest", "ieee", "ieee"):
+            yield
+            return
+
+        # Update the legacy and per-backend views together. Inductor reads the legacy view.
+        torch.set_float32_matmul_precision("highest")
+        try:
+            yield
+        finally:
+            torch.set_float32_matmul_precision(previous[0])
+            backends.cuda.matmul.fp32_precision, backends.mkldnn.matmul.fp32_precision = previous[1:]
 
 cpu: torch.device = torch.device("cpu")
 fp8: bool = False
@@ -226,26 +251,27 @@ class NansException(Exception):
 
 
 def test_for_nans(x, where):
+    """Reject non-finite generation tensors unless the existing check is disabled."""
     if shared.cmd_opts.disable_nan_check:
         return
 
-    # Any element: a NaN confined to one image of the batch or one region never reaches element [0, ..., 0].
-    if not torch.isnan(x).any():
+    # Check every image and region. Infinity can survive decoding and become a saturated pixel during clipping.
+    if torch.isfinite(x).all():
         return
 
     if where == "unet":
-        message = "A tensor with NaNs was produced in Unet."
+        message = "A tensor with NaNs or infinities was produced in Unet."
 
         if not shared.cmd_opts.no_half:
             message += " This could be either because there's not enough precision to represent the picture, or because your video card does not support half type. Try setting the \"Upcast cross attention layer to float32\" option in Settings > Stable Diffusion or using the --no-half commandline argument to fix this."
 
     elif where == "vae":
-        message = "A tensor with NaNs was produced in VAE."
+        message = "A tensor with NaNs or infinities was produced in VAE."
 
         if not shared.cmd_opts.no_half and not shared.cmd_opts.no_half_vae:
             message += " This could be because there's not enough precision to represent the picture. Try adding --no-half-vae commandline argument to fix this."
     else:
-        message = "A tensor with NaNs was produced."
+        message = "A tensor with NaNs or infinities was produced."
 
     message += " Use --disable-nan-check commandline argument to disable this check."
 
