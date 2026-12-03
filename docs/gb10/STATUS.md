@@ -8,7 +8,20 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-10-10)
+## Production (checked 2026-12-02)
+
+- `gb10-a1111-latest` runs `local/gb10-a1111:latest` (image `0b31a6e1a637`, source `ddd1be8a`)
+  on digest-pinned NGC PyTorch 26.11. The image inherits NVIDIA's MSLK wheel.
+- The deploy smoke test passed API, model, extension, CUDA, MXFP8 and NVFP4 checks. The saved img2img warm-up
+  completed in 86.8 seconds. All 25 data and cache binds matched the previous container, and the saved generation
+  file matched its pre-deploy SHA-256.
+- The API reported 11 models and loaded `MM_R2_FIX.safetensors` with `sdxl_vae.safetensors`. Both quantized
+  storage options were disabled in the current settings.
+- Rollback image `local/gb10-a1111:pre-ngc-26.11-refresh` points to `b0cb1162aefd`. Restore it with
+  `IMAGE_TAG=local/gb10-a1111:pre-ngc-26.11-refresh gb10/run.sh`. See the
+  [refresh procedure](../../README.md#refresh-the-ngc-base-and-application-dependencies).
+
+## October 10 deployment (historical)
 
 - **Running image.** `gb10-a1111-latest` runs `local/gb10-a1111:deploy13-ab236f9b`, which is also `latest` (image ID
   `sha256:b0cb1162aefd...`, labelled). It was deployed 2026-10-10 from `ab236f9b`, which adds
@@ -24,9 +37,9 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - **Builds.** `gb10/build.sh` and `gb10/run.sh` from this checkout (branch `latest`). System-Statistics' Rebuild and
   Recreate buttons run the same scripts; Recreate waits up to 2400 s.
 
-### Images kept for rollback
+### Local image tags recorded on October 10
 
-Roll back with `IMAGE_TAG=local/gb10-a1111:<tag> gb10/run.sh`. Images before deploy11 predate the provenance labels, so
+The table records the tags from that deployment period. Images before deploy11 predate the provenance labels, so
 for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's commit and that commit's
 `git describe --tags`
 ([launch/README.md](launch/README.md#deploy-gb10runsh)).
@@ -45,10 +58,10 @@ for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's com
 
 ## Current defaults
 
-- **Base image.** `nvcr.io/nvidia/pytorch:26.08-py3`, built by digest (`sha256:3becd068f49b...`). MSLK is built from source at `88d06bc`, and torch extensions
-  target `12.1a` (details in [README.md](README.md)).
-- **Protected packages.** Every NGC package is protected except the 50 stock PyPI wheels in
-  `docker/base-released-packages.txt`.
+- **Base image.** `nvcr.io/nvidia/pytorch:26.11-py3`, built by digest (`sha256:0d31ce7e80cd...`).
+  NGC provides PyTorch 2.15, CUDA 13.5, Triton 3.9 and MSLK 1.3 (details in [README.md](README.md)).
+- **Protected packages.** The build verified 215 protected distributions and the floors and dependency
+  constraints for the 51 released stock wheels in `docker/base-released-packages.txt`.
 - **Launch flags.** The launcher's API-only defaults are used, including `--opt-channelslast`, `--dtype bfloat16` and
   `--precision autocast` ([launch/README.md](launch/README.md#launch-flags)).
 - **run.sh runtime defaults.**

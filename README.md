@@ -33,14 +33,19 @@ docs, `gb10/` and the owned extensions under `extensions/` do not.
    violated constraints. See the [dependency policy](docs/gb10/README.md#python-dependency-posture) for inherited MSLK
    and resolver details.
 4. Deploy the candidate tag with `gb10/run.sh`. The script uses the existing host-mounted data, checks API readiness and
-   runs the smoke test. If cutover fails, it restores the previous container. Keep a separate tag for the previous
-   image, and promote the candidate to `latest` after verification. When adopting the base as the build default,
-   update both `Dockerfile` and `gb10/build.sh`.
+   runs the smoke test. If cutover fails, it restores the previous container. Confirm that the startup warm-up
+   succeeded when a saved generation is available for replay. Keep a separate tag for the previous image, and
+   promote the candidate to `latest` after verification. When adopting the base as the build default, update both
+   `Dockerfile` and `gb10/build.sh`.
 
 ```bash
 base=nvcr.io/nvidia/pytorch:YY.MM-py3
 candidate=local/gb10-a1111:refresh-$(date -u +%Y%m%dT%H%M%SZ)
 rollback="${candidate}-previous"
+
+docker buildx imagetools inspect "$base"
+sudo docker run --rm --gpus all --entrypoint python "$base" -c \
+  'import torch; print(torch.cuda.get_device_name()); x = torch.ones((128, 128), device="cuda", dtype=torch.bfloat16); assert (x @ x)[0, 0].item() == 128'
 
 previous_image=$(sudo docker inspect --format '{{.Image}}' gb10-a1111-latest)
 sudo docker tag "$previous_image" "$rollback"
@@ -52,7 +57,8 @@ sudo docker tag "$candidate" local/gb10-a1111:latest
 ```
 
 Run each command after the preceding step succeeds. See the [launch runbook](docs/gb10/launch/README.md)
-for preflight, warm-up, smoke-test and rollback details.
+for preflight, warm-up, smoke-test and rollback details. To restore the saved image after a successful cutover,
+run `IMAGE_TAG="$rollback" gb10/run.sh`.
 
 ## Deploy
 
