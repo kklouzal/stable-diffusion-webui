@@ -21,6 +21,7 @@ click
 contourpy
 cycler
 einops
+fastapi
 fonttools
 h11
 hf-xet
@@ -59,5 +60,6 @@ tokenizers
 tqdm
 typing-inspection
 urllib3
+uvicorn
 wcwidth
 zipp
