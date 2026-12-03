@@ -100,6 +100,7 @@ done
 docker run --rm --user 2323:2323 --env HOME=/tmp --entrypoint bash "${mounts[@]}" "$image" -ec '
   python -m pip install --no-deps --target /tmp/test-tools pytest pytest-base-url pluggy iniconfig
   export PYTHONPATH=/tmp/test-tools
+  export COMMANDLINE_ARGS="--no-download-sd-model --controlnet-annotator-models-path /tmp/controlnet-annotator-models"
   python -m pytest -p no:cacheprovider test
   for suite in extensions/*/tests; do
     python -m pytest -p no:cacheprovider "$suite"
@@ -109,7 +110,6 @@ docker run --rm --user 2323:2323 --env HOME=/tmp --entrypoint bash "${mounts[@]}
 
 Tests in `test/live` require `--base-url http://<host>:<port>`. They submit generation requests and change
 settings, so use an isolated test server.
-
 
 ## Documentation
 

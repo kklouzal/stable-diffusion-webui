@@ -58,27 +58,31 @@ class InterrogateModels:
         self.running_on_cpu = devices.device_interrogate == torch.device("cpu")
 
     def categories(self):
-        if not os.path.exists(self.content_dir):
-            download_default_clip_interrogate_categories(self.content_dir)
+        content_dir = Path(self.content_dir)
+        if not content_dir.exists():
+            self.loaded_categories = None
+            download_default_clip_interrogate_categories(content_dir)
+            if not content_dir.exists():
+                return []
 
-        if self.loaded_categories is not None and self.skip_categories == shared.opts.interrogate_clip_skip_categories:
-           return self.loaded_categories
+        skip_categories = shared.opts.interrogate_clip_skip_categories
+        if self.loaded_categories is not None and self.skip_categories == skip_categories:
+            return self.loaded_categories
 
-        self.loaded_categories = []
+        categories = []
+        for filename in content_dir.glob("*.txt"):
+            name = filename.stem
+            if name in skip_categories:
+                continue
+            match = re_topn.search(name)
+            topn = 1 if match is None else int(match.group(1))
+            with filename.open(encoding="utf8") as file:
+                lines = [line.strip() for line in file]
+            categories.append(Category(name=name, topn=topn, items=lines))
 
-        if os.path.exists(self.content_dir):
-            self.skip_categories = shared.opts.interrogate_clip_skip_categories
-            for filename in Path(self.content_dir).glob('*.txt'):
-                if filename.stem in self.skip_categories:
-                    continue
-                m = re_topn.search(filename.stem)
-                topn = 1 if m is None else int(m.group(1))
-                with open(filename, "r", encoding="utf8") as file:
-                    lines = [line.strip() for line in file]
-
-                self.loaded_categories.append(Category(name=filename.stem, topn=topn, items=lines))
-
-        return self.loaded_categories
+        self.skip_categories = skip_categories
+        self.loaded_categories = categories
+        return categories
 
     def create_fake_fairscale(self):
         class FakeFairscale:

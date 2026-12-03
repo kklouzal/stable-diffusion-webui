@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,3 +35,26 @@ def test_interrogate_categories_publish_as_one_directory(tmp_path, monkeypatch, 
         assert {path.stem: path.read_text().strip() for path in destination.iterdir()} == {
             category: category for category in ("artists", "flavors", "mediums", "movements")
         }
+
+
+def test_failed_category_download_is_retried_instead_of_cached(tmp_path, monkeypatch):
+    from modules import interrogate
+
+    destination = tmp_path / "categories"
+    attempts = []
+
+    def download(directory):
+        attempts.append(directory)
+        if len(attempts) == 2:
+            directory.mkdir()
+            (directory / "flavors.top2.txt").write_text("cinematic\nmoody\n")
+
+    monkeypatch.setattr(interrogate, "download_default_clip_interrogate_categories", download)
+    monkeypatch.setattr(interrogate.shared, "opts", SimpleNamespace(interrogate_clip_skip_categories=[]))
+    model = interrogate.InterrogateModels(destination)
+
+    assert model.categories() == []
+    expected = [interrogate.Category("flavors.top2", 2, ["cinematic", "moody"])]
+    assert model.categories() == expected
+    assert model.categories() == expected
+    assert attempts == [destination, destination]

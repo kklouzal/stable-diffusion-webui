@@ -236,7 +236,7 @@ def test_processing_branch_shape_helpers_keep_sensitive_semantics_local(initiali
         return image[:, :, ::8, ::8]
 
     monkeypatch.setattr(processing, "images_tensor_to_samples", images_tensor_to_samples)
-    monkeypatch.setattr(processing.opts, "sd_vae_encode_method", "TAESD", raising=False)
+    monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", "TAESD")
     x = torch.zeros(2, 4, 2, 3, dtype=torch.bfloat16)
     for model in (
         SimpleNamespace(model=SimpleNamespace(conditioning_key="hybrid"), is_sdxl_inpaint=False),
@@ -254,7 +254,7 @@ def test_processing_branch_shape_helpers_keep_sensitive_semantics_local(initiali
     p.extra_generation_params = {}
     p.add_vae_encoder_generation_param()
     assert p.extra_generation_params == {"VAE Encoder": "TAESD"}
-    monkeypatch.setattr(processing.opts, "sd_vae_encode_method", "Full", raising=False)
+    monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", "Full")
     p.extra_generation_params = {}
     p.add_vae_encoder_generation_param()
     assert p.extra_generation_params == {}
@@ -377,7 +377,7 @@ def test_img2img_init_cache_helpers_share_payload_and_stats_boundaries(initializ
     assert (stats["last_hit"], stats["cached"], stats["bypass_reason"], stats["hits"], stats["misses"]) == (True, True, None, 1, 1)
     assert stats == processing.StableDiffusionProcessingImg2Img.img2img_init_cache_status()
 
-    monkeypatch.setattr(processing.opts, "persistent_img2img_init_cache", False, raising=False)
+    monkeypatch.setitem(processing.opts.data, "persistent_img2img_init_cache", False)
     bypassed = make()
     assert bypassed._img2img_init_cache_key([], False, False, False) is None
     stats = bypassed.openclaw_img2img_init_cache_stats
