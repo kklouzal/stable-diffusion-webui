@@ -71,6 +71,7 @@ def load_cfg_denoiser(cfg_denoised_callback):
 
     return load_source("cfg_denoiser_under_test", "modules/sd_samplers_cfg_denoiser.py", {
         "modules": module("modules"),
+        "modules.openclaw_cache_epochs": load_source("modules.openclaw_cache_epochs", "modules/openclaw_cache_epochs.py"),
         "modules.prompt_parser": prompt_parser,
         "modules.sd_samplers_common": sd_samplers_common,
         "modules.shared": shared,
