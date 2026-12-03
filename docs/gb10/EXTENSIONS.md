@@ -38,10 +38,10 @@ The routes of `openclaw-clear-cond-cache` (see its [README](../../extensions/ope
 
 ControlNet notes:
 
-- **Models.** Model weights live in the checkout's `extensions/sd-webui-controlnet/models/`. Git ignores them; the
-  identity of each is pinned by a committed `.sha256` sidecar. See [gb10/controlnet-models.md](../../gb10/controlnet-models.md).
-- **Preprocessor weights** download on first use into `annotator/downloads/`. Deploys preserve both directories on
-  the host.
+- **Models and preprocessor weights.** The model store holds weights in
+  `/models/local/stable-diffusion/controlnet/models/` and preprocessor downloads in the adjacent
+  `annotator-downloads/` directory. The deploy script binds both into the extension. See the
+  [ControlNet model-store inventory](../../gb10/controlnet-models.md).
 - **Supported preprocessors.** The 2026-10-09 cleanup dropped the preprocessors that could not run in this image.
   `module_list` went from 72 to 60.
 - **Depth Anything.** The Depth Anything v1/v2 packages are installed in images built from 6bbe3a96 on.

@@ -12,6 +12,8 @@ from types import ModuleType
 import pytest
 import torch
 
+from modules import sd_sampler_step
+
 TEACACHE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "teacache.py"
 
 
@@ -42,6 +44,7 @@ def _install_stub_modules(monkeypatch):
         timestep_embedding=lambda timesteps, dim, repeat_only=False: timesteps[:, None].float().expand(-1, dim) * 0.01,
     )
     module("modules")
+    monkeypatch.setitem(sys.modules, "modules.sd_sampler_step", sd_sampler_step)
     module("modules.headless_ui", Row=lambda *a, **k: None, Slider=lambda *a, **k: None, Number=lambda *a, **k: None)
     module("modules.processing", StableDiffusionProcessing=object)
     module("modules.script_callbacks", on_cfg_denoiser=lambda callback: callback)

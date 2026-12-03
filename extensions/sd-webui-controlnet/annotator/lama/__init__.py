@@ -9,7 +9,7 @@ from einops import rearrange
 import os
 from modules import devices
 from annotator.annotator_path import models_path
-from annotator.lama.saicinpainting.training.trainers import load_checkpoint
+from annotator.lama.saicinpainting.training.modules.ffc import FFCResNetGenerator
 
 
 class LamaInpainting:
@@ -26,13 +26,11 @@ class LamaInpainting:
             from scripts.utils import load_file_from_url
             load_file_from_url(remote_model_path, model_dir=self.model_dir)
         config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.yaml')
-        cfg = yaml.safe_load(open(config_path, 'rt'))
-        cfg = OmegaConf.create(cfg)
-        cfg.training_model.predict_only = True
-        cfg.visualizer.kind = 'noop'
-        self.model = load_checkpoint(cfg, os.path.abspath(modelpath), strict=False, map_location='cpu')
-        self.model = self.model.to(self.device)
-        self.model.eval()
+        with open(config_path, encoding="utf-8") as config_file:
+            config = OmegaConf.create(yaml.safe_load(config_file))
+        model = FFCResNetGenerator(**config.generator)
+        model.load_state_dict(torch.load(modelpath, map_location="cpu"), strict=False)
+        self.model = model.to(self.device).eval()
 
     def unload_model(self):
         if self.model is not None:

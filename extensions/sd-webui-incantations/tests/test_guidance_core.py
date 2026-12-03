@@ -16,6 +16,8 @@ import unittest.mock
 import torch
 from torch.nn import functional as F
 
+from modules.sd_sampler_step import sampler_step
+
 EXT_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = EXT_ROOT.parents[1]
 sys.path.insert(0, str(EXT_ROOT))
@@ -1676,8 +1678,6 @@ class SamplerStepTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        install_a1111_stubs()
-        cls.ui_wrapper = importlib.import_module("scripts.ui_wrapper")
         sys.path.insert(0, str(REPO_ROOT / "repositories" / "k-diffusion"))
         try:
             cls.k_sampling = importlib.import_module("k_diffusion.sampling")
@@ -1691,7 +1691,7 @@ class SamplerStepTests(unittest.TestCase):
         calls = []
 
         def model(x, sigma, **kwargs):
-            calls.append((self.ui_wrapper.sampler_step(denoiser), state["sampling_step"], float(sigma[0])))
+            calls.append((sampler_step(denoiser), state["sampling_step"], float(sigma[0])))
             denoiser.step += 1
             return x * 0.5
 
@@ -1723,7 +1723,7 @@ class SamplerStepTests(unittest.TestCase):
 
     def test_missing_step_counts_fail(self):
         with self.assertRaisesRegex(RuntimeError, "no step count"):
-            self.ui_wrapper.sampler_step(types.SimpleNamespace(step=0, steps=None, total_steps=None))
+            sampler_step(types.SimpleNamespace(step=0, steps=None, total_steps=None))
 
 
 class SharedHelperTests(unittest.TestCase):

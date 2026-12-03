@@ -10,7 +10,8 @@ from modules.openclaw_cuda_graphs import instance_overrides
 from modules.script_callbacks import CFGDenoiserParams
 from modules.processing import StableDiffusionProcessing
 
-from scripts.ui_wrapper import UIWrapper, cond_crossattn, sampler_step, xyz_field_setter
+from modules.sd_sampler_step import sampler_step
+from scripts.ui_wrapper import UIWrapper, cond_crossattn, xyz_field_setter
 from scripts.incant_utils import module_hooks, timing
 
 import torch

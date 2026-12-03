@@ -3,8 +3,6 @@ import numpy as np
 import torch
 import os
 
-from einops import rearrange
-from .models.mbv2_mlsd_tiny import  MobileV2_MLSD_Tiny
 from .models.mbv2_mlsd_large import  MobileV2_MLSD_Large
 from .utils import  pred_lines
 from modules import devices
@@ -21,7 +19,7 @@ def unload_mlsd_model():
         mlsdmodel = mlsdmodel.cpu()
 
 def apply_mlsd(input_image, thr_v, thr_d):
-    global modelpath, mlsdmodel
+    global mlsdmodel
     if mlsdmodel is None:
         modelpath = os.path.join(modeldir, "mlsd_large_512_fp32.pth")
         old_modelpath = os.path.join(old_modeldir, "mlsd_large_512_fp32.pth")
