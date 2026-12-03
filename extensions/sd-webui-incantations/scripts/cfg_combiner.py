@@ -1,10 +1,12 @@
 import logging
+import math
+from types import MethodType
 import torch
 import torch.nn.functional as F
 from modules import script_callbacks
 from modules.script_callbacks import CFGDenoiserParams
 from modules.processing import StableDiffusionProcessing
-from modules.sd_samplers_cfg_denoiser import CFGDenoiser
+from modules.sd_samplers_cfg_denoiser import STOCK_COMBINE_DENOISED
 from scripts.ui_wrapper import UIWrapper, cond_crossattn
 from scripts.incant_utils import timing
 
@@ -19,7 +21,7 @@ SANF_NOTE_OVERRIDES_DT = "Dynamic thresholding overridden by PAG SANF"
 
 def is_stock_combiner(combine_denoised):
         """True when combine_denoised is the core CFGDenoiser's own method, not an extension's override."""
-        return getattr(combine_denoised, '__func__', None) is CFGDenoiser.combine_denoised
+        return type(combine_denoised) is MethodType and combine_denoised.__func__ is STOCK_COMBINE_DENOISED
 
 
 def sanf_gaussian_blur3(x):
@@ -176,6 +178,67 @@ class CFGCombinerScript(UIWrapper):
             cfg_dict['wrapped_combine_denoised'] = None
 
 
+def _active_pag(pag_params):
+        return (
+            pag_params.pag_active
+            and pag_params.pag_start_step <= pag_params.step <= pag_params.pag_end_step
+            and not pag_params.pag_scale <= 0
+        )
+
+
+def _sanf_replaces_owned_combiner(original_func, x_out, conds_list, uncond, uncond_tensor, cond_scale, pag_params):
+        if type(original_func) is not MethodType:
+                return False
+        function = original_func.__func__
+        stock = function is STOCK_COMBINE_DENOISED
+        capability = getattr(function, "_openclaw_sanf_replacement", None)
+        if not stock and (type(capability) is not tuple or len(capability) != 2 or capability[0] is not function):
+                return False
+        if not pag_params.pag_sanf or not _active_pag(pag_params):
+                return False
+
+        # Restrict work elimination to ordinary finite scalar guidance and
+        # full, well-formed CFG/pag batches. Let the captured combiner handle
+        # unsupported inputs and its normal errors.
+        pag_x_out = pag_params.pag_x_out
+        if (
+            type(x_out) is not torch.Tensor
+            or x_out.ndim != 4
+            or x_out.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            or x_out.device.type not in ("cpu", "cuda")
+            or not all(x_out.shape)
+            or type(pag_x_out) is not torch.Tensor
+            or pag_x_out.device != x_out.device
+            or pag_x_out.dtype != x_out.dtype
+            or uncond_tensor.ndim == 0
+            or type(cond_scale) is not float
+            or not math.isfinite(cond_scale)
+            or type(pag_params.pag_scale) is not float
+            or not math.isfinite(pag_params.pag_scale)
+        ):
+                return False
+        n_uncond = uncond_tensor.shape[0]
+        n_cond = x_out.shape[0] - n_uncond
+        if (
+            n_uncond <= 0 or n_cond <= 0
+            or pag_x_out.shape != (n_cond, *x_out.shape[1:])
+            or type(conds_list) not in (list, tuple)
+            or len(conds_list) != n_uncond
+            or (stock and getattr(uncond, "shape", None) != uncond_tensor.shape)
+        ):
+                return False
+        for conds in conds_list:
+                if type(conds) not in (list, tuple):
+                        return False
+                for cond in conds:
+                        if type(cond) not in (list, tuple) or len(cond) != 2:
+                                return False
+                        index, weight = cond
+                        if type(index) is not int or not 0 <= index < n_cond or type(weight) is not float or not math.isfinite(weight):
+                                return False
+        return stock or capability[1](original_func.__self__)
+
+
 def combine_denoised_pass_conds_list(x_out, conds_list, uncond, cond_scale, *, original_func, cfg_dict, generation_params):
         """Owned combine_denoised wrapper adding PAG guidance.
 
@@ -183,9 +246,9 @@ def combine_denoised_pass_conds_list(x_out, conds_list, uncond, cond_scale, *, o
         so Dynamic Thresholding / CFG-Fix and similar extensions can still
         rescale the base CFG result before PAG is added.
 
-        PAG SANF rebuilds the CFG term from the raw model outputs and discards
-        original_func's result; when original_func is not the core combiner that
-        is recorded in generation_params under SANF_NOTE_KEY.
+        PAG SANF rebuilds the CFG term from the raw model outputs. A complete
+        SANF call can skip discarded work from a recognized owned combiner.
+        Other wrappers run first, preserving their side effects.
         """
         pag_params = cfg_dict.get('pag_params')
         if pag_params is None:
@@ -205,12 +268,14 @@ def combine_denoised_pass_conds_list(x_out, conds_list, uncond, cond_scale, *, o
         # as Dynamic Thresholding / CFG-Fix, which wrap combine_denoised to rescale
         # the CFG result. Older local code recomputed CFG here and accidentally
         # bypassed those wrappers whenever PAG was active.
-        with timing.timed(timings, "combine_original"):
-                denoised = original_func(x_out, conds_list, uncond, cond_scale)
+        denoised = None
+        if not _sanf_replaces_owned_combiner(original_func, x_out, conds_list, uncond, uncond_tensor, cond_scale, pag_params):
+                with timing.timed(timings, "combine_original"):
+                        denoised = original_func(x_out, conds_list, uncond, cond_scale)
 
         pag_x_out = pag_params.pag_x_out
         pag_scale = pag_params.pag_scale
-        if not pag_params.pag_active or not (pag_params.pag_start_step <= pag_params.step <= pag_params.pag_end_step) or pag_scale <= 0:
+        if not _active_pag(pag_params):
                 return denoised
         if pag_x_out is None:
                 logger.warning("PAG was requested but no PAG denoised output is available; using base CFG only")

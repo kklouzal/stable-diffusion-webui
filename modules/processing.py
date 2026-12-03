@@ -720,6 +720,11 @@ class StableDiffusionProcessing:
         return opts.samples_save and not self.do_not_save_samples and (opts.save_incomplete_images or not state.interrupted and not state.skipped)
 
 
+# Scripts can replace the conditioning method and may need the original source argument.
+_STOCK_IMG2IMG_IMAGE_CONDITIONING = StableDiffusionProcessing.img2img_image_conditioning
+_STOCK_IMG2IMG_READS_SOURCE = StableDiffusionProcessing.img2img_image_conditioning_reads_source
+
+
 class Processed:
     def __init__(self, p: StableDiffusionProcessing, images_list, seed=-1, info="", subseed=None, all_prompts=None, all_negative_prompts=None, all_seeds=None, all_subseeds=None, index_of_first_image=0, infotexts=None, comments=""):
         self.images = images_list
@@ -856,9 +861,10 @@ def decoded_images_device():
     return devices.cpu if lowvram.is_enabled(shared.sd_model) else shared.device
 
 
-def decode_latent_batch(model, batch):
+def decode_latent_batch(model, batch, *, prefer_batch_tensor=False):
     """Decode a latent batch with the VAE onto decoded_images_device(), checking the UNet output and the decode for
-    nonfinite values. A nonfinite decode retries once in the auto_vae_precision dtype. An OOM decodes one sample at a time."""
+    nonfinite values. A nonfinite decode retries once in the auto_vae_precision dtype. An OOM decodes one sample at a time.
+    Internal callers can keep a canonical dense NCHW tensor when they would otherwise stack the returned list."""
     target_device = decoded_images_device()
 
     def decode_single_samples(current_batch):
@@ -910,20 +916,32 @@ def decode_latent_batch(model, batch):
         decoded = decode_first_stage(model, batch)
         devices.test_for_nans(decoded, "vae")
 
-    return DecodedSamples(decoded.to(target_device))
+    decoded = decoded.to(target_device)
+    if prefer_batch_tensor and type(decoded) is torch.Tensor and decoded.ndim == 4 and decoded.numel():
+        _, channels, height, width = decoded.shape
+        if (
+            decoded.stride() == (channels * height * width, height * width, width, 1)
+            and decoded.storage_offset() == 0
+            and decoded.untyped_storage().nbytes() == decoded.numel() * decoded.element_size()
+        ):
+            return decoded
+    return DecodedSamples(decoded)
+
+
+def _decode_latent_batch_tensor(model, batch):
+    decoded = decode_latent_batch(model, batch, prefer_batch_tensor=True)
+    return decoded if isinstance(decoded, torch.Tensor) else torch.stack(decoded)
 
 
 def prepare_decoded_batch(p, samples):
     """Return a clamped float32 image batch, validating replacement images supplied by scripts."""
-    already_decoded = getattr(samples, 'already_decoded', False)
-    if not already_decoded:
+    if getattr(samples, 'already_decoded', False):
+        images = torch.stack(samples).float()
+        devices.test_for_nans(images, "vae")
+    else:
         if opts.sd_vae_decode_method != 'Full':
             p.extra_generation_params['VAE Decoder'] = opts.sd_vae_decode_method
-        samples = decode_latent_batch(p.sd_model, samples)
-
-    images = torch.stack(samples).float()
-    if already_decoded:
-        devices.test_for_nans(images, "vae")
+        images = _decode_latent_batch_tensor(p.sd_model, samples).float()
     return torch.clamp((images + 1.0) / 2.0, min=0.0, max=1.0)
 
 
@@ -1722,7 +1740,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 return samples
 
             if self.latent_scale_mode is None:
-                decoded_samples = torch.stack(decode_latent_batch(self.sd_model, samples)).to(dtype=torch.float32)
+                decoded_samples = _decode_latent_batch_tensor(self.sd_model, samples).to(dtype=torch.float32)
             else:
                 decoded_samples = None
 
@@ -2304,7 +2322,6 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
         if repeat_init_latent:
             self.init_latent = self.init_latent.repeat(self.batch_size, 1, 1, 1)
-            image = image.repeat(self.batch_size, 1, 1, 1)
 
         if image_mask is not None:
             init_mask = latent_mask
@@ -2322,7 +2339,19 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
             elif self.inpainting_fill == 3:
                 self.init_latent = self.init_latent * self.mask
 
-        self.image_conditioning = self.img2img_image_conditioning((image * 2 - 1).to(devices.dtype_vae), self.init_latent, image_mask, self.mask_round)
+        make_image_conditioning = self.img2img_image_conditioning
+        reads_source = self.img2img_image_conditioning_reads_source
+        source_image = None
+        if (
+            getattr(make_image_conditioning, "__func__", None) is not _STOCK_IMG2IMG_IMAGE_CONDITIONING
+            or getattr(reads_source, "__func__", None) is not _STOCK_IMG2IMG_READS_SOURCE
+            or reads_source()
+        ):
+            if repeat_init_latent:
+                image = image.repeat(self.batch_size, 1, 1, 1)
+            source_image = (image * 2 - 1).to(devices.dtype_vae)
+
+        self.image_conditioning = make_image_conditioning(source_image, self.init_latent, image_mask, self.mask_round)
         self._store_img2img_init_cache(init_cache_key, init_cache_started, cache_extra_generation_params, add_color_corrections)
 
     def close(self):

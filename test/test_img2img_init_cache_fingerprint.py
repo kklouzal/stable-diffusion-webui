@@ -129,6 +129,60 @@ def test_multi_image_batch_layout_matches_old_pipeline(harness):
     assert harness.encoded[0].stride() == oracle.stride()
 
 
+@pytest.mark.parametrize("consumer", ["none", "inpaint", "override", "predicate"])
+def test_img2img_only_materializes_signed_batched_source_for_consumers(harness, monkeypatch, consumer):
+    raw = _random_image("RGB", (64, 48), 4)
+    pixel_repeats = []
+    pixel_affines = []
+    received = []
+    predicate_calls = []
+    repeat = torch.Tensor.repeat
+    multiply = torch.Tensor.__mul__
+
+    def record_repeat(tensor, *sizes):
+        if tensor.shape == (1, 3, 48, 64):
+            pixel_repeats.append(sizes)
+        return repeat(tensor, *sizes)
+
+    def record_multiply(tensor, factor):
+        if tensor.shape == (3, 3, 48, 64):
+            pixel_affines.append(factor)
+        return multiply(tensor, factor)
+
+    def consume(source, latent, *args, **kwargs):
+        received.append(source)
+        return latent.new_zeros(latent.shape[0], 5, 1, 1)
+
+    monkeypatch.setattr(torch.Tensor, "repeat", record_repeat)
+    monkeypatch.setattr(torch.Tensor, "__mul__", record_multiply)
+    fields = {}
+    if consumer == "inpaint":
+        harness.model.is_sdxl_inpaint = True
+        fields["inpainting_image_conditioning"] = consume
+    elif consumer == "override":
+        # Class-level replacements may consume the source even when stock SDXL ignores it.
+        monkeypatch.setattr(StableDiffusionProcessing, "img2img_image_conditioning", lambda self, *args: consume(*args))
+    elif consumer == "predicate":
+        def reads_source():
+            predicate_calls.append(True)
+            return True
+
+        fields.update(img2img_image_conditioning_reads_source=reads_source, inpainting_image_conditioning=consume)
+
+    result = harness.make([raw], batch_size=3, **fields)
+    assert result.init_latent.shape[0] == 3
+    assert predicate_calls == ([True] if consumer == "predicate" else [])
+    assert torch.equal(result.image_conditioning, torch.zeros(3, 5, 1, 1))
+    if consumer == "none":
+        assert pixel_repeats == pixel_affines == received == []
+    else:
+        assert pixel_repeats == [(3, 1, 1, 1)]
+        assert pixel_affines == [2]
+        expected = torch.from_numpy(_old_batch_images([raw], 64, 48, 0, "#ffffff"))
+        expected = (expected * 2 - 1).expand(3, -1, -1, -1)
+        assert torch.equal(received[0], expected)
+
+
 def test_raw_key_distinguishes_palette_and_resize_inputs(harness):
     indices = np.random.default_rng(4).integers(0, 4, (48, 64), dtype=np.uint8)
     paletted = Image.fromarray(indices, "P")

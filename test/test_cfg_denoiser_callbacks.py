@@ -123,6 +123,47 @@ class CFGDenoiserCallbackTests(unittest.TestCase):
         self.assertEqual(cpu_indexes[0].dtype, torch.long)
         self.assertEqual(cuda_indexes[0].dtype, torch.long)
 
+    def test_single_clause_cat_preserves_layout_and_isolates_callback_edits(self):
+        for strides in ((2, 2, 2, 1), (2, 1, 2, 1)):
+            with self.subTest(strides=strides):
+                module = load_cfg_denoiser(lambda _params: None)
+                x = torch.as_strided(torch.tensor([1.0, 2.0]), (1, 1, 1, 2), strides)
+                sigma = torch.ones(1)
+                image_cond = torch.zeros(1, 5, 1, 1)
+                cond = torch.zeros(1, 2, 3)
+                indices = torch.tensor([0])
+                expected_x = torch.cat((x.index_select(0, indices), x))
+                expected_sigma = torch.cat((sigma.index_select(0, indices), sigma))
+                expected_image_cond = torch.cat((image_cond.index_select(0, indices), image_cond))
+
+                def edit_batch(params, expected=(expected_x, expected_sigma, expected_image_cond)):
+                    actual = (params.x, params.sigma, params.image_cond)
+                    for value, reference in zip(actual, expected, strict=True):
+                        torch.testing.assert_close(value, reference)
+                        self.assertEqual(value.stride(), reference.stride())
+                    params.x[0].add_(10)
+                    params.sigma[0].add_(3)
+                    params.image_cond[0].fill_(2)
+
+                module.cfg_denoiser_callback = edit_batch
+
+                class TestDenoiser(module.CFGDenoiser):
+                    @property
+                    def inner_model(self):
+                        return object()
+
+                    def run_inner_model(self, x, sigma, cond):
+                        return x
+
+                denoiser = TestDenoiser(types.SimpleNamespace())
+                denoiser.p = types.SimpleNamespace(extra_generation_params={}, scripts=None)
+                denoiser.total_steps = 1
+                result = denoiser(x, sigma, cond, cond, 1.0, 0.0, image_cond)
+                torch.testing.assert_close(result, expected_x[:1] + 10)
+                torch.testing.assert_close(x.flatten(), torch.tensor([1.0, 2.0]))
+                torch.testing.assert_close(sigma, torch.ones(1))
+                torch.testing.assert_close(image_cond, torch.zeros_like(image_cond))
+
     def test_cfg_denoised_callback_can_replace_inner_model_output(self):
         def cfg_denoised_callback(params):
             params.x = params.x + 10

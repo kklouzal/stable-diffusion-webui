@@ -42,6 +42,19 @@ def pad_cond(tensor, repeats, empty):
     return padded
 
 
+def _canonical_batch_rows(tensor, batch_size):
+    if type(tensor) is not torch.Tensor or not tensor.ndim or tensor.shape[0] != batch_size or not tensor.is_contiguous():
+        return False
+
+    if tensor.ndim == 4:
+        _, channels, height, width = tensor.shape
+        # Singleton dimensions can make channels-last strides appear contiguous. A gather normally
+        # produces canonical NCHW strides, which also affect the subsequent concatenation's layout.
+        return tensor.stride() == (channels * height * width, height * width, width, 1)
+
+    return tensor.ndim <= 3
+
+
 class CFGDenoiser(torch.nn.Module):
     """
     Classifier free guidance denoiser. A wrapper for stable diffusion model (specifically for unet)
@@ -287,13 +300,18 @@ class CFGDenoiser(torch.nn.Module):
             else:
                 make_condition_dict = lambda c_crossattn, c_concat: {"c_crossattn": [c_crossattn], "c_concat": [c_concat]}
 
-        x_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, x.device)
-        sigma_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, sigma.device)
-        image_cond_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, image_cond.device)
-
-        x_repeated = x.index_select(0, x_repeat_index)
-        sigma_repeated = sigma.index_select(0, sigma_repeat_index)
-        image_cond_repeated = image_cond.index_select(0, image_cond_repeat_index)
+        if all(repeat == 1 for repeat in repeats) and all(
+            _canonical_batch_rows(tensor, batch_size) for tensor in (x, sigma, image_cond)
+        ):
+            # Each image already appears once, in order. The cat below still owns the batch passed to callbacks.
+            x_repeated, sigma_repeated, image_cond_repeated = x, sigma, image_cond
+        else:
+            x_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, x.device)
+            sigma_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, sigma.device)
+            image_cond_repeat_index, _ = self.batch_index_tensors(repeats, denoised_image_indexes, image_cond.device)
+            x_repeated = x.index_select(0, x_repeat_index)
+            sigma_repeated = sigma.index_select(0, sigma_repeat_index)
+            image_cond_repeated = image_cond.index_select(0, image_cond_repeat_index)
 
         if not is_edit_model:
             x_in = torch.cat([x_repeated, x])
@@ -419,3 +437,7 @@ class CFGDenoiser(torch.nn.Module):
         self.step += 1
         return denoised
 
+
+
+# Identity from the defining module. Extensions may replace the class attribute later.
+STOCK_COMBINE_DENOISED = CFGDenoiser.combine_denoised
