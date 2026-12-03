@@ -119,6 +119,17 @@ def make_dist(site: Path, name: str, version: str, requires=(), installer="pip",
     return dist_info
 
 
+def test_stack_checker_snapshots_effective_protected_distribution(tmp_path: Path, monkeypatch):
+    checker = load_source("check_protected_stack_effective", "docker/check-protected-stack.py")
+    effective = checker.md.PathDistribution(make_dist(tmp_path / "site", "setuptools", "81.0.0"))
+    shadowed = checker.md.PathDistribution(make_dist(tmp_path / "shadowed", "setuptools", "68.1.2"))
+    monkeypatch.setattr(checker.md, "distributions", lambda: iter((effective, shadowed)))
+
+    result = checker.snapshot({"setuptools"}, tmp_path / "protected.txt")
+
+    assert result["packages"]["setuptools"]["version"] == "81.0.0"
+
+
 def run_with_site(site: Path, *args: str) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(site)

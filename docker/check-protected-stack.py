@@ -56,7 +56,8 @@ def snapshot(base_protected_names: set[str], protected_names_file: Path) -> dict
         if not name:
             continue
         norm = normalize(name)
-        if not is_protected(norm, base_protected_names):
+        # Match the effective distribution that supplied the base-stage pin.
+        if norm in packages or not is_protected(norm, base_protected_names):
             continue
         packages[norm] = {
             "name": name,
