@@ -24,7 +24,7 @@ def networks(lora_networks, monkeypatch):
     monkeypatch.setattr(networks, "available_network_aliases", dict(networks.available_networks), raising=False)
     monkeypatch.setattr(networks, "network_file_signature", lambda filename: ("sha256", str(filename)))
     monkeypatch.setattr(networks, "load_network", lambda name, on_disk: parsed[name])
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", False, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", False)
     return networks
 
 
@@ -64,5 +64,5 @@ def test_text_encoder_changes_change_the_identity(networks, monkeypatch):
         assert identity not in seen
         seen.append(identity)
 
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", True, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
     assert _identity(networks, ["te", "te2"]) not in seen

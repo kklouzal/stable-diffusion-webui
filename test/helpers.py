@@ -52,8 +52,10 @@ def module(name: str, *, package: bool = False, **attrs) -> types.ModuleType:
 
 @contextlib.contextmanager
 def stub_modules(stubs: Mapping[str, types.ModuleType | None]) -> Iterator[None]:
-    """Install `stubs` in sys.modules for the block (a None value hides that name), then restore exactly the touched
-    names: the previous module, or absent when there was none. Modules imported meanwhile under other names stay.
+    """Install the stubs for the block and restore the previous entries on exit.
+
+    A None value removes an entry and allows a normal import to load it again during the block. Modules imported
+    under names outside `stubs` stay in sys.modules.
 
     `from package import name` reads the package attribute before sys.modules["package.name"]: to hand stubbed
     submodules to code that imports them that way while the real package is loaded, stub the package as well (or set
@@ -124,7 +126,7 @@ def random_activations(shape, memory_format=None):
 
 
 def randomize(module):
-    """Fill `module`'s parameters with seeded values (weights ~ N(1, 0.25) for 1-d parameters, N(0, 0.25) otherwise)."""
+    """Fill parameters from a seeded normal distribution with stddev 0.5 and mean 1 for 1-D tensors, 0 otherwise."""
     import torch
 
     generator = torch.Generator().manual_seed(4321)

@@ -259,7 +259,7 @@ def test_in_memory_cache_evicts_least_recently_requested(lora_networks, monkeypa
     parsed = []
     monkeypatch.setattr(networks, "load_network", lambda name, on_disk: parsed.append(name) or SimpleNamespace(network_on_disk=on_disk, modules={}, bundle_embeddings={}))
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
-    monkeypatch.setattr(networks.shared.opts, "lora_in_memory_limit", 2, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_in_memory_limit", 2)
     gcs = []
     monkeypatch.setattr(networks.devices, "torch_gc", lambda: gcs.append(len(networks.networks_in_memory)))
 
@@ -343,7 +343,8 @@ def test_reorder_dyn_dim_checkpoint_precision_device_change_identity(lora_networ
     networks = lora_networks
     a, _, _ = _base_network(networks, "a")
     b, _, _ = _base_network(networks, "b")
-    a.source_key = ("a",); b.source_key = ("b",)
+    a.source_key = ("a",)
+    b.source_key = ("b",)
     a.te_multiplier = a.unet_multiplier = b.te_multiplier = b.unet_multiplier = 1.0
     a.dyn_dim = b.dyn_dim = 4
     monkeypatch.setattr(networks, "_execution_identity", lambda: ("cpu", "float32", (("checkpoint_object_epoch", 0),)))
@@ -391,11 +392,15 @@ def test_apply_loaded_state_skips_conditioner_wrappers_without_weights(lora_netw
 def test_failed_apply_restores_without_epoch_or_stale_publish(lora_networks, monkeypatch):
     networks = lora_networks
     old, _, _ = _base_network(networks, "old")
-    old.source_key = ("old",); old.te_multiplier = old.unet_multiplier = 1.0; old.dyn_dim = None
+    old.source_key = ("old",)
+    old.te_multiplier = old.unet_multiplier = 1.0
+    old.dyn_dim = None
     networks.loaded_networks[:] = [old]
     networks._applied_state_key = networks.network_applied_state_key([old])
     new, _, _ = _base_network(networks, "new")
-    new.source_key = ("new",); new.te_multiplier = new.unet_multiplier = 1.0; new.dyn_dim = None
+    new.source_key = ("new",)
+    new.te_multiplier = new.unet_multiplier = 1.0
+    new.dyn_dim = None
     calls = []
     def apply():
         calls.append(tuple(x.source_key for x in networks.loaded_networks))
@@ -526,7 +531,9 @@ def test_source_key_is_the_resolved_source_bytes_and_parser_revision(lora_networ
 def test_epoch_transaction_prevents_lifecycle_interleave_with_apply_publication(lora_networks):
     import threading
     networks = lora_networks
-    entered = threading.Event(); release = threading.Event(); lifecycle_done = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    lifecycle_done = threading.Event()
     def apply_publish():
         with networks.openclaw_cache_epochs.epoch_transaction():
             entered.set()
@@ -536,10 +543,14 @@ def test_epoch_transaction_prevents_lifecycle_interleave_with_apply_publication(
         assert entered.wait(2)
         networks.openclaw_cache_epochs.bump_epoch("checkpoint_object_epoch", reason="checkpoint_commit")
         lifecycle_done.set()
-    first = threading.Thread(target=apply_publish); second = threading.Thread(target=lifecycle)
-    first.start(); second.start()
+    first = threading.Thread(target=apply_publish)
+    second = threading.Thread(target=lifecycle)
+    first.start()
+    second.start()
     assert entered.wait(2) and not lifecycle_done.wait(0.05)
-    release.set(); first.join(2); second.join(2)
+    release.set()
+    first.join(2)
+    second.join(2)
     assert lifecycle_done.is_set()
 
 
@@ -572,7 +583,7 @@ def test_quant_lora_clear_rebuilds_managed_base_and_replaces_stale_active_config
         f"network_{name}_active_config_signature": ("stale",),
     })
     monkeypatch.setattr(networks.shared, "sd_model", model, raising=False)
-    monkeypatch.setattr(networks.shared.opts, f"{name}_linear_coverage", [], raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, f"{name}_linear_coverage", [])
     for each in (MXFP8, NVFP4):
         monkeypatch.setattr(networks.devices, each.name, each is backend, raising=False)
     monkeypatch.setattr(networks.devices, "device", torch.device("cpu"), raising=False)
@@ -627,7 +638,7 @@ def test_quant_prepare_is_one_transaction_and_rolls_back_on_failure(lora_network
     linear.network_nvfp4_base_bias = linear.bias.detach().cpu().clone()
     model = SimpleNamespace(network_nvfp4_managed_modules=[("layer", linear)], sd_checkpoint_info=SimpleNamespace(filename="ckpt", hash="h", sha256="s"))
     monkeypatch.setattr(networks.shared, "sd_model", model, raising=False)
-    monkeypatch.setattr(networks.shared.opts, "nvfp4_linear_coverage", ["unet_other"], raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "nvfp4_linear_coverage", ["unet_other"])
     monkeypatch.setattr(networks.devices, "nvfp4", True, raising=False)
     monkeypatch.setattr(networks.devices, "device", torch.device("cpu"), raising=False)
     quantized = []
@@ -679,7 +690,7 @@ def test_quant_prepare_rebuild_drops_cuda_graphs_and_excludes_replay(lora_networ
     linear.network_nvfp4_base_bias = linear.bias.detach().cpu().clone()
     model = SimpleNamespace(network_nvfp4_managed_modules=[("layer", linear)], sd_checkpoint_info=SimpleNamespace(filename="ckpt", hash="h", sha256="s"))
     monkeypatch.setattr(networks.shared, "sd_model", model, raising=False)
-    monkeypatch.setattr(networks.shared.opts, "nvfp4_linear_coverage", ["unet_other"], raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "nvfp4_linear_coverage", ["unet_other"])
     monkeypatch.setattr(networks.devices, "nvfp4", True, raising=False)
     monkeypatch.setattr(networks.devices, "device", torch.device("cpu"), raising=False)
     under_runtime_lock = []
@@ -1086,6 +1097,27 @@ def test_identical_load_is_physical_noop_and_semantic_changes_invalidate(lora_ne
     assert networks.load_networks(["alpha"], [0.5], [0.5], [None])
 
 
+def test_published_source_identity_does_not_reopen_the_lora(lora_networks, monkeypatch):
+    networks = lora_networks
+
+    def no_file_reads(_filename):
+        pytest.fail("Identity of an already loaded LoRA must not reopen its source.")
+
+    monkeypatch.setattr(networks, "network_file_signature", no_file_reads)
+    published = SimpleNamespace(
+        source_key=("alpha.safetensors", ("sha256", "a"), networks.LORA_SOURCE_SCHEMA_REVISION),
+        network_on_disk=SimpleNamespace(filename="alpha.safetensors"),
+        modules={"0_transformer_layer": object()},
+    )
+    applied = networks.network_applied_state_key([published])
+    monkeypatch.setattr(networks, "_applied_state_key", applied)
+    networks.loaded_networks[:] = [published]
+
+    assert applied[0][0][0] == published.source_key
+    assert networks.network_loaded_weight_signature(published)[0] == published.source_key
+    assert networks.current_text_encoder_state_identity()[0][0][0] == published.source_key
+
+
 def test_quant_active_config_signature_keys_on_loaded_source_key_without_file_reads(lora_networks, monkeypatch):
     networks = lora_networks
 
@@ -1253,7 +1285,7 @@ def _activation(networks, monkeypatch, parsed):
     monkeypatch.setattr(networks, "network_file_signature", lambda _filename: ("sha256", "a"))
     monkeypatch.setattr(networks, "load_network", lambda *_args: parsed)
     monkeypatch.setattr(networks, "_apply_loaded_state_to_model", lambda: None)
-    monkeypatch.setattr(networks.shared.opts, "lora_add_hashes_to_infotext", True, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_add_hashes_to_infotext", True)
     lora = extra_networks_lora.ExtraNetworkLora()
 
     def activate(name, p=None, is_hr_pass=False):
@@ -1307,7 +1339,7 @@ def test_bundled_ti_hash_follows_the_infotext_option(lora_networks, monkeypatch,
     """sd_hijack_clip skips embeddings whose shorthash is false and writes f"{name}: {shorthash}"; with the option off
     a bundled embedding wrote "<embedding>: " (the hash str is the LoRA name, so it was always true)."""
     networks = lora_networks
-    monkeypatch.setattr(networks.shared.opts, "lora_bundled_ti_to_infotext", enabled)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_bundled_ti_to_infotext", enabled)
     shorthash = networks.BundledTIHash("my_lora")
 
     entries = [f"emb: {h}" for h in (shorthash,) if h]

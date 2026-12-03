@@ -25,17 +25,19 @@ def lora_networks(monkeypatch):
     the real initialized shared, with its network registries, loaded networks and cache epochs reset and the
     side-effecting hooks (embedding DB, torch_gc, CUDA-graph notification) replaced for the test."""
     shared = init_shared()
+    from modules import sd_models
     monkeypatch.setattr(shared.cmd_opts, "use_ipex", False, raising=False)
     monkeypatch.setattr(shared.cmd_opts, "use_cpu", [], raising=False)
-    monkeypatch.setattr(shared.opts, "hide_samplers", [], raising=False)
-    monkeypatch.setattr(shared.opts, "samples_format", "png", raising=False)
-    monkeypatch.setattr(shared.opts, "lora_in_memory_limit", 10, raising=False)
+    monkeypatch.setitem(shared.opts.data, "hide_samplers", [])
+    monkeypatch.setitem(shared.opts.data, "samples_format", "png")
+    monkeypatch.setitem(shared.opts.data, "lora_in_memory_limit", 10)
+    monkeypatch.setitem(shared.opts.data, "lora_functional", False)
     # ExtraNetworkLora.activate reads sd_lora before its FatalLoraPreparationError wrapping: shared.opts holds no Lora
     # extension options unless the extension's scripts were loaded, so reading it would raise AttributeError instead.
-    monkeypatch.setattr(shared.opts, "sd_lora", "None", raising=False)
-    monkeypatch.setattr(shared.opts, "lora_bundled_ti_to_infotext", False, raising=False)
-    monkeypatch.setattr(shared.opts, "lora_not_found_warning_console", False, raising=False)
-    monkeypatch.setattr(shared.opts, "lora_not_found_gradio_warning", False, raising=False)
+    monkeypatch.setitem(shared.opts.data, "sd_lora", "None")
+    monkeypatch.setitem(shared.opts.data, "lora_bundled_ti_to_infotext", False)
+    monkeypatch.setitem(shared.opts.data, "lora_not_found_warning_console", False)
+    monkeypatch.setitem(shared.opts.data, "lora_not_found_gradio_warning", False)
 
     monkeypatch.syspath_prepend(str(ROOT / "extensions-builtin" / "Lora"))
     import networks
@@ -73,7 +75,9 @@ def lora_networks(monkeypatch):
     embedding_db = FakeEmbeddingDB()
     monkeypatch.setattr(networks.sd_hijack.model_hijack, "embedding_db", embedding_db, raising=False)
     monkeypatch.setattr(networks.sd_hijack.model_hijack, "comments", [], raising=False)
-    monkeypatch.setattr(networks.shared, "sd_model", SimpleNamespace(network_layer_mapping={}), raising=False)
+    # The public shared.sd_model property can load a real checkpoint on read.
+    monkeypatch.setattr(sd_models.model_data, "sd_model", SimpleNamespace(network_layer_mapping={}))
+    monkeypatch.setattr(sd_models.model_data, "loaded_sd_models", [])
     monkeypatch.setattr(networks.devices, "torch_gc", lambda: None)
     monkeypatch.setattr(networks.openclaw_cuda_graphs, "note_lora_loaded", lambda: None)
 

@@ -586,17 +586,17 @@ def test_switching_lora_functional_republishes_the_same_networks(bf16_lora, monk
     notes = []
     monkeypatch.setattr(networks.openclaw_cuda_graphs, "note_lora_loaded", lambda: notes.append(networks.shared.opts.lora_functional))
 
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", False, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", False)
     assert networks._publish_applied_state([net])
     merged = layer.weight.detach().clone()
     assert not torch.equal(merged, base)
 
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", True)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
     assert networks._publish_applied_state([net])
     networks.network_forward(layer, torch.ones(1, 8, dtype=torch.bfloat16), torch.nn.Linear.forward)
     assert torch.equal(layer.weight, base)
 
-    monkeypatch.setattr(networks.shared.opts, "lora_functional", False)
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", False)
     assert networks._publish_applied_state([net])
     assert torch.equal(layer.weight, merged)  # re-merged at publication, before any forward
     assert notes == [False, True, False]

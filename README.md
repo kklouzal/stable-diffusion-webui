@@ -81,22 +81,35 @@ After the checks it:
 
 ## Test
 
-The tests need the image's Python environment (torch and the companion repositories), but no GPU. Run them in a
-throwaway container from the image:
+Use the image built from the checkout under test. Its Python packages and companion repositories match the deployed
+runtime. The core suite works without GPU access and skips CUDA-specific tests. To run those checks on the GB10,
+pass `--gpus all` to the test container.
 
-1. Replace the app tree `/opt/stable-diffusion-webui` with this checkout. Keep the image's `repositories/` and
-   `models/`.
-2. Run `pip install pytest pytest-base-url`, because the image does not ship pytest.
-3. Run the suites:
+This runs the core suite and each owned extension suite in its own pytest process. Test tooling stays in the
+throwaway container, and the mounted sources remain read-only.
 
 ```bash
-python -m pytest test                                       # core CPU suite
-python -m pytest extensions/<name>/tests                    # each owned extension, in its own pytest process
-python -m pytest test/live --base-url http://<host>:<port>  # live-server API tests
+image=local/gb10-a1111:test
+IMAGE_TAG="$image" gb10/build.sh
+
+app=/opt/stable-diffusion-webui
+mounts=()
+for path in test extensions docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
+  mounts+=(--mount "type=bind,source=$PWD/$path,target=$app/$path,readonly")
+done
+docker run --rm --user 2323:2323 --env HOME=/tmp --entrypoint bash "${mounts[@]}" "$image" -ec '
+  python -m pip install --no-deps --target /tmp/test-tools pytest pytest-base-url pluggy iniconfig
+  export PYTHONPATH=/tmp/test-tools
+  python -m pytest -p no:cacheprovider test
+  for suite in extensions/*/tests; do
+    python -m pytest -p no:cacheprovider "$suite"
+  done
+'
 ```
 
-The live tests are skipped without `--base-url`. They POST generations and settings changes, so point them at a test
-server, not production.
+Tests in `test/live` require `--base-url http://<host>:<port>`. They submit generation requests and change
+settings, so use an isolated test server.
+
 
 ## Documentation
 

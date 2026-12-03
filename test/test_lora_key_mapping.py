@@ -49,7 +49,7 @@ def _lora_file(tmp_path, bases, out=4, inp=4, kernel=()):
 def load(lora_networks, monkeypatch):
     networks = lora_networks
     monkeypatch.setattr(networks.devices, "dtype", torch.float32)
-    monkeypatch.setattr(networks.shared.opts, "disable_mmap_load_safetensors", False, raising=False)
+    monkeypatch.setitem(networks.shared.opts.data, "disable_mmap_load_safetensors", False)
 
     def load(mapping, on_disk):
         monkeypatch.setattr(networks.shared, "sd_model", SimpleNamespace(network_layer_mapping=mapping), raising=False)

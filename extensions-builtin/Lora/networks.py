@@ -357,10 +357,18 @@ def network_source_key(network_on_disk, source_signature=None):
     return (filename, source_signature, LORA_SOURCE_SCHEMA_REVISION)
 
 
+def _loaded_source_key(net):
+    # A published key describes the bytes already parsed, even if the file later changes.
+    try:
+        return net.source_key
+    except AttributeError:
+        return network_source_key(getattr(net, "network_on_disk", None), getattr(net, "source_signature", None))
+
+
 def network_applied_state_key(networks_to_apply):
     """Identity of the complete ordered effective LoRA state."""
     ordered = tuple((
-        getattr(net, "source_key", network_source_key(getattr(net, "network_on_disk", None), getattr(net, "source_signature", None))),
+        _loaded_source_key(net),
         float(getattr(net, "te_multiplier", 1.0)).hex(),
         float(getattr(net, "unet_multiplier", 1.0)).hex(),
         getattr(net, "dyn_dim", None),
@@ -385,7 +393,7 @@ def current_text_encoder_state_identity():
         text_encoder_layers = tuple(sorted(key for key in getattr(net, "modules", {}) if network.is_text_encoder_key(key)))
         if text_encoder_layers:
             ordered.append((
-                getattr(net, "source_key", network_source_key(getattr(net, "network_on_disk", None), getattr(net, "source_signature", None))),
+                _loaded_source_key(net),
                 float(getattr(net, "te_multiplier", 1.0)).hex(),
                 getattr(net, "dyn_dim", None),
                 text_encoder_layers,
@@ -725,7 +733,7 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
             _record_lora_steady_state(hit=True, reason="semantic_signature_equal", identity_ms=(identity_done-started)*1000.0, total_ms=elapsed)
             openclaw_cache_epochs.observe("E12", "hit", reason="cache_hit", semantic_key=wanted_key)
             return False
-    active_by_key = {getattr(net, "source_key", network_source_key(net.network_on_disk, getattr(net, "source_signature", None))): net for net in loaded_networks}
+    active_by_key = {_loaded_source_key(net): net for net in loaded_networks}
     staged_cache = {}
     staged_publications = []
     prepared = []
@@ -1062,7 +1070,7 @@ def network_loaded_weight_signature(net, text_encoder=True, unet=True):
     the ones it uses (text_encoder/unet): changing the other leaves its merge as it is. The published set's signature
     (network_wanted_names) names both."""
     return (
-        getattr(net, "source_key", network_source_key(getattr(net, "network_on_disk", None), getattr(net, "source_signature", None))),
+        _loaded_source_key(net),
         float(getattr(net, "te_multiplier", 1.0)).hex() if text_encoder else None,
         float(getattr(net, "unet_multiplier", 1.0)).hex() if unet else None,
         getattr(net, "dyn_dim", None),
