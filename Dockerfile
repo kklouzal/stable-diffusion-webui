@@ -251,7 +251,7 @@ RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest \
 # this layer; chown in the same step makes the runtime user own them.
 RUN rm -rf /opt/wheels /opt/requirements-resolved.txt /root/.cache/pip \
     && chmod +x /usr/local/bin/gb10-a1111-entrypoint /usr/local/bin/gb10-a1111-launch \
-    && mkdir -p /opt/stable-diffusion-webui/tmp /opt/stable-diffusion-webui/cache \
+    && mkdir -p /opt/stable-diffusion-webui/tmp /opt/stable-diffusion-webui/cache /opt/stable-diffusion-webui/models \
     && cd /opt/stable-diffusion-webui \
     && python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules scripts repositories extensions-builtin \
     && chown -R a1111:a1111 /opt/stable-diffusion-webui /home/a1111
