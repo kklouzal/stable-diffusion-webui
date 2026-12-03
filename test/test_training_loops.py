@@ -146,6 +146,10 @@ class TrainingEnv:
                 env.tb_images.append((tag, global_step))
 
         def process_images(p):
+            if env.p_kwargs[-1].get("disable_extra_networks", False):
+                assert p._training_preview_hypernetwork is shared.loaded_hypernetworks[0]
+            else:
+                assert p._training_preview_hypernetwork is None
             # processing reseeds the global generator from the job seed and draws its noise from it
             torch.manual_seed(p.seed if p.seed != -1 else 4321)
             torch.randn(16)

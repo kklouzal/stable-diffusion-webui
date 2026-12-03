@@ -1,5 +1,7 @@
+import sys
+
 import torch
-from modules import prompt_parser, sd_samplers_common
+from modules import openclaw_cache_epochs, prompt_parser, sd_samplers_common
 
 from modules.shared import opts, state
 import modules.shared as shared
@@ -67,6 +69,7 @@ class CFGDenoiser(torch.nn.Module):
         self.sampler = sampler
         self.model_wrap = None
         self.p = None
+        self._empty_prompt_padding_cache = None
 
         self.cond_scale_miltiplier = 1.0
         self._cfg_index_layout = None
@@ -126,6 +129,7 @@ class CFGDenoiser(torch.nn.Module):
 
     def update_inner_model(self):
         self.model_wrap = None
+        self._empty_prompt_padding_cache = None
 
         c, uc = self.p.get_conds()
         self.sampler.sampler_extra_args['cond'] = c
@@ -135,23 +139,59 @@ class CFGDenoiser(torch.nn.Module):
         from modules import openclaw_cuda_graphs
         return openclaw_cuda_graphs.run(self.inner_model, x, sigma, cond, denoiser=self)
 
+    def _empty_prompt_padding(self, model, baseline):
+        networks = sys.modules.get("networks")
+        if not getattr(networks, "loaded_networks", ()):
+            return baseline
+
+        # A sampler pass owns at most one encoded padding chunk. An extension can publish another LoRA set
+        # during a pass, while hires and refiner also reset this cache at their normal sampler boundaries.
+        with openclaw_cache_epochs.epoch_transaction():
+            epochs = openclaw_cache_epochs.epoch_subset((
+                "lora_applied_epoch", "conditioner_epoch", "textual_inversion_epoch", "tokenizer_epoch",
+                "conditioning_hook_epoch", "precision_epoch", "device_epoch",
+            ))
+            cached = self._empty_prompt_padding_cache
+            if cached is not None and cached[0] is baseline and cached[1] == epochs:
+                return cached[2]
+
+            padding = baseline
+            if networks.current_text_encoder_state_identity()[0]:
+                from modules import devices, sd_hijack, sd_models
+                hijack = sd_hijack.model_hijack
+                infotext = hijack.extra_generation_params
+                hijack.extra_generation_params = {}
+                try:
+                    with devices.autocast():
+                        padding = sd_models.encode_empty_prompt_crossattn(model)
+                finally:
+                    hijack.extra_generation_params = infotext
+                if padding.shape != baseline.shape:
+                    raise RuntimeError(f"Active empty-prompt padding shape {tuple(padding.shape)} does not match {tuple(baseline.shape)}")
+            self._empty_prompt_padding_cache = (baseline, epochs, padding)
+            return padding
+
     def pad_cond_uncond(self, cond, uncond):
-        empty = shared.sd_model.cond_stage_model_empty_prompt
+        model = shared.sd_model
+        empty = model.cond_stage_model_empty_prompt
         if empty is None:  # sd_models._reload_model_weights: the recompute for the loaded text encoder failed
             raise RuntimeError("The loaded checkpoint has no empty-prompt padding (computing it failed when the checkpoint was loaded); load the checkpoint again")
-        num_repeats = (cond.shape[1] - uncond.shape[1]) // empty.shape[1]
+        missing = cond.shape[1] - uncond.shape[1]
+        repeats, remainder = divmod(abs(missing), empty.shape[1])
+        if not repeats or remainder:
+            return cond, uncond
+        zeroed = getattr(uncond, "zeroed_text_rows", ()) if missing > 0 else ()
+        if not zeroed or not all(zeroed):
+            empty = self._empty_prompt_padding(model, empty)
 
-        if num_repeats < 0:
-            cond = pad_cond(cond, -num_repeats, empty)
-            self.padded_cond_uncond = True
-        elif num_repeats > 0:
+        if missing < 0:
+            cond = pad_cond(cond, repeats, empty)
+        else:
             # A zeroed uncond row (SD-XL's empty negative prompt) is all zeros: its padding is zeros too.
-            zeroed = getattr(uncond, "zeroed_text_rows", ())
             if any(zeroed):
                 empty = torch.cat([torch.zeros_like(empty) if row_zeroed else empty for row_zeroed in zeroed])
-            uncond = pad_cond(uncond, num_repeats, empty)
-            self.padded_cond_uncond = True
-
+            uncond = pad_cond(uncond, repeats, empty)
+        self.padded_cond_uncond = True
         return cond, uncond
 
     def pad_cond_uncond_v0(self, cond, uncond):

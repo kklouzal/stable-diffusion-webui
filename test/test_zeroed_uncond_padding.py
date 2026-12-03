@@ -4,6 +4,7 @@ the uncond need padding (pad_cond_uncond), a zeroed row is padded with zeros, no
 The mark travels explicitly: sd_models_xl returns ZeroedTextConditioning, prompt_parser keeps it on each schedule row,
 reconstruct_cond_batch reports the zeroed rows, and CFGDenoiser.pad_cond_uncond reads them."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,62 @@ def test_unmarked_uncond_is_padded_with_the_empty_prompt_as_before(denoiser):
 
     expected = torch.cat([uncond["crossattn"], empty.repeat((2, 1, 1))], axis=1)
     assert torch.equal(padded["crossattn"], expected)
+
+
+def test_padding_uses_the_active_text_lora_and_refreshes_after_publication(denoiser, monkeypatch):
+    from modules import openclaw_cache_epochs, sd_hijack
+
+    denoiser, baseline = denoiser
+    uncond = prompt_parser.reconstruct_cond_batch(learned_uncond(["", "blurry"]), 1)
+    cond = long_cond(2)
+    publication = 2
+    encoded = []
+
+    def encode_active(prompts):
+        assert prompts == [""]
+        encoded.append(publication)
+        sd_hijack.model_hijack.extra_generation_params["Emphasis"] = "padding only"
+        return {"crossattn": torch.full_like(baseline, publication)}
+
+    monkeypatch.setattr(shared.sd_model, "get_learned_conditioning", encode_active, raising=False)
+    monkeypatch.setattr(sd_hijack.model_hijack, "extra_generation_params", {"Emphasis": "request"})
+    monkeypatch.setattr(openclaw_cache_epochs, "epoch_subset", lambda dimensions: tuple((key, publication) for key in dimensions))
+    monkeypatch.setitem(sys.modules, "networks", SimpleNamespace(
+        loaded_networks=[object()],
+        current_text_encoder_state_identity=lambda: (("active text adapter",),),
+    ))
+
+    for _ in range(2):
+        _, padded = denoiser.pad_cond_uncond(cond, uncond)
+        assert torch.count_nonzero(padded["crossattn"][0, TOKENS:]) == 0
+        assert torch.equal(padded["crossattn"][1, TOKENS:], torch.full_like(baseline[0], 2))
+    assert encoded == [2]
+
+    publication = 3
+    _, padded = denoiser.pad_cond_uncond(cond, uncond)
+    assert torch.equal(padded["crossattn"][1, TOKENS:], torch.full_like(baseline[0], 3))
+    assert encoded == [2, 3]
+    assert shared.sd_model.cond_stage_model_empty_prompt is baseline
+    assert sd_hijack.model_hijack.extra_generation_params == {"Emphasis": "request"}
+
+
+def test_unet_only_lora_keeps_checkpoint_padding(denoiser, monkeypatch):
+    denoiser, baseline = denoiser
+    monkeypatch.setitem(sys.modules, "networks", SimpleNamespace(
+        loaded_networks=[object()], current_text_encoder_state_identity=lambda: ((),),
+    ))
+    uncond = torch.zeros(1, TOKENS, CHANNELS)
+    _, padded = denoiser.pad_cond_uncond(torch.ones(1, TOKENS * 2, CHANNELS), uncond)
+    assert torch.equal(padded, torch.cat([uncond, baseline], dim=1))
+
+
+def test_uneven_chunk_difference_keeps_the_original_conditioning(denoiser):
+    denoiser, _baseline = denoiser
+    cond = torch.zeros(1, TOKENS, CHANNELS)
+    uncond = torch.ones(1, TOKENS + 1, CHANNELS)
+    result_cond, result_uncond = denoiser.pad_cond_uncond(cond, uncond)
+    assert result_cond is cond and result_uncond is uncond
+    assert not denoiser.padded_cond_uncond
 
 
 def test_tensor_conds_pad_exactly_as_before():

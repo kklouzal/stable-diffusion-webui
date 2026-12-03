@@ -372,6 +372,7 @@ class Sampler:
     def initialize(self, p) -> dict:
         self.p = p
         self.model_wrap_cfg.p = p
+        self.model_wrap_cfg._empty_prompt_padding_cache = None
         self.model_wrap_cfg.mask = p.mask if hasattr(p, 'mask') else None
         self.model_wrap_cfg.nmask = p.nmask if hasattr(p, 'nmask') else None
         self.model_wrap_cfg.step = 0

@@ -39,6 +39,8 @@ def get_loaded_vae_hash():
 
 def store_base_vae(model):
     global base_vae, checkpoint_info
+    if getattr(model, "requires_external_vae", False):
+        return
     if checkpoint_info != model.sd_checkpoint_info:
         assert not loaded_vae_file, "Trying to store non-base VAE!"
         base_vae = deepcopy(model.first_stage_model.state_dict())
@@ -196,9 +198,17 @@ def load_vae_dict(filename, map_location):
     return vae_dict_1
 
 
+def validate_vae_selection(vae_file, requires_external_vae, checkpoint_info):
+    if requires_external_vae and not vae_file:
+        name = os.path.basename(checkpoint_info.filename)
+        raise RuntimeError(f"Checkpoint {name!r} has no embedded VAE weights. Select an external VAE or provide a matching VAE sidecar.")
+
+
 def load_vae(model, vae_file=None, vae_source="from unknown source"):
     global vae_dict, base_vae, loaded_vae_file
 
+    if getattr(model, "requires_external_vae", False):
+        validate_vae_selection(vae_file, True, model.sd_checkpoint_info)
     cache_enabled = shared.opts.sd_vae_checkpoint_cache > 0
 
     if vae_file:
@@ -268,6 +278,7 @@ def reload_vae_weights(sd_model=None, vae_file=unspecified):
     else:
         vae_source = "from function argument"
 
+    validate_vae_selection(vae_file, getattr(sd_model, "requires_external_vae", False), checkpoint_info)
     if loaded_vae_file == vae_file:
         return
 

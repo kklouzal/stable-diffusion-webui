@@ -382,10 +382,10 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
             # a device-wide barrier that can perturb later request scheduling.
             return static_output.clone()
         except Exception as exc:
-            # Locals are deliberately not published; dropping all references
-            # releases partial graph/static allocations after this frame exits.
-            graph = static_input = static_output = None
             with _LOCK:
+                # First replay or its output clone can fail after capture installed the entry. Retire it before
+                # latching the failure so nothing can replay it on a subsequent call.
+                _CACHE.pop(key, None)
                 _remember_failed_key_locked(key)
                 _COUNTERS["failures"] += 1
                 _LAST_ERROR = "".join(traceback.format_exception_only(type(exc), exc)).strip()

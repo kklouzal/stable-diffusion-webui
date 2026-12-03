@@ -625,15 +625,24 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     sd_model_hash = checkpoint_info.calculate_shorthash()
     timer.record("calculate hash")
 
+    if state_dict is None:
+        state_dict = get_checkpoint_state_dict(checkpoint_info, timer)
+
+    # Some published checkpoints ship only the denoiser and conditioner. The meta loader materializes absent
+    # parameters as zeros, so a successful strict=False load alone cannot certify a usable VAE.
+    requires_external_vae = (
+        not any(key.startswith("first_stage_model.") for key in state_dict)
+        and next(model.first_stage_model.parameters(), None) is not None
+    )
+    vae_file, vae_source = sd_vae.resolve_vae(checkpoint_info.filename).tuple()
+    sd_vae.validate_vae_selection(vae_file, requires_external_vae, checkpoint_info)
+
     if devices.fp8:
         # prevent model to load state dict in fp8
         model.half()
 
     if not SkipWritingToConfig.skip:
         shared.opts.data["sd_model_checkpoint"] = checkpoint_info.title
-
-    if state_dict is None:
-        state_dict = get_checkpoint_state_dict(checkpoint_info, timer)
 
     set_model_type(model, state_dict)
     set_model_fields(model)
@@ -783,6 +792,7 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     model.sd_model_hash = sd_model_hash
     model.sd_model_checkpoint = checkpoint_info.filename
     model.sd_checkpoint_info = checkpoint_info
+    model.requires_external_vae = requires_external_vae
     shared.opts.data["sd_checkpoint_hash"] = checkpoint_info.sha256
 
     if hasattr(model, 'logvar'):
@@ -790,7 +800,6 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
 
     sd_vae.delete_base_vae()
     sd_vae.clear_loaded_vae()
-    vae_file, vae_source = sd_vae.resolve_vae(checkpoint_info.filename).tuple()
     sd_vae.load_vae(model, vae_file, vae_source)
     timer.record("load VAE")
 
@@ -981,7 +990,11 @@ def get_empty_cond(sd_model):
 
     p = processing.StableDiffusionProcessingTxt2Img(disable_extra_networks=True)
     extra_networks.activate(p, {})
+    return encode_empty_prompt_crossattn(sd_model)
 
+
+def encode_empty_prompt_crossattn(sd_model):
+    """Encode padding using the model's current text encoder weights."""
     if hasattr(sd_model, 'get_learned_conditioning'):
         d = sd_model.get_learned_conditioning([""])
     else:

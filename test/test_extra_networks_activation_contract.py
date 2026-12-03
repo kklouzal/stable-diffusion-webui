@@ -117,6 +117,7 @@ def test_default_networks_stay_separate_by_pass_and_batch(registry, lora_network
     hypernet_calls = []
     monkeypatch.setitem(shared.opts.data, "sd_lora", "alpha")
     monkeypatch.setitem(shared.opts.data, "sd_hypernetwork", "style")
+    monkeypatch.setitem(shared.opts.data, "lora_add_hashes_to_infotext", False)
     monkeypatch.setitem(shared.opts.data, "extra_networks_default_multiplier", 0.5)
     monkeypatch.setattr(shared, "hypernetworks", {"style": "style.pt"})
     monkeypatch.setattr(lora_networks, "load_networks", lambda names, te, *_: lora_calls.append((names, te)))
@@ -157,6 +158,7 @@ def test_disabled_networks_clear_prior_and_configured_state_except_training_hype
     lora_default = "alpha"
     monkeypatch.setitem(shared.opts.data, "sd_lora", lora_default)
     monkeypatch.setitem(shared.opts.data, "sd_hypernetwork", "style")
+    monkeypatch.setitem(shared.opts.data, "lora_add_hashes_to_infotext", False)
     monkeypatch.setattr(shared, "hypernetworks", {"style": "style.pt"})
     monkeypatch.setattr(shared, "loaded_hypernetworks", [object()])
     monkeypatch.setattr(lora_networks, "load_networks", lambda names, *_: lora_calls.append(names))

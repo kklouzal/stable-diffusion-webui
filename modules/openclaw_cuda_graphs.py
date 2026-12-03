@@ -658,11 +658,14 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
             return _clone_static(static_out)
         except Exception as exc:
             with _LOCK:
+                if _CACHE.pop(key, None) is not None:
+                    publish_graph_cache_size()
                 _STATS["failures"] += 1
                 _FAILED_KEYS.add(key)
                 openclaw_cache_epochs.observe("E11", "reject", reason="capture_failed", semantic_key=key)
                 _STATS["last_error"] = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-8000:]
                 _STATS["last_key"] = repr(key)
+            entry = graph = static_x = static_sigma = static_cond = static_out = None
             return fn(x, sigma, cond=cond)
 
 

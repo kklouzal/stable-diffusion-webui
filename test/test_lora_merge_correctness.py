@@ -833,3 +833,35 @@ def test_functional_mha_applies_and_removes_output_projection_adapter(bf16_lora,
     networks._set_loaded_networks([])
     networks.network_MultiheadAttention_forward(layer, x, x, x)
     assert torch.equal(layer.out_proj.weight, base)
+
+
+def test_ambiguous_packed_adapter_fails_without_partially_merging(bf16_lora):
+    networks = bf16_lora
+    layer, _ = _qkv_layer("sd3_qkv_linear")
+    original = layer.weight.detach().clone()
+    net = _add_module(networks, _net(networks, "ambiguous"), layer, {"diff": torch.ones(24, 8)},
+                      networks.network_full.NetworkModuleFull)
+    key = f"{layer.network_layer_name}_q_proj"
+    weights = networks.network.NetworkWeights(key, key, {"diff": torch.ones(8, 8)}, layer)
+    net.modules[key] = networks.network_full.NetworkModuleFull(net, weights)
+    networks._set_loaded_networks([net])
+
+    with pytest.raises(RuntimeError, match="both packed and split q/k/v weights"):
+        networks.network_apply_weights(layer)
+
+    assert torch.equal(layer.weight, original)
+
+
+def test_functional_qkv_linear_still_applies_split_adapters(bf16_lora, monkeypatch):
+    networks = bf16_lora
+    monkeypatch.setattr(networks, "originals", SimpleNamespace(Linear_forward=torch.nn.Linear.forward))
+    monkeypatch.setitem(networks.shared.opts.data, "lora_functional", True)
+    layer, _ = _qkv_layer("sd3_qkv_linear")
+    original = layer.weight.detach().clone()
+    net, delta = _partial_qkv_net(networks, layer, torch.Generator().manual_seed(94), "qv")
+    networks._set_loaded_networks([net])
+
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    actual = networks.network_Linear_forward(layer, x)
+    expected = torch.nn.functional.linear(x, (original.double() + delta).bfloat16())
+    assert torch.equal(actual, expected)

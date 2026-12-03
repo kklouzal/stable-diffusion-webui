@@ -587,12 +587,8 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
         try:
             with mock.patch.object(self.graphs, "_bypass_reason", return_value=None), mock.patch.object(self.graphs, "_execute", side_effect=RuntimeError("capture failed")):
                 for index in range(4):
-                    fake = types.SimpleNamespace(
-                        detach=lambda: fake,
-                        clone=lambda: fake,
-                        stride=lambda: (1,),
-                        device="cuda:0",
-                    )
+                    fake = types.SimpleNamespace(stride=lambda: (1,), device="cuda:0")
+                    fake.detach = fake.clone = lambda value=fake: value
                     with mock.patch.object(self.graphs, "_key", return_value=("failed", index)), mock.patch.object(self.graphs.torch.cuda, "Stream", side_effect=RuntimeError("capture failed")):
                         self.assertIsNone(self.graphs.run(object(), fake))
             status = self.graphs.status()

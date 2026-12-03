@@ -116,6 +116,29 @@ def test_vae_graph_first_request_returns_the_replayed_capture_and_synchronizes_o
     assert (status["captures"], status["replays"], status["cache_size"]) == (1, 1, 1)
 
 
+def test_vae_graph_first_replay_failure_retires_the_entry(vae_graphs, monkeypatch):
+    graphs = vae_graphs
+    graphs.set_enabled(True)
+    events = []
+
+    def replay():
+        raise RuntimeError("first replay failed")
+
+    _fake_cuda(monkeypatch, graphs.torch.cuda, events, replay)
+    monkeypatch.setattr(graphs.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(graphs, "_bypass_reason", lambda model, x, approximation: None)
+    monkeypatch.setattr(graphs, "_key", lambda model, x: ("vae", "key"))
+    monkeypatch.setattr(graphs, "_execute", lambda model, x: x)
+
+    model = object()
+    latent = _DeviceValue(events, "latent")
+    assert graphs.run(model, latent) is None
+    assert graphs.run(model, latent) is None
+    assert events.count("replay") == 1
+    status = graphs.status()
+    assert (status["cache_size"], status["failed_key_count"], status["failures"]) == (0, 1, 1)
+
+
 def test_vae_graph_reset_keeps_enablement_cumulative_counters_and_epochs(vae_graphs):
     graphs = vae_graphs
     epochs = graphs.openclaw_cache_epochs
@@ -185,5 +208,38 @@ def test_unet_graph_first_request_returns_the_replayed_capture(monkeypatch, with
         hit = graphs.run(fn, _DeviceValue(events, "latent-2"), _DeviceValue(events, "sigma"), {})
         assert hit.value == "denoised:latent-2"
         assert events == ["copy", "copy", "replay", "clone"]
+    finally:
+        graphs.set_enabled(enabled, clear=True)
+
+
+def test_unet_graph_first_replay_failure_retires_the_entry(monkeypatch, without_autograd):
+    from modules import openclaw_cuda_graphs as graphs
+
+    torch = graphs.torch
+    real_is_tensor = torch.is_tensor
+    events = []
+
+    def replay():
+        raise RuntimeError("first replay failed")
+
+    _fake_cuda(monkeypatch, torch.cuda, events, replay)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "is_tensor", lambda value: isinstance(value, _DeviceValue) or real_is_tensor(value))
+    monkeypatch.setattr(graphs, "on_default_stream", lambda device: True)
+    monkeypatch.setattr(graphs, "_graph_denoiser_bypass_reason", lambda denoiser, fn: None)
+    monkeypatch.setattr(graphs, "_cache_key", lambda fn, x, sigma, cond, denoiser: ("unet", "key"))
+    monkeypatch.setattr(graphs, "_schedule_tensors", lambda fn: ())
+
+    def fn(x, sigma, cond=None):
+        return x
+
+    enabled = graphs._ENABLED
+    graphs.set_enabled(True, clear=True)
+    try:
+        latent, sigma = _DeviceValue(events, "latent"), _DeviceValue(events, "sigma")
+        assert graphs.run(fn, latent, sigma, {}) is latent
+        assert graphs.run(fn, latent, sigma, {}) is latent
+        assert events.count("replay") == 1
+        assert (graphs.status()["cache_size"], graphs.status()["failures"]) == (0, 1)
     finally:
         graphs.set_enabled(enabled, clear=True)
