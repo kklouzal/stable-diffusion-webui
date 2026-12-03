@@ -5,10 +5,10 @@ import argparse
 import hashlib
 import importlib.metadata as md
 import json
-import re
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 EXACT_PROTECTED = {"torch", "torchvision", "torchaudio", "triton"}
@@ -18,22 +18,18 @@ OPTIONAL_ABSENT_OK = {"torchaudio"}
 DEFAULT_PROTECTED_NAMES_FILE = Path("/opt/build/base-python-protected-names.txt")
 
 
-def normalize(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name.strip().lower())
-
-
 def load_protected_names(path: Path) -> set[str]:
     if not path.exists():
         return set()
     return {
-        normalize(line)
+        canonicalize_name(line.strip())
         for line in path.read_text().splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     }
 
 
 def is_protected(name: str, base_protected_names: set[str]) -> bool:
-    norm = normalize(name)
+    norm = canonicalize_name(name.strip())
     return norm in EXACT_PROTECTED or norm in base_protected_names or norm.startswith(PREFIX_PROTECTED)
 
 
@@ -55,7 +51,7 @@ def snapshot(base_protected_names: set[str], protected_names_file: Path) -> dict
         name = dist.metadata.get("Name")
         if not name:
             continue
-        norm = normalize(name)
+        norm = canonicalize_name(name.strip())
         # Match the effective distribution that supplied the base-stage pin.
         if norm in packages or not is_protected(norm, base_protected_names):
             continue
@@ -134,7 +130,7 @@ def load_released_floors(path: Path) -> dict[str, str]:
         spec = list(req.specifier)
         if len(spec) != 1 or spec[0].operator != ">=":
             raise SystemExit(f"released floor must be name>=version: {line}")
-        floors[normalize(req.name)] = spec[0].version
+        floors[canonicalize_name(req.name)] = spec[0].version
     return floors
 
 
@@ -145,7 +141,7 @@ def check_released(floors: dict[str, str]) -> tuple[dict, list[str]]:
     for dist in md.distributions():
         name = dist.metadata.get("Name")
         if name:
-            installed.setdefault(normalize(name), dist)
+            installed.setdefault(canonicalize_name(name.strip()), dist)
     problems = []
     report = {}
     for name, floor in sorted(floors.items()):
@@ -159,7 +155,7 @@ def check_released(floors: dict[str, str]) -> tuple[dict, list[str]]:
     for parent, dist in sorted(installed.items()):
         for raw in dist.requires or ():
             req = Requirement(raw)
-            target = normalize(req.name)
+            target = canonicalize_name(req.name)
             if target not in floors or target not in installed:
                 continue
             if req.marker is not None and not req.marker.evaluate({"extra": ""}):

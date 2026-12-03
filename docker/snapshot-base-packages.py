@@ -20,10 +20,10 @@ from __future__ import annotations
 import argparse
 import importlib.metadata as md
 import json
-import re
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 # NVIDIA-built packages that A1111 imports at runtime. Their declared requirement
 # closure stays protected: NVIDIA tests these builds against the exact versions
@@ -32,16 +32,12 @@ RUNTIME_STACK_ROOTS = ("torch", "torchvision", "triton", "torchao", "mslk")
 PROTECTED_PREFIXES = ("nvidia-", "cuda-")
 
 
-def normalize(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name.strip().lower())
-
-
 def effective_distributions() -> dict[str, md.Distribution]:
     dists: dict[str, md.Distribution] = {}
     for dist in md.distributions():
         name = dist.metadata.get("Name")
         if name:
-            dists.setdefault(normalize(name), dist)
+            dists.setdefault(canonicalize_name(name.strip()), dist)
     return dists
 
 
@@ -62,7 +58,8 @@ def requirement_closure(dists: dict[str, md.Distribution], roots: tuple[str, ...
         if name in closure:
             continue
         closure.add(name)
-        stack.extend(normalize(req.name) for req in active_requirements(dists[name]) if normalize(req.name) in dists)
+        dependencies = (canonicalize_name(req.name) for req in active_requirements(dists[name]))
+        stack.extend(dependency for dependency in dependencies if dependency in dists)
     return closure
 
 
@@ -85,7 +82,7 @@ def pristine_drift(dists: dict[str, md.Distribution], pristine: Path) -> list[st
         if not raw.strip():
             continue
         name, version = raw.split("==", 1)
-        name = normalize(name)
+        name = canonicalize_name(name.strip())
         current = dists.get(name)
         if current is None:
             problems.append(f"{name}: NGC ships {version} but a build step removed it")
@@ -99,7 +96,7 @@ def load_names(path: Path) -> list[str]:
     for raw in path.read_text().splitlines():
         line = raw.split("#", 1)[0].strip()
         if line:
-            names.append(normalize(line))
+            names.append(canonicalize_name(line))
     return names
 
 

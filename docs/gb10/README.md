@@ -25,7 +25,8 @@ The design keeps the system reproducible and reviewable:
 - **Python environment.** It is image-owned. Nothing is installed at startup: upstream's `webui.sh` and its
   `prepare_environment` bootstrap are gone.
 - **Launch path.**
-  - The entrypoint (`docker/entrypoint.sh`) creates `tmp/`, `models/ControlNet/` and `models/VAE-approx/`.
+  - The entrypoint (`docker/entrypoint.sh`) creates `tmp/`, `models/ControlNet/` and a missing `models/VAE-approx/`.
+    A model store bind-mounted at `models/VAE-approx/` keeps its ownership.
   - It writes `{}` to a missing `config.json` and creates a missing `styles.csv`. It never rewrites an existing
     `config.json`.
   - The app rewrites `config.json` in place and fsyncs it, because rename cannot replace a single-file bind mount
@@ -40,8 +41,8 @@ The design keeps the system reproducible and reviewable:
 - **Owned extensions.** Generation-affecting behavior such as ControlNet, PAG/SEG/CFG-combiner/Dynamic Thresholding and
   TeaCache lives as owned source under `extensions/`. `gb10/run.sh` mirrors that source into the host `Extensions/`
   mount, and the image does not contain it.
-- **Build context.** It is an allowlist (`.dockerignore`): tests, docs, `gb10/` and untracked host files never reach
-  the image.
+- **Build context.** The allowlist (`.dockerignore`) excludes tests, docs, `gb10/` and other paths outside the runtime
+  and build inputs. Local changes under an included path can enter the image and mark its source revision as dirty.
 - **Build records.** Every build writes `BUILD_MANIFEST.txt/.json` and `PROTECTED_PACKAGES.json` into
   `/opt/stable-diffusion-webui/`.
   - The manifest classifies every installed Python distribution as base, direct or indirect, with its installed

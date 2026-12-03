@@ -1,14 +1,54 @@
+import os
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 
-def test_entrypoint_prepares_vaeapprox_download_directory_for_first_run():
-    entrypoint = Path("docker/entrypoint.sh").read_text(encoding="utf-8")
 
-    assert "$A1111_HOME/models/VAE-approx" in entrypoint
-    assert "mkdir -p \"$A1111_HOME/tmp\" \"$A1111_HOME/models/ControlNet\" \"$A1111_HOME/models/VAE-approx\"" in entrypoint
-    assert "$A1111_HOME/models/ControlNet" in entrypoint
-    assert "$A1111_HOME/models/VAE-approx" in entrypoint
+@pytest.mark.parametrize("model_dir_state", ["missing", "bare", "mounted"])
+def test_entrypoint_preserves_shared_vaeapprox_ownership(tmp_path, model_dir_state):
+    app_dir = tmp_path / "app home"
+    models_dir = app_dir / "models"
+    vae_dir = models_dir / "VAE-approx"
+    if model_dir_state != "missing":
+        vae_dir.mkdir(parents=True)
+        (vae_dir / "weights.pt").write_bytes(b"existing model")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ownership_log = tmp_path / "ownership.log"
+    commands = {
+        "chown": 'printf "chown %s\\n" "$*" >> "$OWNERSHIP_LOG"',
+        "mountpoint": 'exit "$MOUNTPOINT_STATUS"',
+        "gosu": 'shift\nexec "$@"',
+    }
+    for name, script in commands.items():
+        path = bin_dir / name
+        path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + script + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    subprocess.run(
+        ["bash", "docker/entrypoint.sh", "true"],
+        check=True,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "A1111_HOME": str(app_dir),
+            "A1111_RUN_AS_USER": "a1111",
+            "MOUNTPOINT_STATUS": "0" if model_dir_state == "mounted" else "32",
+            "OWNERSHIP_LOG": str(ownership_log),
+        },
+    )
+
+    assert vae_dir.is_dir()
+    assert (models_dir / "ControlNet").is_dir()
+    ownership = ownership_log.read_text(encoding="utf-8")
+    if model_dir_state == "mounted":
+        assert str(vae_dir) not in ownership
+        assert (vae_dir / "weights.pt").read_bytes() == b"existing model"
+    else:
+        assert any(line.startswith("chown -R ") and line.endswith(str(vae_dir)) for line in ownership.splitlines())
 
 
 def test_bare_container_start_uses_the_api_only_launcher_default():

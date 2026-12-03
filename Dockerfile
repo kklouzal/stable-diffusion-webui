@@ -43,12 +43,13 @@ ENV PATH=/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 # protection snapshot can prove no inherited package was replaced by a build step.
 RUN python3 - <<'PY' > /opt/build/ngc-pristine-packages.txt
 import importlib.metadata as md
-import re
+from packaging.utils import canonicalize_name
+
 seen = {}
 for dist in md.distributions():
     name = dist.metadata.get("Name")
     if name:
-        seen.setdefault(re.sub(r"[-_.]+", "-", name.lower()), dist.version)
+        seen.setdefault(canonicalize_name(name.strip()), dist.version)
 print("\n".join(f"{name}=={version}" for name, version in sorted(seen.items())))
 PY
 
@@ -74,12 +75,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && test "$(command -v gcc)" = /usr/lib/ccache/gcc \
     && test "$(command -v g++)" = /usr/lib/ccache/g++ \
     && ccache --version
-
-
-# The NVIDIA base owns PyTorch, CUDA and its quantization stack, including MSLK.
-RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
-    python -m pip install --break-system-packages \
-      scikit-build cmake ninja setuptools-git-versioning tabulate wheel build
 
 # Protect every NGC package at its exact version except the reviewed released list,
 # which the application resolver may move forward (NGC version is the floor).
@@ -214,6 +209,7 @@ WORKDIR /opt/stable-diffusion-webui
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gosu \
+    util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid ${A1111_GID} a1111 \
@@ -267,8 +263,8 @@ ENV A1111_RUN_AS_USER=a1111
 ENV COMMANDLINE_ARGS=
 # stdout is a pipe in the container: unbuffered, log lines reach `docker logs` when written, in order with stderr.
 ENV PYTHONUNBUFFERED=1
-# torch.hub and Hugging Face downloads (ControlNet preprocessors such as Depth Anything) go under the app's cache/,
-# which gb10/run.sh mounts from the host (Caches/app), so they survive container replacement.
+# Bare containers keep downloaded models in app cache. gb10/run.sh sets the hub and model cache paths to the
+# central stores so those weights survive container replacement and can be shared with other deployments.
 ENV TORCH_HOME=/opt/stable-diffusion-webui/cache/torch
 ENV HF_HOME=/opt/stable-diffusion-webui/cache/huggingface
 

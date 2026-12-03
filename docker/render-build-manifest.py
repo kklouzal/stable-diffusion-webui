@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+from packaging.utils import canonicalize_name
+
 BASE_CONSTRAINTS = Path('/opt/build/base-python-protected-constraints.txt')
 RELEASED_FLOORS = Path('/opt/build/base-python-released-floors.txt')
 A1111_DIR = Path('/opt/stable-diffusion-webui')
@@ -22,16 +24,12 @@ TORCH_QUANTIZATION_PKGS = {'torchao', 'mslk'}
 EXTRA_DIRECT = {'clip'}
 
 
-def normalize(name: str) -> str:
-    return re.sub(r'[-_.]+', '-', name.strip().lower())
-
-
 def parse_req_name(line: str) -> str | None:
     line = line.strip()
     if not line or line.startswith('#') or line.startswith('-'):
         return None
     name = re.split(r'[<>=!~ ;\[]', line, maxsplit=1)[0].strip()
-    return normalize(name) if name else None
+    return canonicalize_name(name) if name else None
 
 
 def load_constraint_map(path: Path) -> dict[str, str]:
@@ -41,7 +39,7 @@ def load_constraint_map(path: Path) -> dict[str, str]:
         if not raw or '==' not in raw:
             continue
         name, version = raw.split('==', 1)
-        data[normalize(name)] = version.strip()
+        data[canonicalize_name(name.strip())] = version.strip()
     return data
 
 
@@ -61,7 +59,7 @@ def load_floor_map(path: Path) -> dict[str, str]:
         raw = raw.strip()
         if raw and not raw.startswith('#') and '>=' in raw:
             name, version = raw.split('>=', 1)
-            data[normalize(name)] = version.strip()
+            data[canonicalize_name(name.strip())] = version.strip()
     return data
 
 
@@ -75,7 +73,7 @@ for dist in md.distributions():
     name = dist.metadata.get('Name')
     if not name:
         continue
-    norm = normalize(name)
+    norm = canonicalize_name(name.strip())
     if norm in all_dists:
         continue  # shadowed copy later on sys.path; the first one is what Python imports
     all_dists[norm] = {

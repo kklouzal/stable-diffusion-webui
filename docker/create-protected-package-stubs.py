@@ -26,14 +26,11 @@ import zipfile
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 
 EXACT_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)$")
 REAL_BOOTSTRAP_PACKAGES = {"pip"}
-
-
-def normalize(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name.strip().lower())
 
 
 def load_released_names(path: Path) -> set[str]:
@@ -41,7 +38,7 @@ def load_released_names(path: Path) -> set[str]:
     for raw in path.read_text().splitlines():
         line = raw.strip()
         if line and not line.startswith("#"):
-            names.add(normalize(Requirement(line).name))
+            names.add(canonicalize_name(Requirement(line).name))
     return names
 
 
@@ -50,7 +47,7 @@ def released_requirements(dist: md.Distribution, released: set[str]) -> list[str
     out = []
     for raw in dist.requires or ():
         req = Requirement(raw)
-        if normalize(req.name) not in released:
+        if canonicalize_name(req.name) not in released:
             continue
         if req.marker is not None and not req.marker.evaluate({"extra": ""}):
             continue
@@ -138,7 +135,7 @@ def main() -> int:
         released = load_released_names(Path(args.released_floors))
         for dist in md.distributions():
             if dist.metadata.get("Name"):
-                installed.setdefault(normalize(dist.metadata["Name"]), dist)
+                installed.setdefault(canonicalize_name(dist.metadata["Name"].strip()), dist)
 
     wheels = []
     dependents = []
@@ -147,9 +144,9 @@ def main() -> int:
             continue
         requires: list[str] = []
         if released:
-            if normalize(name) in released:
+            if canonicalize_name(name.strip()) in released:
                 raise SystemExit(f"{name}: released package is also pinned as protected")
-            dist = installed.get(normalize(name))
+            dist = installed.get(canonicalize_name(name.strip()))
             if dist is None or dist.version != version:
                 found = dist.version if dist else "absent"
                 raise SystemExit(f"{name}: protected pin {version} does not match installed {found}")

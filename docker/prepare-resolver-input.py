@@ -9,13 +9,10 @@ import re
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
-PROTECTED_NAMES = ("torch", "torchvision", "torchaudio", "triton")
+PROTECTED_NAMES = {"torch", "torchvision", "torchaudio", "triton"}
 PROTECTED_PREFIXES = ("nvidia-", "cuda-")
-
-
-def normalize(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name.strip().lower())
 
 
 def parse_req_name(line: str) -> str | None:
@@ -23,7 +20,7 @@ def parse_req_name(line: str) -> str | None:
     if not line or line.startswith("#") or line.startswith("-"):
         return None
     name = re.split(r"[<>=!~ ;\[]", line, maxsplit=1)[0].strip()
-    return normalize(name) if name else None
+    return canonicalize_name(name) if name else None
 
 
 def main() -> int:
@@ -52,8 +49,8 @@ def main() -> int:
     for line in Path(args.protected_constraints_file).read_text().splitlines():
         if line.strip() and not line.lstrip().startswith("#"):
             name, version = line.split("==", 1)
-            protected_versions[normalize(name)] = version.strip()
-    protected_names = {normalize(name) for name in PROTECTED_NAMES} | protected_versions.keys()
+            protected_versions[canonicalize_name(name.strip())] = version.strip()
+    protected_names = PROTECTED_NAMES | protected_versions.keys()
 
     emitted = []
     removed = set()

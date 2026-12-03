@@ -1,7 +1,6 @@
 # Launch / runtime operations
 
-The scripts are the authority for everything below. This page lists what they read and do as of the cleanup pass of
-2026-10-09.
+The scripts are the authority for these defaults, overrides and deployment steps.
 
 ## Container defaults
 
@@ -9,6 +8,7 @@ The scripts are the authority for everything below. This page lists what they re
 
 - image `local/gb10-a1111:latest` and container name `gb10-a1111-latest`
 - host data root `/opt/gb10/stable-diffusion`
+- central model root `/models/local/stable-diffusion`
 - `--network host`, so the API is at `http://<GB10-LAN-IP>:7860/sdapi/v1/...`
 - `--gpus all`, `--ipc host` and `--init`
 - `--cpuset-cpus 5-9,15-19`, the performance cores
@@ -54,8 +54,8 @@ gb10/run.sh
 IMAGE_TAG=local/gb10-a1111:<tag> gb10/run.sh   # deploy or roll back to another image
 ```
 
-run.sh replaces the running container only when the new one is healthy. Otherwise it puts the old one back and exits
-non-zero (see "Order of operations").
+`run.sh` keeps the stopped container for rollback until the new one passes its health checks. A failed cutover
+restores the previous container and exits non-zero (see "Order of operations").
 
 Its first line names the deploy log, `${HOST_ROOT}/deploy-logs/run-<UTC timestamp>-<PID>.log` (owned by the invoking user).
 All of run.sh's output, stdout and stderr, goes to the caller's stdout and to that log. run.sh ignores SIGHUP and
@@ -70,6 +70,9 @@ Environment overrides:
 | `IMAGE_TAG` | `local/gb10-a1111:latest` | image to run |
 | `CONTAINER_NAME` | `gb10-a1111-latest` | container to replace |
 | `HOST_ROOT` | `/opt/gb10/stable-diffusion` | host data root |
+| `MODEL_HOST_ROOT` | `/models/local/stable-diffusion` | checkpoint, VAE, LoRA, and other model directories |
+| `HF_MODEL_ROOT` | `/models/hf` | Hugging Face hub, module, and Xet caches |
+| `TORCH_MODEL_ROOT` | `/models/local/torch` | torch.hub and torchvision model cache |
 | `PORT` | `7860` | passed as `A1111_PORT` to the launcher |
 | `OUTPUTS_TARGET` | `/mnt/nas-warehouse/StableDiffusion/Outputs` | target of the `${HOST_ROOT}/Outputs` symlink. run.sh creates the link and fails if it points elsewhere |
 | `DOCKER_BIN` | `/usr/bin/docker` | docker binary |
@@ -99,7 +102,8 @@ touches production.
 
 Order of operations:
 
-1. Create the host directories, the `Outputs` symlink and the `config/` files.
+1. Create the host directories, the `Outputs` symlink and the `config/` files. Check runtime access to the central
+   model directories and aliases.
 2. Discover the owned extensions under `extensions/`.
 3. Run the checks that can fail without touching production:
    - no `${CONTAINER_NAME}-previous` container is left from an unfinished deploy
@@ -121,7 +125,8 @@ Order of operations:
    - `models/` (ControlNet models)
 6. Patch the host-installed third-party extensions in place: `gb10/patch-*.py`, built on the `gb10/patchlib.py`
    contract. Each patcher accepts a pristine upstream file or an already-patched one, and fails on anything else.
-7. `chown -R 2323:2323` the mounted host directories, then start the new container from the image ID.
+7. Set runtime ownership on the app-owned extension, config and app-cache directories, then start the new
+   container from the image ID. Model-store provisioning and ownership belong to the store operator.
 8. Wait until the new container answers `/sdapi/v1/progress` (`READY_TIMEOUT`), then run `gb10/smoke-test.sh`. A
    container that exits or restarts fails at once. The API answers while the startup warm-up runs; the smoke test
    first waits for the warm-up to finish (`WARMUP_TIMEOUT`), because its precision-map check takes the generation lock.
@@ -213,34 +218,32 @@ sustained load on 2026-10-07 ([performance pass 2](../notes/performance-pass-2-2
 
 ## Host mounts
 
-Every mount is a direct bind mount from `${HOST_ROOT}` (default `/opt/gb10/stable-diffusion`) into the app directory
-`/opt/stable-diffusion-webui`. The mounts below come from run.sh's `HOST_DIR_MOUNTS` table and the extra mounts after
-it.
+These direct bind mounts use the host paths below. Relative container paths are under
+`/opt/stable-diffusion-webui`.
 
-| Host (`${HOST_ROOT}/...`) | Container (`/opt/stable-diffusion-webui/...`) |
+| Host source | Container destination |
 |---|---|
-| `BLIP` | `models/BLIP` |
-| `CLIP` | `models/CLIP` |
-| `Codeformer` | `models/Codeformer` |
-| `GFPGAN` | `models/GFPGAN` |
-| `Hypernetworks` | `models/hypernetworks` |
-| `karlo` | `models/karlo` |
-| `Lora` | `models/Lora` |
-| `RealESGRAN` | `models/ESRGAN` |
-| `torch_deepdanbooru` | `models/torch_deepdanbooru` |
-| `VAE` | `models/VAE` |
-| `VAE-approx` | `models/VAE-approx` |
-| `Embeddings` | `embeddings` |
-| `Extensions` | `extensions` |
-| `Models` | `models/Stable-diffusion` |
-| `Outputs` | `outputs` |
-| `Caches/app` | `cache` (app caches; the image sets `TORCH_HOME=cache/torch` and `HF_HOME=cache/huggingface`) |
-| `${OPENCLAW_COMPILE_CACHE_ROOT}` (`Caches/compile`) | `cache/compile` (nested inside the `cache` mount) |
-| `config/config.json` | `config.json` |
-| `config/styles.csv` | `styles.csv` |
-| `config/generation-last` | `generation-last` (`GENERATION_LAST_DIR`, see [generation-last-api.md](../generation-last-api.md)) |
+| `${MODEL_HOST_ROOT}/BLIP`, `CLIP`, `Codeformer`, `GFPGAN`, `karlo`, `torch_deepdanbooru`, `VAE`, `VAE-approx` | same name under `models/` |
+| `${MODEL_HOST_ROOT}/Hypernetworks` | `models/hypernetworks` |
+| `${MODEL_HOST_ROOT}/Lora` | `models/Lora` |
+| `${MODEL_HOST_ROOT}/RealESGRAN` | `models/ESRGAN` |
+| `${MODEL_HOST_ROOT}/Embeddings` | `embeddings` |
+| `${MODEL_HOST_ROOT}/Models` | `models/Stable-diffusion` |
+| `${MODEL_HOST_ROOT}/controlnet/models` | `extensions/sd-webui-controlnet/models` |
+| `${MODEL_HOST_ROOT}/controlnet/annotator-downloads` | `extensions/sd-webui-controlnet/annotator/downloads` |
+| `${HF_MODEL_ROOT}` | `/models/hf` (`hub`, `modules`, and `xet` caches) |
+| `${TORCH_MODEL_ROOT}` | `/models/local/torch` (`TORCH_HOME`) |
+| `/models/remote/StableDiffusion` | `/models/remote/StableDiffusion` (read-only) |
+| `${HOST_ROOT}/Extensions` | `extensions` |
+| `${HOST_ROOT}/Outputs` | `outputs` |
+| `${HOST_ROOT}/Caches/app` | `cache` |
+| `${OPENCLAW_COMPILE_CACHE_ROOT}` | `cache/compile` (nested inside the `cache` mount) |
+| `${HOST_ROOT}/config/config.json` | `config.json` |
+| `${HOST_ROOT}/config/styles.csv` | `styles.csv` |
+| `${HOST_ROOT}/config/generation-last` | `generation-last` (`GENERATION_LAST_DIR`, see [generation-last-api.md](../generation-last-api.md)) |
 
-On the host, `Outputs`, `Embeddings`, `Hypernetworks` and `Lora` are symlinks into `/mnt/nas-warehouse/StableDiffusion/`.
+`${HOST_ROOT}/Outputs` links to `${OUTPUTS_TARGET}`. The central model store can use aliases into the read-only remote
+model store. On the GB10, `Embeddings`, `Hypernetworks`, and `Lora` use those aliases.
 
-Anything written outside these mounts is lost when the container is replaced. That includes `tmp/` and any weights
-downloaded into a model directory that has no mount. torch.hub and Hugging Face downloads land under the `cache` mount.
+Anything written outside the mounts, including `tmp/`, is lost when the container is replaced. A bare container
+defaults its Hugging Face and torch.hub downloads to app cache.

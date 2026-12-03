@@ -2,8 +2,9 @@
 """Turn the resolver dry-run report into name==version pins for the wheel build, failing the build if the
 resolved application closure contains any package the NVIDIA base owns."""
 import json
-import re
 from pathlib import Path
+
+from packaging.utils import canonicalize_name
 
 REPORT = Path('/opt/build/report.json')
 TARGET = Path('/opt/build/requirements-resolved.txt')
@@ -12,12 +13,8 @@ PROTECTED_PREFIXES = ('nvidia-', 'cuda-')
 PROTECTED_NAMES_FILE = Path('/opt/build/base-python-protected-names.txt')
 
 
-def normalize(name: str) -> str:
-    return re.sub(r'[-_.]+', '-', name.strip().lower())
-
-
 base_protected_names = {
-    normalize(line)
+    canonicalize_name(line.strip())
     for line in PROTECTED_NAMES_FILE.read_text().splitlines()
     if line.strip() and not line.lstrip().startswith('#')
 }
@@ -35,7 +32,7 @@ for item in report.get('install', []):
     name = meta.get('name')
     version = meta.get('version')
     if name and version:
-        norm = normalize(name)
+        norm = canonicalize_name(name.strip())
         if protected(norm):
             blocked.append(f'{norm}=={version}')
             continue

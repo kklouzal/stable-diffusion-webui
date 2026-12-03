@@ -23,7 +23,7 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 
 ## October 10 deployment (historical)
 
-- **Running image.** `gb10-a1111-latest` runs `local/gb10-a1111:deploy13-ab236f9b`, which is also `latest` (image ID
+- **Deployed image.** `gb10-a1111-latest` ran `local/gb10-a1111:deploy13-ab236f9b`, then tagged `latest` (image ID
   `sha256:b0cb1162aefd...`, labelled). It was deployed 2026-10-10 from `ab236f9b`, which adds
   [pass 2](notes/correctness-quality-speed-pass-2-2026-10-10.md) to deploy11/12's
   [2026-10-09 pass](notes/correctness-quality-speed-pass-2026-10-09.md).
@@ -60,7 +60,7 @@ for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's com
 
 - **Base image.** `nvcr.io/nvidia/pytorch:26.11-py3`, built by digest (`sha256:0d31ce7e80cd...`).
   NGC provides PyTorch 2.15, CUDA 13.5, Triton 3.9 and MSLK 1.3 (details in [README.md](README.md)).
-- **Protected packages.** The build verified 215 protected distributions and the floors and dependency
+- **Protected packages.** The deployed image verified 215 protected distributions and the floors and dependency
   constraints for the 51 released stock wheels in `docker/base-released-packages.txt`.
 - **Launch flags.** The launcher's API-only defaults are used, including `--opt-channelslast`, `--dtype bfloat16` and
   `--precision autocast` ([launch/README.md](launch/README.md#launch-flags)).
@@ -69,31 +69,21 @@ for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's com
   - UNet CUDA graphs on (cache 8)
   - VAE decode CUDA graphs on (cache 4)
   - compile caches under `/opt/gb10/stable-diffusion/Caches/compile`, namespaced by the image stack and the driver
-  - app caches and torch.hub/Hugging Face downloads under `/opt/gb10/stable-diffusion/Caches/app`
+  - app caches under `/opt/gb10/stable-diffusion/Caches/app`, torch.hub downloads under `/models/local/torch` and
+    Hugging Face caches under `/models/hf`
   - `PYTORCH_ALLOC_CONF=expandable_segments:True`
   - `OPENCLAW_GN_FAST_TRANSPOSE=1`, `OPENCLAW_LAYOUT_FOLDS=1` (exact GroupNorm layout kernels)
   - `OPENCLAW_WARMUP=generation-last` (replays the last generation once after a start)
 - **Text encoders** run in fp32 (autocast off, IEEE matmul); the UNet and VAE stay bf16.
 - **NHWC GroupNorm kernels** are off (`/sdapi/v1/openclaw/nhwc-groupnorm`). TeaCache is off by default.
-- **Production settings, read via `GET /sdapi/v1/options` on 2026-10-09:**
-  - checkpoint `MM_R2_FIX`, VAE `ftasticVAE_v10.safetensors`
-  - `mxfp8_storage` and `nvfp4_storage` both `Disable`
-  - cross-attention `sdp - scaled dot product`
 - **Build CPU placement.** Builds run in `gb10build.slice` (performance cores 5-9,15-19) once those CPUs are no longer
   boot-isolated with `isolcpus=domain`. Until then they use the default efficiency-core placement.
 
 ## Persistent host surfaces
 
-The host root is `/opt/gb10/stable-diffusion`. [launch/README.md](launch/README.md#host-mounts) has the full mount
-table. The host-owned surfaces are:
-
-- `config/` (`config.json`, `styles.csv`, `generation-last/`)
-- `Models/` (checkpoints)
-- the model directories `BLIP`, `CLIP`, `Codeformer`, `GFPGAN`, `karlo`, `RealESGRAN`, `torch_deepdanbooru`, `VAE` and
-  `VAE-approx`
-- `Extensions/`
-- `Caches/app/` (the app's `cache/`, with torch.hub and Hugging Face downloads) and `Caches/compile/`
-- `Embeddings/`, `Hypernetworks/`, `Lora/` and `Outputs/`, which are symlinks into `/mnt/nas-warehouse/StableDiffusion/`
+The host root `/opt/gb10/stable-diffusion` carries config, extensions, outputs and app and compile caches.
+Model payloads and downloads live in the central stores under `/models/`. See the
+[launch mount table](launch/README.md#host-mounts) for paths and alias behavior.
 
 The host root also has directories that run.sh does not mount. They are leftovers from earlier layouts, and nothing in
 the container reads them:
