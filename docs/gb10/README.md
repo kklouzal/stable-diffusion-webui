@@ -19,7 +19,7 @@ The design keeps the system reproducible and reviewable:
 - **Framework stack.** The official NVIDIA NGC PyTorch image provides CUDA, cuDNN, TensorRT and NVIDIA's
   torch/torchvision/Triton/TransformerEngine builds. Later dependency installs cannot replace those packages (see
   "Python dependency posture").
-- **MSLK.** It is built from source at a pinned commit against the inherited stack.
+- **MSLK.** NGC provides the standalone wheel, which is protected alongside the rest of the framework stack.
 - **Torch-extension CUDA code.** It is built for `12.1a`, the practical GB10 Blackwell target. The PyTorch extension
   build path does not accept `12.1f`.
 - **Python environment.** It is image-owned. Nothing is installed at startup: upstream's `webui.sh` and its

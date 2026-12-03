@@ -13,7 +13,6 @@
 # Membership criterion (review when A1111 dependencies change): the package is in the A1111 runtime
 # dependency closure. dpkg-owned copies (PyYAML, Pygments) are not pip-replaceable and stay protected.
 annotated-types
-antlr4-python3-runtime
 anyio
 attrs
 certifi

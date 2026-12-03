@@ -227,7 +227,6 @@ COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-s
 COPY docker/check-protected-stack.py /usr/local/bin/gb10-a1111-check-protected-stack
 COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest
 COPY docker/entrypoint.sh /usr/local/bin/gb10-a1111-entrypoint
-COPY docker/patch-torch-mkldnn-compat.py /usr/local/bin/gb10-a1111-patch-torch-mkldnn-compat
 COPY docker/patch-controlnet-aux-compat.py /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2
 COPY docker/patch-kornia-torch-jit-compat.py /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
 COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
@@ -242,8 +241,7 @@ COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
 #   as normal application dependencies; render-resolved-requirements.py already failed the
 #   wheelbuilder stage if that resolved closure contained any protected base package
 RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
-    chmod +x /usr/local/bin/gb10-a1111-check-protected-stack /usr/local/bin/gb10-a1111-patch-torch-mkldnn-compat /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat \
-    && /usr/local/bin/gb10-a1111-patch-torch-mkldnn-compat \
+    chmod +x /usr/local/bin/gb10-a1111-check-protected-stack /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat \
     && /usr/local/bin/gb10-a1111-check-protected-stack --snapshot /opt/protected-packages-before.json \
     && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/wheels -r /opt/requirements-resolved.txt \
     && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/wheels /opt/wheels/clip-*.whl dctorch \
