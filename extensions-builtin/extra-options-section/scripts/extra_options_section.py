@@ -1,15 +1,11 @@
-import math
-
 from modules import headless_ui as gr
 from modules import scripts, shared, ui_components, ui_settings, infotext_utils, errors
-from modules.ui_components import FormColumn
 
 
 class ExtraOptionsSection(scripts.Script):
     section = "extra_options"
 
     def __init__(self):
-        self.comps = None
         self.setting_names = None
 
     def title(self):
@@ -19,51 +15,30 @@ class ExtraOptionsSection(scripts.Script):
         return scripts.AlwaysVisible
 
     def ui(self, is_img2img):
-        self.comps = []
+        components = []
         self.setting_names = []
         self.infotext_fields = []
         extra_options = shared.opts.extra_options_img2img if is_img2img else shared.opts.extra_options_txt2img
-        elem_id_tabname = "extra_options_" + ("img2img" if is_img2img else "txt2img")
-
-        mapping = {
+        infotext_names = {
             setting_name: infotext_name
             for infotext_name, setting_name in infotext_utils.infotext_setting_name_mapping()
         }
 
-        with gr.Blocks():
-            with gr.Accordion("Options", open=False, elem_id=elem_id_tabname) if shared.opts.extra_options_accordion and extra_options else gr.Group(elem_id=elem_id_tabname):
+        # Headless script controls provide metadata and defaults in setting order.
+        for setting_name in extra_options:
+            try:
+                component = ui_settings.create_setting_component(setting_name)
+            except KeyError:
+                errors.report(f"Can't add extra options for {setting_name} in ui")
+                continue
 
-                try:
-                    extra_options_cols = int(shared.opts.extra_options_cols or 1)
-                except (TypeError, ValueError):
-                    extra_options_cols = 1
-                extra_options_cols = max(1, extra_options_cols)
-                row_count = math.ceil(len(extra_options) / extra_options_cols)
+            components.append(component)
+            self.setting_names.append(setting_name)
+            infotext_name = infotext_names.get(setting_name)
+            if infotext_name is not None:
+                self.infotext_fields.append((component, infotext_name))
 
-                for row in range(row_count):
-                    with gr.Row():
-                        for col in range(extra_options_cols):
-                            index = row * extra_options_cols + col
-                            if index >= len(extra_options):
-                                break
-
-                            setting_name = extra_options[index]
-
-                            with FormColumn():
-                                try:
-                                    comp = ui_settings.create_setting_component(setting_name)
-                                except KeyError:
-                                    errors.report(f"Can't add extra options for {setting_name} in ui")
-                                    continue
-
-                            self.comps.append(comp)
-                            self.setting_names.append(setting_name)
-
-                            setting_infotext_name = mapping.get(setting_name)
-                            if setting_infotext_name is not None:
-                                self.infotext_fields.append((comp, setting_infotext_name))
-
-        return self.comps
+        return components
 
     def before_process(self, p, *args):
         for name, value in zip(self.setting_names, args):
