@@ -34,6 +34,22 @@ def file_cache_key(path, *extra):
     return (filename, file_identity, *extra)
 
 
+def load_tensor_weights(file_key):
+    """Read a versioned torch state dict through a held Linux file descriptor."""
+    import torch
+
+    filename, revision, *_ = file_key
+    with open(filename, "rb") as source:
+        if tuple(file_revision(os.fstat(source.fileno())).values()) != revision:
+            raise RuntimeError(f"Weights changed before load: {filename}")
+        # Keep the restricted-unpickle path on the same opened file. Its
+        # archive precheck handles a pathname without advancing our stream.
+        weights = torch.load(f"/proc/self/fd/{source.fileno()}", map_location="cpu", weights_only=True)
+        if tuple(file_revision(os.fstat(source.fileno())).values()) != revision:
+            raise RuntimeError(f"Weights changed during load: {filename}")
+        return weights
+
+
 def drop_stale_file_entries(entries, current_key):
     """Delete entries keyed by file_cache_key() for the same file as `current_key` but a different key."""
     for key in list(entries):

@@ -8,7 +8,7 @@ import os
 import torch
 import torch.nn as nn
 
-from modules import devices, paths_internal, shared
+from modules import cache, devices, paths_internal, shared
 from modules.util import load_file_from_url
 
 sd_vae_taesd_models = {}
@@ -55,30 +55,42 @@ def encoder(latent_channels=4):
     )
 
 
-def _taesd_model(kind, build):
-    """The TAESD `kind` ("decoder" or "encoder") network built by `build` for the current model family, its weights
-    downloaded on first use; cached per weights file."""
-    if shared.sd_model.is_sd3:
-        model_name, latent_channels = f"taesd3_{kind}.pth", 16
-    elif shared.sd_model.is_sdxl:
-        model_name, latent_channels = f"taesdxl_{kind}.pth", 4
+def _taesd_weights(kind, model):
+    if model.is_sd3:
+        name, channels = f"taesd3_{kind}.pth", 16
+    elif model.is_sdxl:
+        name, channels = f"taesdxl_{kind}.pth", 4
     else:
-        model_name, latent_channels = f"taesd_{kind}.pth", 4
+        name, channels = f"taesd_{kind}.pth", 4
+    return os.path.join(paths_internal.models_path, "VAE-taesd", name), channels
 
-    loaded_model = sd_vae_taesd_models.get(model_name)
 
-    if loaded_model is None:
-        model_path = load_file_from_url(
-            'https://github.com/madebyollin/taesd/raw/main/' + model_name,
-            model_dir=os.path.join(paths_internal.models_path, "VAE-taesd"),
-            file_name=model_name,
-        )
-        loaded_model = build(latent_channels)
-        loaded_model.load_state_dict(torch.load(model_path, map_location='cpu' if devices.device.type != 'cuda' else None, weights_only=True))
-        loaded_model.eval()
-        loaded_model.to(devices.device, devices.dtype)
-        sd_vae_taesd_models[model_name] = loaded_model
+def encoder_source_identity(model):
+    path, _ = _taesd_weights("encoder", model)
+    return cache.file_cache_key(path)
 
+
+def _taesd_model(kind, build):
+    model_path, channels = _taesd_weights(kind, shared.sd_model)
+    device, dtype = devices.device, devices.dtype
+    identity = cache.file_cache_key(model_path, device, dtype)
+    cached = sd_vae_taesd_models.get(model_path)
+    if identity[1] is not None and cached is not None and cached[0] == identity:
+        return cached[1]
+
+    name = os.path.basename(model_path)
+    model_path = load_file_from_url(
+        'https://github.com/madebyollin/taesd/raw/main/' + name,
+        model_dir=os.path.dirname(model_path),
+        file_name=name,
+    )
+    identity = cache.file_cache_key(model_path, device, dtype)
+    weights = cache.load_tensor_weights(identity)
+
+    loaded_model = build(channels)
+    loaded_model.load_state_dict(weights)
+    loaded_model.eval().to(device, dtype)
+    sd_vae_taesd_models[model_path] = (identity, loaded_model)
     return loaded_model
 
 

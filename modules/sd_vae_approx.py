@@ -2,7 +2,7 @@ import os
 
 import torch
 from torch import nn
-from modules import devices, paths, shared
+from modules import cache, devices, paths, shared
 from modules.util import load_file_from_url
 
 sd_vae_approx_models = {}
@@ -40,26 +40,31 @@ def model():
     else:
         model_name = "model.pt"
 
-    loaded_model = sd_vae_approx_models.get(model_name)
+    model_dir = os.path.join(paths.models_path, "VAE-approx")
+    model_path = os.path.join(model_dir, model_name)
+    if not os.path.exists(model_path):
+        model_path = os.path.join(paths.script_path, "models", "VAE-approx", model_name)
+    device, dtype = devices.device, devices.dtype
+    channels = shared.sd_model.latent_channels
+    identity = cache.file_cache_key(model_path, device, dtype, channels)
+    cached = sd_vae_approx_models.get(model_name)
+    if identity[1] is not None and cached is not None and cached[0] == identity:
+        return cached[1]
 
-    if loaded_model is None:
-        model_path = os.path.join(paths.models_path, "VAE-approx", model_name)
-        if not os.path.exists(model_path):
-            model_path = os.path.join(paths.script_path, "models", "VAE-approx", model_name)
+    if identity[1] is None:
+        model_path = load_file_from_url(
+            'https://github.com/AUTOMATIC1111/stable-diffusion-webui/releases/download/v1.0.0-pre/' + model_name,
+            model_dir=model_dir,
+            file_name=model_name,
+        )
+        identity = cache.file_cache_key(model_path, device, dtype, channels)
 
-        if not os.path.exists(model_path):
-            model_path = load_file_from_url(
-                'https://github.com/AUTOMATIC1111/stable-diffusion-webui/releases/download/v1.0.0-pre/' + model_name,
-                model_dir=os.path.join(paths.models_path, "VAE-approx"),
-                file_name=model_name,
-            )
+    weights = cache.load_tensor_weights(identity)
 
-        loaded_model = VAEApprox(latent_channels=shared.sd_model.latent_channels)
-        loaded_model.load_state_dict(torch.load(model_path, map_location='cpu' if devices.device.type != 'cuda' else None, weights_only=True))
-        loaded_model.eval()
-        loaded_model.to(devices.device, devices.dtype)
-        sd_vae_approx_models[model_name] = loaded_model
-
+    loaded_model = VAEApprox(latent_channels=channels)
+    loaded_model.load_state_dict(weights)
+    loaded_model.eval().to(device, dtype)
+    sd_vae_approx_models[model_name] = (identity, loaded_model)
     return loaded_model
 
 

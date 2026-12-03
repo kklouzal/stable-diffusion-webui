@@ -18,7 +18,7 @@ from skimage import exposure
 from typing import Any
 
 import modules.sd_hijack
-from modules import devices, prompt_parser, masking, sd_samplers, lowvram, infotext_utils, extra_networks, sd_vae_approx, scripts, sd_samplers_common, sd_unet, errors, rng, profiling, openclaw_generation_diagnostics, openclaw_cache_epochs, generation_last, openclaw_cuda_graphs, openclaw_vae_decode_graphs
+from modules import devices, prompt_parser, masking, sd_samplers, lowvram, infotext_utils, extra_networks, sd_vae_approx, scripts, sd_samplers_common, sd_unet, errors, rng, profiling, sd_vae_taesd, openclaw_generation_diagnostics, openclaw_cache_epochs, generation_last, openclaw_cuda_graphs, openclaw_vae_decode_graphs
 from modules.rng import slerp # noqa: F401
 from modules.sd_hijack import model_hijack
 from modules.sd_samplers_common import images_tensor_to_samples, decode_first_stage, approximation_indexes, float_images_to_uint8
@@ -542,6 +542,9 @@ class StableDiffusionProcessing:
         self.sampler = None
         self.c = None
         self.uc = None
+        request_cache = getattr(self, "_request_conditioning_cache", None)
+        if request_cache is not None:
+            request_cache.clear()
         if not opts.persistent_cond_cache:
             cleared = sum(1 for item in (StableDiffusionProcessing.cached_c, StableDiffusionProcessing.cached_uc) if item[0] is not None)
             StableDiffusionProcessing.cached_c = [None, None]
@@ -600,14 +603,14 @@ class StableDiffusionProcessing:
         """Return the complete semantic conditioning key and atomic dependency snapshot."""
         relevant_epochs = openclaw_cache_epochs.epoch_subset((
             "checkpoint_object_epoch", "conditioner_epoch", "textual_inversion_epoch",
-            "tokenizer_epoch", "conditioning_hook_epoch", "device_epoch",
+            "tokenizer_epoch", "conditioning_hook_epoch", "precision_epoch", "device_epoch",
         ))
         effective_network_state = self.active_lora_cond_signature()
         openclaw_cache_epochs.observe_dependency("E05", dict(relevant_epochs))
         return (
             cache_namespace,
             relevant_epochs,
-            required_prompts,
+            tuple(required_prompts),
             steps,
             hires_steps,
             use_old_scheduling,
@@ -622,6 +625,7 @@ class StableDiffusionProcessing:
             self.height,
             opts.fp8_storage,
             opts.cache_fp16_weight,
+            devices.dtype, devices.dtype_inference, devices.force_fp16, devices.fp8,
             opts.emphasis,
             opts.use_old_emphasis_implementation,
             opts.comma_padding_backtrack,
@@ -646,6 +650,14 @@ class StableDiffusionProcessing:
             new_schedules = prompt_parser.get_learned_conditioning_prompt_schedules(required_prompts, steps, hires_steps, True)
             if old_schedules != new_schedules:
                 self.extra_generation_params["Old prompt editing timelines"] = True
+
+        persistent = opts.persistent_cond_cache
+        if not persistent:
+            # Overrides are applied after the processing object is constructed.
+            # Keep within-request reuse without reading or publishing a shared slot.
+            if not hasattr(self, "_request_conditioning_cache"):
+                self._request_conditioning_cache = {}
+            cache = self._request_conditioning_cache.setdefault(cache_namespace, [None, None])
 
         # Global order: epoch transaction -> conditioning cache lock. Holding the
         # epoch transaction across capture, compare, compute, and publication
@@ -682,7 +694,8 @@ class StableDiffusionProcessing:
                 cache[:] = [cached_params, computed, infotext]
                 _record_cache_stats_miss(stats, started)
                 openclaw_cache_epochs.observe("E05", "publish", reason="published", semantic_key=semantic_key)
-                self._publish_cond_cache_occupancy()
+                if persistent:
+                    self._publish_cond_cache_occupancy()
                 return computed
 
     def setup_conds(self):
@@ -2049,6 +2062,13 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
         effective_inpainting_mask_weight = getattr(self, "inpainting_mask_weight", opts.inpainting_mask_weight)
 
+        taesd_source = None
+        if opts.sd_vae_encode_method == "TAESD":
+            taesd_source = sd_vae_taesd.encoder_source_identity(self.sd_model)
+            if taesd_source[1] is None:
+                self._record_img2img_init_cache_bypass("taesd_weights_unavailable")
+                return None
+
         return (
             "raw" if key_raw_images else "prepared",
             # Every committed checkpoint or VAE load bumps these, so a file replaced in place and reloaded under the
@@ -2076,10 +2096,13 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
             bool(repeat_init_latent),
             bool(add_color_corrections),
             opts.sd_vae_encode_method,
+            taesd_source,
             effective_inpainting_mask_weight,
             opts.img2img_background_color,
             str(devices.dtype),
             str(devices.dtype_vae),
+            str(devices.dtype_inference),
+            devices.force_fp16, devices.fp8,
             str(shared.device),
             # upcast_attn, the NHWC GroupNorm scope, the installed AttnBlock forward and the SDPA backend: none is in
             # the weights, and each changes what the encoder computes.

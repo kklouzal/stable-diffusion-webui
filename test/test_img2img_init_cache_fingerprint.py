@@ -272,6 +272,7 @@ def test_sampled_init_and_conditioning_are_not_reused(harness, monkeypatch, fami
         harness.model.noise_augmentor = lambda cond, noise_level: (cond + torch.randn_like(cond), noise_level.unsqueeze(1))
     harness.sampler.conditioning_key = conditioning_key
     monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", method)
+    monkeypatch.setattr(processing.sd_vae_taesd, "encoder_source_identity", lambda _model: ("taesd", (1, 2, 3, 4, 5)))
 
     raw = _random_image("RGB", (64, 48), 17)
     first = harness.make([raw])
@@ -332,3 +333,19 @@ def test_binary_latent_masks_are_exact(harness):
 
     assert torch.equal(p.nmask[0], torch.cat([torch.zeros(6, 4), torch.ones(6, 4)], dim=1))
     assert torch.equal(p.mask + p.nmask, torch.ones(4, 6, 8))
+
+
+def test_taesd_init_tracks_encoder_file_identity(harness, monkeypatch):
+    monkeypatch.setitem(processing.opts.data, "sd_vae_encode_method", "TAESD")
+    source = ("encoder.pth", None)
+    monkeypatch.setattr(processing.sd_vae_taesd, "encoder_source_identity", lambda _model: source)
+    raw = _random_image("RGB", (64, 48), 71)
+    assert harness.make([raw]).openclaw_img2img_init_cache_stats["bypass_reason"] == "taesd_weights_unavailable"
+
+    source = ("encoder.pth", (1, 2, 3, 4, 5))
+    assert not harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
+    assert harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
+    source = ("encoder.pth", (1, 2, 3, 4, 6))
+    assert not harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
+    assert harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
+    assert len(harness.encoded) == 3

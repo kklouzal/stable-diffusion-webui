@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PROCESSING = ROOT / "modules" / "processing.py"
 CLEAR_COND_CACHE = ROOT / "extensions" / "openclaw-clear-cond-cache" / "scripts" / "openclaw_clear_cond_cache.py"
-CONDITIONING_EPOCHS = ("checkpoint_object_epoch", "conditioner_epoch", "textual_inversion_epoch", "tokenizer_epoch", "conditioning_hook_epoch", "device_epoch")
+CONDITIONING_EPOCHS = ("checkpoint_object_epoch", "conditioner_epoch", "textual_inversion_epoch", "tokenizer_epoch", "conditioning_hook_epoch", "precision_epoch", "device_epoch")
 
 
 def _cached_params_return_elements():
@@ -36,7 +36,7 @@ def test_conditioning_key_covers_parser_tokenization_and_effective_network_state
         "opts.emphasis",
         "opts.use_old_emphasis_implementation",
         "opts.comma_padding_backtrack",
-        "required_prompts",
+        "tuple(required_prompts)",
         "_conditioning_extra_network_data(extra_network_data)",
         "getattr(opts, 'lora_bundled_ti_to_infotext', None)",
     }
@@ -357,3 +357,38 @@ def test_clear_cond_cache_commits_inside_the_epoch_transaction_then_the_cache_lo
         ("conditioner_epoch", "conditioning_cleared"), ("conditioning_hook_epoch", "conditioning_hook_changed"),
     )]
     assert max(clears) < min(bumps)
+
+
+def test_disabled_persistence_is_request_local_from_the_first_lookup(processing, p, monkeypatch):
+    cache = [None, None]
+    prompts = _prompts(processing)
+    calls = []
+    encode = _encoder(calls)
+    assert p.get_conds_with_caching("c", encode, prompts, 20, cache, None) == "cond:a cat"
+    published = list(cache)
+    monkeypatch.setitem(processing.opts.data, "persistent_cond_cache", False)
+
+    p.get_conds_with_caching("c", encode, prompts, 20, cache, None)
+    p.get_conds_with_caching("c", encode, prompts, 20, cache, None)
+    assert calls == ["a cat", "a cat"]
+    assert cache == published
+
+    another_request = processing.StableDiffusionProcessingTxt2Img.__new__(processing.StableDiffusionProcessingTxt2Img)
+    another_request.__dict__.update(width=1024, height=1024, extra_generation_params={})
+    another_request.get_conds_with_caching("c", encode, prompts, 20, cache, None)
+    assert calls == ["a cat", "a cat", "a cat"]
+    assert cache == published
+
+
+def test_conditioning_key_snapshots_prompt_text_and_effective_precision(processing, p, monkeypatch):
+    prompts = _prompts(processing)
+    key = p.cached_params("c", prompts, 20, None)
+    prompts[0] = "a dog"
+    assert p.cached_params("c", prompts, 20, None) != key
+    prompts[0] = "a cat"
+    assert p.cached_params("c", prompts, 20, None) == key
+
+    devices = processing.devices
+    replacement = devices.torch.float32 if devices.dtype_inference != devices.torch.float32 else devices.torch.float16
+    monkeypatch.setattr(devices, "dtype_inference", replacement)
+    assert p.cached_params("c", prompts, 20, None) != key
