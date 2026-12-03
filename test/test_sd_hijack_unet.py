@@ -6,7 +6,7 @@ modules/sd_hijack_unet.py on device; run them on the GPU host with:
     python -m pytest -q test/test_sd_hijack_unet.py -k cuda
 """
 import contextlib
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -308,8 +308,11 @@ def _assert_native_error_within_autocast_plus_rounding(native, autocast, referen
     assert native_mean <= autocast_mean + 0.01 * floor_mean, (native_mean, autocast_mean, floor_mean)
 
 
-def _bf16_eps(eps):
-    return torch.tensor(eps, dtype=BF16).item()
+def _stock_bf16_group_norm(norm, x):
+    # Use the framework's contiguous copy instead of the UNet layout kernel. CUDA uses dtype-specific reduction
+    # vector widths, so a float32 kernel with rounded epsilon is not a bitwise reference for a bf16 kernel.
+    with torch.autocast("cuda", enabled=False):
+        return F.group_norm(x.contiguous(), norm.num_groups, norm.weight, norm.bias, norm.eps)
 
 
 def _run(module, *args, native, **kwargs):
@@ -335,11 +338,14 @@ def test_cuda_bf16_group_norm_native_path_matches_float64_like_autocast(default_
     native = _run(norm, x, native=True)
     autocast = _run(norm, x, native=False)
     with torch.no_grad():
-        oracle = F.group_norm(x.float(), 32, norm.weight.float(), norm.bias.float(), _bf16_eps(norm.eps)).to(BF16)
-        reference = F.group_norm(x.double(), 32, norm.weight.double(), norm.bias.double(), norm.eps)
+        oracle = _stock_bf16_group_norm(norm, x)
+        grouped = x.double().contiguous().view(x.shape[0], norm.num_groups, -1)
+        variance, mean = torch.var_mean(grouped, dim=2, correction=0, keepdim=True)
+        normalized = ((grouped - mean) * torch.rsqrt(variance + norm.eps)).view(x.shape)
+        reference = normalized * norm.weight.double()[None, :, None, None] + norm.bias.double()[None, :, None, None]
 
     assert native.dtype == BF16  # the native path ran (autocast leaves fp32 for SpatialTransformer.norm)
-    assert torch.equal(native, oracle)  # ATen's bf16 kernel: fp32 math with eps cast to bf16, one rounding
+    assert torch.equal(native, oracle)
     _assert_native_error_within_autocast_plus_rounding(native, autocast, reference)
 
 
@@ -382,7 +388,7 @@ def test_cuda_transformer_block_is_bitwise_equal_to_autocast(default_runtime):
 
 @needs_cuda
 @pytest.mark.parametrize("memory_format", [torch.contiguous_format, torch.channels_last], ids=["nchw", "nhwc"])
-def test_cuda_spatial_transformer_and_resblock_differ_only_by_group_norm_eps(default_runtime, memory_format):
+def test_cuda_spatial_transformer_and_resblock_match_stock_bf16_group_norm(default_runtime, memory_format):
     import copy
 
     from sgm.modules.diffusionmodules.openaimodel import ResBlock
@@ -398,7 +404,7 @@ def test_cuda_spatial_transformer_and_resblock_differ_only_by_group_norm_eps(def
         reference = copy.deepcopy(module)
         for norm in reference.modules():
             if isinstance(norm, torch.nn.GroupNorm):
-                norm.eps = _bf16_eps(norm.eps)
+                norm.forward = MethodType(_stock_bf16_group_norm, norm)
 
         assert torch.equal(_run(module, *args, native=True), _run(reference, *args, native=False))
 
