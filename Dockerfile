@@ -1,10 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.08-py3
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.11-py3
 ARG PYTHON_VERSION=3.12
-ARG MSLK_REPO=https://github.com/meta-pytorch/MSLK.git
-ARG MSLK_COMMIT=88d06bc2784f3b550d7ec851d4ca67a16a844fe2
-ARG MSLK_PACKAGE_NAME=mslk
 ARG STABLE_DIFFUSION_REPO=https://github.com/w-e-w/stablediffusion.git
 ARG STABLE_DIFFUSION_COMMIT=cf1d67a6fd5ea1aa600c4df58e5b47da45f6bdbf
 ARG GENERATIVE_MODELS_REPO=https://github.com/Stability-AI/generative-models.git
@@ -20,9 +17,6 @@ FROM ${BASE_IMAGE} AS torch-base
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG PYTHON_VERSION
-ARG MSLK_REPO
-ARG MSLK_COMMIT
-ARG MSLK_PACKAGE_NAME
 
 SHELL ["/bin/bash", "-lc"]
 WORKDIR /opt/build
@@ -81,45 +75,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && test "$(command -v g++)" = /usr/lib/ccache/g++ \
     && ccache --version
 
-COPY docker/patch-torchao.py /opt/build/patch-torchao.py
 
-# NGC PyTorch base doctrine:
-# - inherit the official NVIDIA NGC PyTorch image selected for GB10/Blackwell
-# - preserve NVIDIA /etc/pip/constraint.txt intent by treating the NGC
-#   Python package set as the protected CUDA/PyTorch/base boundary
-# - do not replace torch, torchvision, CUDA, cuDNN, TensorRT, Triton, or other
-#   inherited NGC packages from A1111 application requirements
-# - build MSLK from source against the inherited CUDA 13.4 / NGC PyTorch stack so
-#   the native mslk.so baseline stays aligned with GB10 bf16/NVFP4 work
-# - freeze the resulting system-Python package set so later app deps cannot overwrite it,
-#   except stock PyPI wheels named in docker/base-released-packages.txt
+# The NVIDIA base owns PyTorch, CUDA and its quantization stack, including MSLK.
 RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
-    python /opt/build/patch-torchao.py \
-    && python -m pip install --break-system-packages \
+    python -m pip install --break-system-packages \
       scikit-build cmake ninja setuptools-git-versioning tabulate wheel build
-
-RUN git clone --filter=blob:none --recurse-submodules --shallow-submodules "${MSLK_REPO}" /opt/build/MSLK \
-    && git -C /opt/build/MSLK checkout "${MSLK_COMMIT}" \
-    && git -C /opt/build/MSLK submodule update --init --recursive --depth 1
-
-RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
-    --mount=type=cache,id=gb10-global-ccache,target=/root/.cache/ccache,sharing=locked \
-    ccache --set-config=max_size=${CCACHE_MAXSIZE} \
-    && ccache --set-config=compiler_check=${CCACHE_COMPILERCHECK} \
-    && ccache --set-config=sloppiness=${CCACHE_SLOPPINESS} \
-    && ccache --zero-stats \
-    && cd /opt/build/MSLK \
-    && MSLK_PACKAGE_NAME=${MSLK_PACKAGE_NAME} python setup.py --verbose bdist_wheel \
-      ${CMAKE_ARGS} \
-    && python -m pip install --break-system-packages --force-reinstall --no-deps /opt/build/MSLK/dist/mslk-*.whl \
-    && ccache --show-stats --verbose \
-    && rm -rf /opt/build/MSLK
 
 # Protect every NGC package at its exact version except the reviewed released list,
 # which the application resolver may move forward (NGC version is the floor).
 COPY docker/base-released-packages.txt /opt/build/base-released-packages.txt
 COPY docker/snapshot-base-packages.py /opt/build/snapshot-base-packages.py
-RUN python /opt/build/snapshot-base-packages.py --released /opt/build/base-released-packages.txt --pristine /opt/build/ngc-pristine-packages.txt --rebuilt mslk --out-dir /opt/build
+RUN python -c 'from importlib.metadata import version; print("NGC MSLK:", version("mslk"))' \
+    && python /opt/build/snapshot-base-packages.py --released /opt/build/base-released-packages.txt --pristine /opt/build/ngc-pristine-packages.txt --out-dir /opt/build
 
 FROM torch-base AS source
 
@@ -242,7 +209,6 @@ FROM torch-base AS runtime
 ARG DEBIAN_FRONTEND=noninteractive
 ARG A1111_UID=2323
 ARG A1111_GID=2323
-ARG MSLK_COMMIT
 
 WORKDIR /opt/stable-diffusion-webui
 
@@ -285,7 +251,7 @@ RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked
     && /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
 RUN /usr/local/bin/gb10-a1111-check-protected-stack --compare /opt/protected-packages-before.json --released-floors /opt/build/base-python-released-floors.txt --out /opt/stable-diffusion-webui/PROTECTED_PACKAGES.json
 RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest \
-    && MSLK_SOURCE_COMMIT="${MSLK_COMMIT}" /usr/local/bin/gb10-a1111-render-build-manifest
+    && /usr/local/bin/gb10-a1111-render-build-manifest
 # Precompile the app's bytecode (forced, so no stale bytecode can survive) so the
 # container never compiles at start. Timestamp pycs stay valid because nothing modifies these sources after
 # this layer; chown in the same step makes the runtime user own them.

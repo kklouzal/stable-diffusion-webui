@@ -3,7 +3,6 @@
 stack), direct (repo-owned requirement) or indirect (pulled in by a direct one), with its installed version."""
 import importlib.metadata as md
 import json
-import os
 import re
 from pathlib import Path
 
@@ -20,7 +19,6 @@ OUTPUT_JSON = A1111_DIR / 'BUILD_MANIFEST.json'
 NGC_PYTORCH_PKGS = {'torch', 'torchvision', 'torchaudio'}
 OPTIONAL_ABSENT = {'torchaudio'}
 TORCH_QUANTIZATION_PKGS = {'torchao', 'mslk'}
-MSLK_SOURCE_COMMIT = os.environ.get('MSLK_SOURCE_COMMIT')
 EXTRA_DIRECT = {'clip'}
 
 
@@ -140,8 +138,6 @@ def base_reason(name: str) -> str:
         return 'Base-Provided|NGC-PyTorch'
     if name.startswith('nvidia-') or name.startswith('cuda-') or name == 'triton':
         return 'Base-Provided|Torch-CUDA-Stack'
-    if name == 'mslk' and MSLK_SOURCE_COMMIT:
-        return f'Base-Provided|Torch-Quantization-Stack|Source-Built:{MSLK_SOURCE_COMMIT[:12]}'
     if name in TORCH_QUANTIZATION_PKGS:
         return 'Base-Provided|Torch-Quantization-Stack'
     return 'Base-Provided|Torch-Base'
@@ -200,7 +196,7 @@ lines.append('base-layer-provided = CUDA/PyTorch/base packages protected before 
 lines.append('a1111-direct = explicitly selected by repo-owned requirements_versions.txt or the ControlNet image supplement; base matches stay protected')
 lines.append('a1111-indirect = transitive dependencies pulled in under the direct set')
 lines.append('Released-From-NGC:<version> = NGC stock wheel released to the app resolver (docker/base-released-packages.txt); <version> is the NGC floor')
-lines.append('torchaudio = optional for the NGC CUDA 13.4 lane; absence is accepted unless a runtime import requirement is proven')
+lines.append('torchaudio = optional for the NGC stack; absence is accepted unless a runtime import requirement is proven')
 lines.append(f"base_layer_provided: {len(sections['base'])}")
 lines.append(f"a1111_direct: {len(sections['direct'])}")
 lines.append(f"a1111_indirect: {len(sections['indirect'])}")

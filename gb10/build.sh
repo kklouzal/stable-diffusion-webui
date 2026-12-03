@@ -3,9 +3,7 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DOCKERFILE="${DOCKERFILE:-${PROJECT_ROOT}/Dockerfile}"
-BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.08-py3}"
-MSLK_REPO="${MSLK_REPO:-https://github.com/meta-pytorch/MSLK.git}"
-MSLK_COMMIT="${MSLK_COMMIT:-88d06bc2784f3b550d7ec851d4ca67a16a844fe2}"
+BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.11-py3}"
 IMAGE_TAG="${IMAGE_TAG:-local/gb10-a1111:latest}"
 BUILDKIT_PROGRESS="${BUILDKIT_PROGRESS:-plain}"
 CACHE_FROM="${CACHE_FROM:-${IMAGE_TAG}}"
@@ -84,6 +82,11 @@ LABEL_ARGS=(
 )
 
 CACHE_ARGS=(--build-arg BUILDKIT_INLINE_CACHE=1)
+case "${REFRESH_DEPENDENCIES:-0}" in
+  0) ;;
+  1) CACHE_ARGS+=(--no-cache-filter wheelbuilder) ;;
+  *) echo "[build.sh] ERROR: REFRESH_DEPENDENCIES must be 0 or 1." >&2; exit 1 ;;
+esac
 CACHE_FROM_STATUS="not found"
 if sudo docker image inspect "${CACHE_FROM}" >/dev/null 2>&1; then
   CACHE_ARGS+=(--cache-from "${CACHE_FROM}")
@@ -95,15 +98,13 @@ cat <<EOM
 Project root:              ${PROJECT_ROOT}
 Dockerfile:                ${DOCKERFILE}
 Base image:                ${BASE_IMAGE_NAME}@${BASE_IMAGE_DIGEST}
-MSLK source repo:          ${MSLK_REPO}
-MSLK source commit:        ${MSLK_COMMIT}
 Image tag:                 ${IMAGE_TAG}
 A1111 source:              local fork checkout (${PROJECT_ROOT})
 Source revision:           ${SOURCE_REVISION}
 Source version:            ${SOURCE_VERSION}
 DOCKER_BUILDKIT:           ${DOCKER_BUILDKIT}
 BUILDKIT_PROGRESS:         ${BUILDKIT_PROGRESS}
-Docker build cache:        enabled
+Docker build cache:        enabled (refresh wheelbuilder: ${REFRESH_DEPENDENCIES:-0})
 Compiler cache:            enabled (BuildKit cache mount gb10-global-ccache)
 Cache-from image:          ${CACHE_FROM} (${CACHE_FROM_STATUS})
 Build CPU placement:       ${BUILD_PLACEMENT}
@@ -117,6 +118,4 @@ sudo env DOCKER_BUILDKIT="${DOCKER_BUILDKIT}" BUILDKIT_PROGRESS="${BUILDKIT_PROG
   -f "${DOCKERFILE}" \
   -t "${IMAGE_TAG}" \
   --build-arg BASE_IMAGE="${BASE_IMAGE_NAME}@${BASE_IMAGE_DIGEST}" \
-  --build-arg MSLK_REPO="${MSLK_REPO}" \
-  --build-arg MSLK_COMMIT="${MSLK_COMMIT}" \
   "${PROJECT_ROOT}"

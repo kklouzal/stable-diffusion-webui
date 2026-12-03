@@ -12,7 +12,7 @@ gb10/build.sh
 ```
 
 This builds `local/gb10-a1111:latest` from this checkout with the [Dockerfile](Dockerfile), using `sudo docker build`
-with BuildKit. The base image is `nvcr.io/nvidia/pytorch:26.08-py3`. BuildKit steps run in the `gb10build.slice`
+with BuildKit. The base image is `nvcr.io/nvidia/pytorch:26.11-py3`. BuildKit steps run in the `gb10build.slice`
 systemd unit. If that unit is not installed, set `BUILD_CGROUP_PARENT=`.
 
 The build context is an allowlist ([.dockerignore](.dockerignore)): only the runtime source goes into the image. Tests,
@@ -25,12 +25,12 @@ docs, `gb10/` and the owned extensions under `extensions/` do not.
    operation on the GB10 with the installed host driver before deploying it.
 2. Build under a new local tag with the selected `BASE_IMAGE`. The script pulls the selected base and pins its registry
    digest in the build. A new base digest reruns dependency resolution. For a package-only refresh on the same digest,
-   ensure the dependency-resolution layer runs again, since a cached build can reuse its prior wheel set.
+   set `REFRESH_DEPENDENCIES=1` to rerun the wheel-builder stage.
 3. Check `BUILD_MANIFEST.txt` and `PROTECTED_PACKAGES.json` in `/opt/stable-diffusion-webui` in the candidate. The build
    keeps the new base's inherited packages at their exact versions. It resolves compatible A1111 dependencies and the
    reviewed stock wheels in [docker/base-released-packages.txt](docker/base-released-packages.txt). Their NGC versions
    are minimums. The wheel install uses `--no-deps`, and the build fails on unexpected changes to protected packages or
-   violated constraints. See the [dependency policy](docs/gb10/README.md#python-dependency-posture) for the MSLK build
+   violated constraints. See the [dependency policy](docs/gb10/README.md#python-dependency-posture) for inherited MSLK
    and resolver details.
 4. Deploy the candidate tag with `gb10/run.sh`. The script uses the existing host-mounted data, checks API readiness and
    runs the smoke test. If cutover fails, it restores the previous container. Keep a separate tag for the previous

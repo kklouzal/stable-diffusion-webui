@@ -23,8 +23,8 @@ gb10/build.sh
 The script reads these environment overrides:
 
 - `DOCKERFILE`
-- `BASE_IMAGE`, default `nvcr.io/nvidia/pytorch:26.08-py3`. The `Dockerfile` has the same default.
-- `MSLK_REPO` and `MSLK_COMMIT`
+- `BASE_IMAGE`, default `nvcr.io/nvidia/pytorch:26.11-py3`. The `Dockerfile` has the same default.
+- `REFRESH_DEPENDENCIES=1` reruns the wheel-builder stage when rebuilding on the same base digest.
 - `IMAGE_TAG`, default `local/gb10-a1111:latest`
 - `BUILDKIT_PROGRESS`, default `plain`
 - `CACHE_FROM`, default `IMAGE_TAG`. When that image exists, it is passed as `--cache-from`.

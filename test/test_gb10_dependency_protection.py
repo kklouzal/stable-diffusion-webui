@@ -236,22 +236,24 @@ def test_base_snapshot_rejects_packages_that_break_the_release_rule(tmp_path: Pa
 
 def test_base_snapshot_rejects_inherited_packages_changed_before_protection(tmp_path: Path):
     site = snapshot_site(tmp_path)
+    make_dist(site, "mslk", "1.0+nv1")
     released = tmp_path / "released.txt"
     released.write_text("gb10-stock\n", encoding="utf-8")
     pristine = tmp_path / "pristine.txt"
-    pristine.write_text("torch==2.99.0\ngb10-stack-dep==0.9\ngb10-gone==1.0\ngb10-local-build==0.1\n", encoding="utf-8")
+    pristine.write_text("torch==2.99.0\ngb10-stack-dep==0.9\ngb10-gone==1.0\nmslk==0.1\n", encoding="utf-8")
     args = [str(ROOT / "docker" / "snapshot-base-packages.py"), "--released", str(released), "--out-dir", str(tmp_path / "out")]
 
-    result = run_with_site(site, *args, "--pristine", str(pristine), "--rebuilt", "gb10_local_build")
+    result = run_with_site(site, *args, "--pristine", str(pristine))
     assert result.returncode != 0
     assert "gb10-stack-dep: NGC ships 0.9 but a build step changed it to 1.0" in result.stderr
     assert "gb10-gone: NGC ships 1.0 but a build step removed it" in result.stderr
-    assert "gb10-local-build" not in result.stderr
+    assert "mslk: NGC ships 0.1 but a build step changed it to 1.0+nv1" in result.stderr
     assert not (tmp_path / "out").exists()
 
-    pristine.write_text("torch==2.99.0\ngb10-stack-dep==1.0\n", encoding="utf-8")
+    pristine.write_text("torch==2.99.0\ngb10-stack-dep==1.0\nmslk==1.0+nv1\n", encoding="utf-8")
     result = run_with_site(site, *args, "--pristine", str(pristine))
     assert result.returncode == 0, result.stderr
+    assert "mslk==1.0+nv1" in (tmp_path / "out" / "base-python-protected-constraints.txt").read_text().splitlines()
 
 
 def test_stack_checker_validates_released_floors_and_declared_requirements(tmp_path: Path, monkeypatch):

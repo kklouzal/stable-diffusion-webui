@@ -8,8 +8,7 @@ is enforced here so a changed base image cannot silently release a package that
 NVIDIA builds or that the NVIDIA-built runtime stack declares as a dependency.
 
 With --pristine, the build fails if a step in this stage removed or changed an inherited
-package (for example a --force-reinstall pulling a newer dependency) before the snapshot; only
-packages named with --rebuilt may differ.
+package (for example a --force-reinstall pulling a newer dependency) before the snapshot.
 
 Only the effective (first on sys.path) distribution of each name is considered;
 shadowed copies, such as dpkg-owned ones under /usr/lib/python3/dist-packages,
@@ -79,17 +78,14 @@ def custom_build_reason(dist: md.Distribution) -> str | None:
     return None
 
 
-def pristine_drift(dists: dict[str, md.Distribution], pristine: Path, rebuilt: set[str]) -> list[str]:
-    """Inherited packages that a build step removed or changed, except those rebuilt on purpose.
-    Packages that build steps added (build tools, source-built wheels) are not drift."""
+def pristine_drift(dists: dict[str, md.Distribution], pristine: Path) -> list[str]:
+    """Find inherited packages that a build step removed or changed."""
     problems = []
     for raw in pristine.read_text().splitlines():
         if not raw.strip():
             continue
         name, version = raw.split("==", 1)
         name = normalize(name)
-        if name in rebuilt:
-            continue
         current = dists.get(name)
         if current is None:
             problems.append(f"{name}: NGC ships {version} but a build step removed it")
@@ -112,7 +108,6 @@ def main() -> int:
     ap.add_argument("--released", required=True, help="newline-delimited released package names")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--pristine", help="name==version list recorded before any build step ran in this stage")
-    ap.add_argument("--rebuilt", action="append", default=[], help="package intentionally replaced by a build step")
     args = ap.parse_args()
 
     dists = effective_distributions()
@@ -121,7 +116,7 @@ def main() -> int:
 
     problems = []
     if args.pristine:
-        drift = pristine_drift(dists, Path(args.pristine), {normalize(name) for name in args.rebuilt})
+        drift = pristine_drift(dists, Path(args.pristine))
         if drift:
             raise SystemExit("inherited NGC packages changed before protection:\n  " + "\n  ".join(drift))
     duplicates = sorted({name for name in released if released.count(name) > 1})

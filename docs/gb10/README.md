@@ -50,15 +50,14 @@ The design keeps the system reproducible and reviewable:
 
 ## Base image
 
-- **Base image.** `nvcr.io/nvidia/pytorch:26.08-py3`: CUDA 13.4.1, cuDNN 9.25, NVIDIA PyTorch `2.14.0a0+4fdf77b` built
-  for CUDA 13.4, and Triton 3.8.0.
-  - NGC publishes monthly `YY.MM-py3` tags.
-  - `gb10/build.sh` always builds with `--pull`.
-  - To move to a newer month, change `BASE_IMAGE` in both the `Dockerfile` and `gb10/build.sh`.
+- **Base image.** `nvcr.io/nvidia/pytorch:26.11-py3` supplies CUDA 13.5, NVIDIA PyTorch 2.15 and the standalone MSLK wheel.
+  - NGC publishes monthly `YY.MM-py3` tags. Confirm Linux arm64 availability and test GPU compatibility on the GB10.
+  - `gb10/build.sh` always builds with `--pull` and uses the resolved registry digest.
+  - To adopt a newer monthly release, change `BASE_IMAGE` in both the `Dockerfile` and `gb10/build.sh`.
 - **NVIDIA's torch.** The image runs NVIDIA's torch, not an upstream wheel. Replacing it would also mean rebuilding
   every NVIDIA package compiled against it: torchvision, TransformerEngine, flash-attn, apex, torchao and MSLK.
 - **Host driver.** The GB10's R580 driver reports CUDA 13.0. NGC's bundled forward-compatibility libraries
-  (`/usr/local/cuda/compat`) run the CUDA 13.4 user space on it.
+  (`/usr/local/cuda/compat`) run the CUDA 13.5 user space on it.
 - **xformers** is not part of the GB10 runtime. Attention uses PyTorch SDPA.
 
 ## Companion repositories
@@ -82,8 +81,7 @@ The NGC PyTorch base owns the core framework layer, and later dependency resolut
 
 - Inherit `torch`, `torchvision`, Triton and the rest of the NVIDIA stack from NGC. `torchaudio` is optional and absent.
 - Record the pristine NGC package set as the first step of the base stage. The snapshot fails if any later build step
-  removed or changed an inherited package. MSLK is the only intentional rebuild. Its wheel install uses `--no-deps`, so
-  it cannot pull in a newer numpy.
+  removed or changed an inherited package. MSLK is required from the base and protected alongside TorchAO.
 - Snapshot the effective base Python package set (`docker/snapshot-base-packages.py`). Pin every package at its exact
   NGC version, except the released list below.
 - Resolve the A1111 dependency closure once in the builder stage, against resolver stubs of the protected packages.

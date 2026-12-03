@@ -6,15 +6,15 @@
 # in that lane unless a real runtime import requirement is proven.
 GitPython
 Pillow
-pytz==2026.4
+pytz==2026.6
 accelerate
 blendmodes==2025
 clean-fid
 diskcache
 einops
 facexlib
-fastapi==0.141.1
-uvicorn==0.54.0
+fastapi==0.165.0
+uvicorn==0.55.0
 httpcore
 httpx
 requests
@@ -25,7 +25,7 @@ lark
 ninja
 numpy
 omegaconf
-open-clip-torch==3.3.0
+open-clip-torch==4.2.2
 piexif
 protobuf
 psutil
