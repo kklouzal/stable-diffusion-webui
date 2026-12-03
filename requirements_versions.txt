@@ -25,7 +25,8 @@ lark
 ninja
 numpy
 omegaconf
-open-clip-torch==4.2.2
+# SDXL CLIP-G LoRA hooks require the 3.x MultiheadAttention layout.
+open-clip-torch==3.3.0
 piexif
 protobuf
 psutil
