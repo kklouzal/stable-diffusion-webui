@@ -1,7 +1,10 @@
 import ast
 import os
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 from fastapi.exceptions import HTTPException
@@ -26,6 +29,7 @@ def load_api_control_class():
         "set_nhwc_groupnorm",
         "get_openclaw_generation_diagnostics",
         "get_openclaw_cache_telemetry",
+        "get_precision_map",
         "get_last_generation",
         "get_memory",
         "_memory_counter_pair",
@@ -40,11 +44,13 @@ def load_api_control_class():
         "stop_webui",
     }
     methods = [node for node in api_class.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
-    helpers = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_request_bool"]
+    helpers = [node for node in module.body if isinstance(node, ast.FunctionDef)
+               and (node.name in {"_request_bool", "_build_precision_map"} or node.name.startswith("_precision_"))]
     subset = ast.Module(body=helpers + [ast.ClassDef(name="Api", bases=[], keywords=[], body=methods, decorator_list=[])], type_ignores=[])
     ast.fix_missing_locations(subset)
 
-    namespace = {"Any": object, "FastAPI": object, "Lock": object, "APIRouter": lambda: object(), "BackgroundTasks": object, "os": os, "openclaw_env": openclaw_env, "HTTPException": HTTPException}
+    namespace = {"Any": object, "FastAPI": object, "Lock": object, "BackgroundTasks": object, "os": os, "time": time,
+                 "ref": ref, "openclaw_env": openclaw_env, "HTTPException": HTTPException}
     exec(compile(subset, "api-server-control", "exec"), namespace)
     return namespace["Api"]
 
@@ -66,6 +72,52 @@ class DummyApp:
 
     def add_api_route(self, path, endpoint, **kwargs):
         self.routes.append((path, endpoint.__name__, kwargs))
+
+
+@pytest.mark.parametrize("backend_name", ["mxfp8", "nvfp4"])
+def test_precision_map_warns_only_for_missing_requested_weights(monkeypatch, backend_name):
+    class Model:
+        weight = SimpleNamespace(quantization=backend_name, dtype="bfloat16", shape=(2, 2))
+
+        def named_modules(self):
+            return [("model.linear", SimpleNamespace(weight=self.weight))]
+
+    def backend(name):
+        return SimpleNamespace(name=name, label=name.upper(), is_quant_tensor=lambda tensor: tensor.quantization == name)
+
+    mxfp8, nvfp4 = backend("mxfp8"), backend("nvfp4")
+    api_class = load_api_control_class()
+    model = Model()
+    epochs = {"model_movement_epoch": 0}
+    bindings = {
+        "shared": SimpleNamespace(sd_model=model, opts=SimpleNamespace(**{f"{backend_name}_storage": "Enable"})),
+        "devices": SimpleNamespace(),
+        "sd_models": SimpleNamespace(selected_linear_coverage=lambda _backend: {"unet"},
+                                     weight_quant_storage_enabled=lambda backend, _model: backend.name == backend_name,
+                                     linear_skip_reason=lambda *_: None),
+        "torchao_weight_quant": SimpleNamespace(MXFP8=mxfp8, NVFP4=nvfp4, BACKENDS={"mxfp8": mxfp8, "nvfp4": nvfp4}),
+        "openclaw_cache_epochs": SimpleNamespace(epoch_subset=lambda dimensions: tuple(epochs.get(key, 0) for key in dimensions)),
+    }
+    for name, value in bindings.items():
+        monkeypatch.setitem(api_class.get_precision_map.__globals__, name, value)
+    monkeypatch.setitem(sys.modules, "networks", SimpleNamespace(loaded_networks=[]))
+    api = api_class.__new__(api_class)
+    api.queue_lock = DummyLock([])
+    api._precision_map_cache = None
+
+    first = api.get_precision_map()
+    assert first["summary"]["precision"] == {backend_name: 1}
+    assert first["warnings"] == []
+    assert first["cache"] == {"hit": False}
+    assert api.get_precision_map()["cache"] == {"hit": True, "cached_at": first["generated_at"]}
+
+    model.weight.quantization = None
+    epochs["model_movement_epoch"] += 1
+    moved = api.get_precision_map()
+    assert moved["summary"]["precision"] == {"bfloat16": 1}
+    assert moved["cache"] == {"hit": False}
+    (warning,) = moved["warnings"]
+    assert warning["kind"] == backend_name and warning["quantized_layers"] == 0
 
 
 def _patch_minimal_init_globals(monkeypatch, api_class, *, api_server_stop=False):

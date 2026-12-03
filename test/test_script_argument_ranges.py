@@ -21,9 +21,9 @@ def load_plumbing():
     source = ast.parse((ROOT / "modules/api/api.py").read_text())
     api = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "Api")
     methods = [node for node in api.body if isinstance(node, ast.FunctionDef) and node.name in (
-        "init_script_args",)]
+        "init_script_args", "get_script")]
     helpers = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in (
-        "_set_script_arg", "_assign_script_args")]
+        "_set_script_arg", "_assign_script_args", "script_name_to_index")]
     scripts = ast.parse((ROOT / "modules/scripts.py").read_text())
     helpers += [node for node in scripts.body if isinstance(node, ast.FunctionDef) and node.name == "script_arg_range"]
     runner = next(node for node in scripts.body if isinstance(node, ast.ClassDef) and node.name == "ScriptRunner")
@@ -47,13 +47,13 @@ class ScriptArgumentRangeTests(unittest.TestCase):
         self.api = api()
         self.a = script("A", 1, 2)
         self.b = script("B", 2, 3)
-        self.api.get_script = lambda name, runner: {"A": self.a, "B": self.b}[name]
+        self.script_runner = SimpleNamespace(scripts=[self.a, self.b])
 
     def prepare(self, requested, selected=None, selected_args=None, defaults=None):
         defaults = [0, "default-A", "default-B"] if defaults is None else defaults
         args, ranges = self.api.init_script_args(
             SimpleNamespace(alwayson_scripts=requested, script_args=selected_args),
-            defaults, selected, 0, None)
+            defaults, selected, 0, self.script_runner)
         return SimpleNamespace(script_args=args, openclaw_script_arg_ranges=ranges)
 
     def test_overflow_is_independent_of_request_order_and_keeps_fixed_prefix(self):
@@ -71,7 +71,7 @@ class ScriptArgumentRangeTests(unittest.TestCase):
         # The denoise ramp controller omits the script when its delta is 0: a later request without it must get the
         # script default, not the previous request's delta.
         ramp = script("OpenClaw Denoise Ramp", 1, 2)
-        self.api.get_script = lambda name, runner: {"OpenClaw Denoise Ramp": ramp}[name]
+        self.script_runner.scripts = [ramp]
         defaults = [0, 0.0, "neighbor"]
         first = self.prepare({"OpenClaw Denoise Ramp": {"args": [0.075]}}, defaults=defaults)
         self.assertEqual(first.script_args[:3], [0, 0.075, "neighbor"])
@@ -92,6 +92,11 @@ class ScriptArgumentRangeTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(RequestError) as caught:
                 self.prepare({"A": {"args": value}})
             self.assertEqual(caught.exception.status_code, 422)
+
+    def test_empty_alwayson_name_is_rejected_as_a_bad_request(self):
+        with self.assertRaises(RequestError) as caught:
+            self.prepare({"": {"args": []}})
+        self.assertEqual(caught.exception.status_code, 422)
 
     def test_selectable_variable_lengths_do_not_shift_other_scripts(self):
         for values in ([], ["selected"], ["selected", "extra"]):

@@ -8,7 +8,7 @@ API_PATH = Path(__file__).resolve().parents[1] / "modules" / "api" / "api.py"
 
 
 def load_response_parameters():
-    """Load _response_parameters from api.py without importing the webui runtime."""
+    """Load the response helper with the two legacy image fields per ControlNet unit."""
     tree = ast.parse(API_PATH.read_text(encoding="utf8"))
     wanted = {"_CONTROLNET_UNIT_IMAGE_FIELDS", "_response_parameters"}
     body = [
@@ -16,7 +16,11 @@ def load_response_parameters():
         if (isinstance(node, ast.FunctionDef) and node.name in wanted)
         or (isinstance(node, ast.Assign) and any(getattr(target, "id", None) in wanted for target in node.targets))
     ]
-    namespace = {"Any": Any}
+    models = types.SimpleNamespace(CONTROL_NET_REMOTE_IMAGE_KEYS=(
+        "control_net_image", "control_net_input_image", "control_net_image2", "control_net_input_image2",
+        "control_net_image3", "control_net_input_image3",
+    ))
+    namespace = {"Any": Any, "models": models}
     exec(compile(ast.Module(body=body, type_ignores=[]), str(API_PATH), "exec"), namespace)
     return namespace["_response_parameters"]
 
@@ -28,6 +32,7 @@ def make_request():
         init_images=None,
         control_net_image="BASE64-LEGACY",
         control_net_image2=None,
+        control_net_input_image3="BASE64-ALIAS",
         control_net_weight=0.69,
         alwayson_scripts={
             "ControlNet": {"args": [unit, {"enabled": False, "image": None}]},
@@ -45,6 +50,7 @@ def test_controlnet_images_are_not_echoed_and_the_request_is_unchanged():
 
     assert params["control_net_image"] is None
     assert params["control_net_image2"] is None
+    assert params["control_net_input_image3"] is None
     assert params["control_net_weight"] == 0.69
     units = params["alwayson_scripts"]["ControlNet"]["args"]
     assert units[0] == {"enabled": True, "module": "depth_zoe", "image": None, "mask": None, "weight": 0.69}

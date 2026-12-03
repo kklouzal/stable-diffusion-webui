@@ -13,8 +13,6 @@ API_NOT_ALLOWED = [
     "outpath_samples",
     "outpath_grids",
     "sampler_index",
-    # "do_not_save_samples",
-    # "do_not_save_grid",
     "extra_generation_params",
     "overlay_images",
     "do_not_reload_embeddings",
@@ -24,19 +22,7 @@ API_NOT_ALLOWED = [
     "ddim_discretize"
 ]
 
-class ModelDef(BaseModel):
-    """Assistance Class for Pydantic Dynamic Model Generation"""
-
-    field: str
-    field_alias: str
-    field_type: Any
-    field_value: Any
-    field_exclude: bool = False
-    field_title: Optional[str] = None
-    field_description: Optional[str] = None
-
-
-CONTROL_NET_API_FIELD_TYPES = {
+_CONTROL_NET_REMOTE_FIELD_TYPES = {
     "enabled": bool,
     "module": str,
     "model": str,
@@ -53,101 +39,58 @@ CONTROL_NET_API_FIELD_TYPES = {
     "pixel_perfect": bool,
 }
 
-CONTROL_NET_API_FIELD_ALIAS_TYPES = {
-    # Compatibility aliases used by older ControlNet clients and newer unit
-    # schema names. modules.api.api normalizes these before processing.
-    "input_image": Any,
-    "low_vram": bool,
-    "processor_res": int,
-    "threshold_a": float,
-    "threshold_b": float,
-    "guidance_strength": float,
+_CONTROL_NET_REMOTE_ALIAS_FIELDS = {
+    "input_image": ("image", Any),
+    "low_vram": ("lowvram", bool),
+    "processor_res": ("pres", int),
+    "threshold_a": ("pthr_a", float),
+    "threshold_b": ("pthr_b", float),
+    "guidance_strength": ("guidance_end", float),
 }
 
+# The schema and normalization share one declaration, including aliases whose API types differ from
+# their legacy fields. Keep each unit's aliases after its canonical keys for OpenAPI field ordering.
+CONTROL_NET_REMOTE_KEYS = []
+CONTROL_NET_REMOTE_ALIASES = {}
+CONTROL_NET_REMOTE_IMAGE_KEYS = []
+_CONTROL_NET_REQUEST_FIELDS = []
+for _suffix in ("", "2", "3"):
+    for _name, _field_type in _CONTROL_NET_REMOTE_FIELD_TYPES.items():
+        _key = f"control_net_{_name}{_suffix}"
+        CONTROL_NET_REMOTE_KEYS.append(_key)
+        _CONTROL_NET_REQUEST_FIELDS.append({"key": _key, "type": _field_type, "default": None})
+    for _name, (_canonical, _field_type) in _CONTROL_NET_REMOTE_ALIAS_FIELDS.items():
+        _key = f"control_net_{_name}{_suffix}"
+        CONTROL_NET_REMOTE_ALIASES[_key] = f"control_net_{_canonical}{_suffix}"
+        _CONTROL_NET_REQUEST_FIELDS.append({"key": _key, "type": _field_type, "default": None})
+    CONTROL_NET_REMOTE_IMAGE_KEYS.extend((f"control_net_image{_suffix}", f"control_net_input_image{_suffix}"))
 
-def control_net_api_fields():
-    """Legacy ControlNet remote API fields accepted at top level by /txt2img and /img2img.
 
-    ControlNet's legacy remote-call adapter reads these attributes from the
-    StableDiffusionProcessing object. The dynamic Pydantic request models drop
-    unknown keys, so list the compatibility fields explicitly to preserve them
-    through request.model_copy()/vars(populate) into processing construction.
-    """
-    fields = []
-    for suffix in ("", "2", "3"):
-        for name, field_type in CONTROL_NET_API_FIELD_TYPES.items():
-            fields.append({"key": f"control_net_{name}{suffix}", "type": field_type, "default": None})
-        for name, field_type in CONTROL_NET_API_FIELD_ALIAS_TYPES.items():
-            fields.append({"key": f"control_net_{name}{suffix}", "type": field_type, "default": None})
-    return fields
+def _generation_request_model(model_name, processing_class, additional_fields):
+    """Derive generation fields from processing constructors and apply API-specific overrides."""
+    parameters = {}
+    for cls in inspect.getmro(processing_class):
+        if cls is not object:
+            parameters.update(inspect.signature(cls.__init__).parameters)
 
+    fields = {}
+    for name, parameter in parameters.items():
+        if name in API_NOT_ALLOWED:
+            continue
+        annotation = 'str' if parameter.annotation == 'Image' else parameter.annotation
+        default = None if isinstance(parameter.default, property) else parameter.default
+        fields[underscore(name)] = (Optional[annotation], Field(default=default, alias=name, exclude=False))
 
-class PydanticModelGenerator:
-    """
-    Takes in created classes and stubs them out in a way FastAPI/Pydantic is happy about:
-    source_data is a snapshot of the default values produced by the class
-    params are the names of the actual keys required by __init__
-    """
+    for extra in additional_fields:
+        name, annotation, default = extra["key"], extra["type"], extra["default"]
+        # A None default permits explicit JSON null only when the annotation also permits it.
+        fields[underscore(name)] = (
+            Optional[annotation] if default is None else annotation,
+            Field(default=default, alias=name, exclude=extra.get("exclude", False), title=extra.get("title"),
+                  description=extra.get("description")),
+        )
 
-    def __init__(
-        self,
-        model_name: str = None,
-        class_instance = None,
-        additional_fields = None,
-    ):
-        def field_type_generator(k, v):
-            field_type = v.annotation
-
-            if field_type == 'Image':
-                # images are sent as base64 strings via API
-                field_type = 'str'
-
-            return Optional[field_type]
-
-        def merge_class_params(class_):
-            all_classes = list(filter(lambda x: x is not object, inspect.getmro(class_)))
-            parameters = {}
-            for classes in all_classes:
-                parameters = {**parameters, **inspect.signature(classes.__init__).parameters}
-            return parameters
-
-        self._model_name = model_name
-        self._class_data = merge_class_params(class_instance)
-
-        self._model_def = [
-            ModelDef(
-                field=underscore(k),
-                field_alias=k,
-                field_type=field_type_generator(k, v),
-                field_value=None if isinstance(v.default, property) else v.default
-            )
-            for (k,v) in self._class_data.items() if k not in API_NOT_ALLOWED
-        ]
-
-        for fields in additional_fields:
-            # pydantic 1 made a field with a None default implicitly Optional; pydantic 2 does not, so an explicit null
-            # (e.g. "mask": null from upstream clients) was a 422 although None is the field's own default.
-            self._model_def.append(ModelDef(
-                field=underscore(fields["key"]),
-                field_alias=fields["key"],
-                field_type=Optional[fields["type"]] if fields["default"] is None else fields["type"],
-                field_value=fields["default"],
-                field_exclude=fields["exclude"] if "exclude" in fields else False,
-                field_title=fields.get("title"),
-                field_description=fields.get("description")))
-
-    def generate_model(self):
-        """
-        Creates a pydantic BaseModel
-        from the json and overrides provided at initialization
-        """
-        fields = {
-            d.field: (
-                d.field_type,
-                Field(default=d.field_value, alias=d.field_alias, exclude=d.field_exclude, title=d.field_title, description=d.field_description),
-            ) for d in self._model_def
-        }
-        return create_model(self._model_name, __config__=ConfigDict(populate_by_name=True, frozen=False), **fields)
+    return create_model(model_name, __config__=ConfigDict(populate_by_name=True, frozen=False), **fields)
 
 # The request fields both generation endpoints add after their own; their order is the /openapi.json property order
 # and the key order of the parameters echoed in every response.
@@ -159,19 +102,19 @@ _GENERATION_API_TAIL_FIELDS = [
     {"key": "alwayson_scripts", "type": dict, "default": {}},
     {"key": "force_task_id", "type": str, "default": None},
     {"key": "infotext", "type": str, "default": None},
-    *control_net_api_fields(),
+    *_CONTROL_NET_REQUEST_FIELDS,
 ]
 
-StableDiffusionTxt2ImgProcessingAPI = PydanticModelGenerator(
+StableDiffusionTxt2ImgProcessingAPI = _generation_request_model(
     "StableDiffusionProcessingTxt2Img",
     StableDiffusionProcessingTxt2Img,
     [
         {"key": "sampler_index", "type": str, "default": "Euler"},
         *_GENERATION_API_TAIL_FIELDS,
     ]
-).generate_model()
+)
 
-StableDiffusionImg2ImgProcessingAPI = PydanticModelGenerator(
+StableDiffusionImg2ImgProcessingAPI = _generation_request_model(
     "StableDiffusionProcessingImg2Img",
     StableDiffusionProcessingImg2Img,
     [
@@ -182,7 +125,7 @@ StableDiffusionImg2ImgProcessingAPI = PydanticModelGenerator(
         {"key": "include_init_images", "type": bool, "default": False, "exclude" : True, "description": "Echo init_images and mask in response parameters when true. Does not affect generation."},
         *_GENERATION_API_TAIL_FIELDS,
     ]
-).generate_model()
+)
 
 class _ImageGenerationResponse(BaseModel):
     images: Optional[list[str]] = Field(default=None, title="Image", description="The generated image in base64 format.")

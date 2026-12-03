@@ -14,12 +14,13 @@ import ipaddress
 import requests
 from threading import Lock
 from io import BytesIO
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from secrets import compare_digest
+from weakref import ref
 
 import modules.shared as shared
 from modules import sd_samplers, deepbooru, sd_hijack, sd_hijack_optimizations, images, scripts, headless_setup, postprocessing, errors, restart, shared_items, script_callbacks, infotext_utils, sd_models, sd_schedulers, openclaw_cache_epochs, generation_last, openclaw_env, torchao_weight_quant, options
@@ -39,37 +40,13 @@ from modules import progress as progress_module
 from modules.progress import create_task_id, start_task, finish_task
 
 
-_precision_map_cache_key = None
-_precision_map_cache_value = None
-
-_CONTROLNET_REMOTE_ALIAS_FIELDS = {
-    "input_image": "image",
-    "low_vram": "lowvram",
-    "processor_res": "pres",
-    "threshold_a": "pthr_a",
-    "threshold_b": "pthr_b",
-    "guidance_strength": "guidance_end",
-}
-
-
 def _normalize_controlnet_remote_aliases(args: dict[str, Any]) -> None:
     """Normalize accepted ControlNet top-level API aliases to legacy remote-call attrs."""
-    for suffix in ("", "2", "3"):
-        for alias, canonical in _CONTROLNET_REMOTE_ALIAS_FIELDS.items():
-            alias_key = f"control_net_{alias}{suffix}"
-            canonical_key = f"control_net_{canonical}{suffix}"
-            if alias_key not in args:
-                continue
-            if args.get(canonical_key) is None:
-                args[canonical_key] = args[alias_key]
-            args.pop(alias_key, None)
-
-
-def _controlnet_remote_api_keys():
-    # Alias keys never reach here: _normalize_controlnet_remote_aliases already moved them onto canonical keys.
-    for suffix in ("", "2", "3"):
-        for name in models.CONTROL_NET_API_FIELD_TYPES:
-            yield f"control_net_{name}{suffix}"
+    for alias, canonical in models.CONTROL_NET_REMOTE_ALIASES.items():
+        if alias in args:
+            value = args.pop(alias)
+            if args.get(canonical) is None:
+                args[canonical] = value
 
 
 _CONTROLNET_UNIT_IMAGE_FIELDS = ("image", "input_image", "mask", "mask_image", "effective_region_mask", "batch_images", "ipadapter_input")
@@ -103,32 +80,30 @@ def _response_parameters(request, *, include_images: bool) -> dict[str, Any]:
     params = dict(vars(request))
     if include_images:
         return params
-    for suffix in ("", "2", "3"):
-        for name in ("image", "input_image"):
-            key = f"control_net_{name}{suffix}"
-            if params.get(key) is not None:
-                params[key] = None
+    for key in models.CONTROL_NET_REMOTE_IMAGE_KEYS:
+        if params.get(key) is not None:
+            params[key] = None
     scripts = params.get("alwayson_scripts")
     if isinstance(scripts, dict):
         echoed_scripts = {}
         for name, entry in scripts.items():
             if str(name).lower() == "controlnet" and isinstance(entry, dict) and isinstance(entry.get("args"), list):
-                entry = {**entry, "args": [
+                echoed_entry = {**entry, "args": [
                     {**unit, **{field: None for field in _CONTROLNET_UNIT_IMAGE_FIELDS if unit.get(field) is not None}}
                     if isinstance(unit, dict) else unit
                     for unit in entry["args"]
                 ]}
-            echoed_scripts[name] = entry
+            else:
+                echoed_entry = entry
+            echoed_scripts[name] = echoed_entry
         params["alwayson_scripts"] = echoed_scripts
     return params
 
 
 def _pop_controlnet_remote_args(args: dict[str, Any]) -> dict[str, Any]:
     remote_args = {}
-    for key in _controlnet_remote_api_keys():
-        if key not in args:
-            continue
-        value = args.pop(key)
+    for key in models.CONTROL_NET_REMOTE_KEYS:
+        value = args.pop(key, None)
         if value is not None:
             remote_args[key] = value
     return remote_args
@@ -164,13 +139,13 @@ def _precision_selected_coverage(name: str):
     return tuple(sorted(sd_models.selected_linear_coverage(torchao_weight_quant.BACKENDS[name])))
 
 
-def _precision_option_mismatch_warnings(sd_model, layers):
+def _precision_option_mismatch_warnings(sd_model, counts):
     warnings = []
     for backend in torchao_weight_quant.BACKENDS.values():
         prefix, label = backend.name, backend.label
         storage = getattr(shared.opts, f"{prefix}_storage", None)
         requested = bool(sd_models.weight_quant_storage_enabled(backend, sd_model))
-        quantized = sum(1 for layer in layers if layer.get("weight", {}).get("kind") == prefix)
+        quantized = counts.get(prefix, 0)
         if requested and quantized == 0:
             warnings.append({
                 "kind": prefix,
@@ -185,7 +160,10 @@ def _precision_option_mismatch_warnings(sd_model, layers):
 def _precision_model_signature(sd_model, lora_networks):
     checkpoint = getattr(sd_model, "sd_checkpoint_info", None)
     return (
-        id(sd_model),
+        openclaw_cache_epochs.epoch_subset((
+            "checkpoint_object_epoch", "model_movement_epoch", "vae_object_epoch",
+            "precision_epoch", "device_epoch", "lora_applied_epoch",
+        )),
         getattr(checkpoint, "filename", None),
         getattr(checkpoint, "sha256", None),
         getattr(sd_model, "sd_model_hash", None),
@@ -261,24 +239,7 @@ def _precision_skip_reason(backend: str, module, fqn: str):
         return f"error:{type(exc).__name__}"
 
 
-def build_precision_map():
-    global _precision_map_cache_key, _precision_map_cache_value
-
-    sd_model = shared.sd_model
-    if sd_model is None:
-        return {"ok": False, "error": "No model loaded", "layers": [], "loras": [], "cache": {"hit": False}}
-
-    try:
-        import networks as lora_networks
-    except Exception:
-        lora_networks = None
-
-    cache_key = _precision_model_signature(sd_model, lora_networks)
-    if _precision_map_cache_key == cache_key and _precision_map_cache_value is not None:
-        cached = dict(_precision_map_cache_value)
-        cached["cache"] = {"hit": True, "cached_at": _precision_map_cache_value.get("generated_at")}
-        return cached
-
+def _build_precision_map(sd_model, lora_networks):
     lora_targets = {}
     loras = []
     if lora_networks is not None:
@@ -365,7 +326,7 @@ def build_precision_map():
         by_source[src]["total"] += 1
         by_source[src]["precision"][layer["precision"]] = by_source[src]["precision"].get(layer["precision"], 0) + 1
 
-    result = {
+    return {
         "ok": True,
         "generated_at": time.time(),
         "checkpoint": {
@@ -404,14 +365,11 @@ def build_precision_map():
             "mxfp8_mha_lora_skipped_count": sum(1 for layer in layers if layer.get("mxfp8_mha_lora_skipped")),
             "nvfp4_mha_lora_skipped_count": sum(1 for layer in layers if layer.get("nvfp4_mha_lora_skipped")),
         },
-        "warnings": _precision_option_mismatch_warnings(sd_model, layers),
+        "warnings": _precision_option_mismatch_warnings(sd_model, counts),
         "loras": loras,
         "layers": layers,
         "cache": {"hit": False},
     }
-    _precision_map_cache_key = cache_key
-    _precision_map_cache_value = result
-    return result
 
 
 def _set_script_arg(script_args, index, value):
@@ -808,9 +766,9 @@ class Api:
                 user, password = auth.split(":")
                 self.credentials[user] = password
 
-        self.router = APIRouter()
         self.app = app
         self.queue_lock = queue_lock
+        self._precision_map_cache = None
         api_middleware(self.app)
         self.add_api_route("/sdapi/v1/txt2img", self.text2imgapi, methods=["POST"], response_model=models.TextToImageResponse)
         self.add_api_route("/sdapi/v1/img2img", self.img2imgapi, methods=["POST"], response_model=models.ImageToImageResponse)
@@ -955,7 +913,25 @@ class Api:
         # The precision map walks shared.sd_model. Keep it out of the model
         # reload/generation window, which is also guarded by queue_lock.
         with self.queue_lock:
-            return build_precision_map()
+            sd_model = shared.sd_model
+            if sd_model is None:
+                self._precision_map_cache = None
+                return {"ok": False, "error": "No model loaded", "layers": [], "loras": [], "cache": {"hit": False}}
+
+            try:
+                import networks as lora_networks
+            except Exception:
+                lora_networks = None
+
+            cache_key = _precision_model_signature(sd_model, lora_networks)
+            if self._precision_map_cache is not None:
+                model_ref, cached_key, result = self._precision_map_cache
+                if model_ref() is sd_model and cached_key == cache_key:
+                    return {**result, "cache": {"hit": True, "cached_at": result["generated_at"]}}
+
+            result = _build_precision_map(sd_model, lora_networks)
+            self._precision_map_cache = ref(sd_model), cache_key, result
+            return result
 
     def get_openclaw_generation_diagnostics(self):
         return openclaw_generation_diagnostics.last_generation_diagnostics() or {}
@@ -976,14 +952,6 @@ class Api:
         with self.queue_lock:
             return func(*args, **kwargs)
 
-    @staticmethod
-    def _create_response(info):
-        return models.CreateResponse(info=info)
-
-    @staticmethod
-    def _train_response(info):
-        return models.TrainResponse(info=info)
-
     # Creating/training embeddings and hypernetworks uses the live model, shared.state and (training) swaps the
     # attention optimizations process-wide, so these tasks take queue_lock like a generation.
     def _run_create_task(self, job, create_fn, args, success_prefix, error_prefix, after_create=None):
@@ -993,9 +961,9 @@ class Api:
                 filename = create_fn(**args)
                 if after_create is not None:
                     after_create()
-                return self._create_response(f"{success_prefix}{filename}")
+                return models.CreateResponse(info=f"{success_prefix}{filename}")
             except AssertionError as e:
-                return self._create_response(f"{error_prefix}{e}")
+                return models.CreateResponse(info=f"{error_prefix}{e}")
             finally:
                 shared.state.end()
 
@@ -1019,9 +987,9 @@ class Api:
                         after_train()
                     if not apply_optimizations:
                         sd_hijack.apply_optimizations()
-                return self._train_response(f"{success_prefix}{filename} error: {error}")
+                return models.TrainResponse(info=f"{success_prefix}{filename} error: {error}")
             except Exception as exc:
-                return self._train_response(f"{error_prefix}{exc}")
+                return models.TrainResponse(info=f"{error_prefix}{exc}")
             finally:
                 shared.state.end()
 
@@ -1061,7 +1029,7 @@ class Api:
 
     def get_script(self, script_name, script_runner):
         if script_name is None or script_name == "":
-            return None, None
+            return None
 
         script_idx = script_name_to_index(script_name, script_runner.scripts)
         return script_runner.scripts[script_idx]
@@ -1347,9 +1315,6 @@ class Api:
 
     def pnginfoapi(self, req: models.PNGInfoRequest):
         image = decode_base64_to_image(req.image.strip())
-        if image is None:
-            return models.PNGInfoResponse(info="")
-
         geninfo, items = images.read_info_from_image(image)
         if geninfo is None:
             geninfo = ""
@@ -1671,7 +1636,6 @@ class Api:
         return ext_list
 
     def launch(self, server_name, port, root_path):
-        self.app.include_router(self.router)
         uvicorn.run(
             self.app,
             host=server_name,

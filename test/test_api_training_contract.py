@@ -23,7 +23,7 @@ def _training_api(events, fail=None):
     source = Path("modules/api/api.py").read_text(encoding="utf8")
     api_class = next(node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "Api")
     wanted = {
-        "_create_response", "_train_response", "_run_create_task", "_run_training_task",
+        "_run_create_task", "_run_training_task",
         "create_embedding", "create_hypernetwork", "train_embedding", "train_hypernetwork",
         "_prepare_hypernetwork_training", "_restore_hypernetwork_training_devices",
     }

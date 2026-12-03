@@ -71,7 +71,7 @@ def test_controlnet_unit_uses_native_pydantic_v2_validators():
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
          "-W", "error::pydantic.warnings.PydanticDeprecatedSince20", "unit_tests"],
-        cwd=CONTROLNET_ROOT, capture_output=True, text=True, timeout=600,
+        cwd=CONTROLNET_ROOT, capture_output=True, text=True, timeout=600, check=False,
     )
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
@@ -84,11 +84,9 @@ def test_controlnet_legacy_aliases_are_normalized_before_processing(initialize):
     from modules.api import models
 
     tree = ast.parse(API_SOURCE.read_text(encoding="utf-8"))
-    helpers = {"_normalize_controlnet_remote_aliases", "_controlnet_remote_api_keys", "_pop_controlnet_remote_args", "_attach_controlnet_remote_args"}
-    nodes = [node for node in tree.body
-             if isinstance(node, ast.FunctionDef) and node.name in helpers
-             or isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "_CONTROLNET_REMOTE_ALIAS_FIELDS"]
-    assert len(nodes) == len(helpers) + 1
+    helpers = {"_normalize_controlnet_remote_aliases", "_pop_controlnet_remote_args", "_attach_controlnet_remote_args"}
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers]
+    assert len(nodes) == len(helpers)
     api = SimpleNamespace(**_exec_nodes(API_SOURCE, nodes, {"Any": Any, "models": models}))
 
     for suffix in UNIT_SUFFIXES:
