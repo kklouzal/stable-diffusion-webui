@@ -157,11 +157,11 @@ def sgm_spatial_transformer_forward(_, self, x, context=None):
 #   and the vectorized kernel uses one vec_size for every dtype, so the reduction order matches as long as both paths
 #   vectorize; UnetLayerNorm keeps the bf16 operands aligned like the fp32 copies the autocast path makes. 6.7-12.7x
 #   faster including the consumers' casts (autocast's fp32 output is cast once per consuming Linear).
-# - GroupNorm (GroupNorm32, SpatialTransformer.norm): the CUDA GroupNorm kernel takes eps in the input dtype, so eps becomes
-#   bf16(eps) (1e-5 -> 1.0014e-5, 1e-6 -> 9.984e-7): results equal an fp32 run with that eps, rounded once. Not bitwise
-#   versus autocast, but the error against a float64 reference equals the bf16 rounding floor, as on the autocast path
-#   (max/RMS within one rounding, mean/RMS +0.1% at most even with group variances far below eps). 1.8-4.8x faster.
-# CLIP/open_clip and VAE norms are not touched. Set to False to restore the autocast fp32 norms everywhere.
+# - GroupNorm (GroupNorm32, SpatialTransformer.norm): CUDA uses a BF16 epsilon and fp32 statistics.
+#   The Torch 2.14 checks matched fp32 with that rounded epsilon. Torch 2.15 can accumulate BF16
+#   and FP32 inputs in a different order. The CUDA tests check exact native dispatch and the error
+#   bounds against float64. The Torch 2.14 benchmark measured 1.8–4.8x faster with the consumer casts.
+# This switch covers UNet norms. Set it to False to select the autocast path.
 UNET_BF16_NATIVE_NORMS = True
 
 
@@ -273,7 +273,7 @@ class VaeGroupNorm(torch.nn.GroupNorm):
 
     Swapped onto the instances at construction (state_dict keys and isinstance unchanged). Off, or for any other input,
     it runs the class-level GroupNorm.forward exactly as a plain GroupNorm instance does, on the NCHW copy of
-    modules/openclaw_gn_transpose.py when that switch is on (the same tensor ATen's CUDA group_norm copies to itself)."""
+    modules/openclaw_gn_transpose.py when that switch covers the input."""
 
     def forward(self, x):
         if nhwc_group_norm.VAE in nhwc_group_norm.scopes() and nhwc_group_norm.vae_norm_eligible(self, x):
