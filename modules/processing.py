@@ -1174,9 +1174,12 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
                 active_extra_network_data = p._active_extra_network_data
                 if active_extra_network_data is not None:
                     extra_networks.deactivate(p, active_extra_network_data)
-            except BaseException as e:
-                failure = e
-                raise
+            except BaseException as deactivation_failure:
+                if failure is None:
+                    failure = deactivation_failure
+                    raise
+                errors.display(deactivation_failure, "deactivating extra networks after a failed generation")
+                failure.add_note(f"deactivating extra networks after this failure also failed: {type(deactivation_failure).__name__}: {deactivation_failure}")
             finally:
                 p._active_extra_network_data = None
                 try:

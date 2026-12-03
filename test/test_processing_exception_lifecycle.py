@@ -248,7 +248,7 @@ def _processing(events):
     return SimpleNamespace(scripts=_ScriptRunner(events), sd_model=object(), override_settings_restore_afterwards=True, get_token_merging_ratio=lambda: 0.5)
 
 
-@pytest.mark.parametrize(("generation_fails", "deactivation_fails", "primary"), [(True, False, ValueError), (False, True, KeyError), (True, True, KeyError)])
+@pytest.mark.parametrize(("generation_fails", "deactivation_fails", "primary"), [(True, False, ValueError), (False, True, KeyError), (True, True, ValueError)])
 def test_a_failing_restore_is_a_note_on_the_propagating_failure_and_the_script_lifecycle_still_ends(generation_fails, deactivation_fails, primary):
     events = []
     process_images = _process_images_with_failing_restore(events, generation_fails=generation_fails, deactivation_fails=deactivation_fails)
@@ -256,7 +256,12 @@ def test_a_failing_restore_is_a_note_on_the_propagating_failure_and_the_script_l
     with pytest.raises(primary) as raised:
         process_images(_processing(events))
 
-    assert raised.value.__notes__ == ["restoring override settings after this failure also failed: _RestoreFailure: restore failed"]
+    expected_notes = []
+    if generation_fails and deactivation_fails:
+        expected_notes.append("deactivating extra networks after this failure also failed: KeyError: 'deactivation failed'")
+        assert ("reported", "KeyError", "deactivating extra networks after a failed generation") in events
+    expected_notes.append("restoring override settings after this failure also failed: _RestoreFailure: restore failed")
+    assert raised.value.__notes__ == expected_notes
     assert events[-3:] == ["restore-overrides", ("reported", "_RestoreFailure", "restoring override settings after a failed generation"), ("end-generation", "previous-lifecycle")]
     assert "persist" not in events
 
