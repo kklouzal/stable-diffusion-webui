@@ -7,10 +7,9 @@ NCHW on the covered CUDA paths. The folds write each elementwise result in the l
   copies an NCHW input with input.contiguous(channels_last) first; on a channels_last input that is a no-op, so the conv
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
 - add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
-Bitwise contract: the folded op is the same ATen elementwise kernel (silu, add) on the same operands, so every value is
-identical; only the output strides differ, and the consumer would have produced exactly those strides itself. Block
-outputs keep their layouts. The layout policy (--opt-channelslast, the parked NHWC GroupNorm kernels) is unchanged; the
-folds stand aside wherever that NHWC GroupNorm switch's unet (ResBlock) or vae (ResnetBlock) scope is on.
+The folded ops keep the ATen values while writing the consumer's layout. For eligible BF16 tensors on the validated
+GB10 build, a tiled SiLU kernel replaces ATen's strided write with tiled loads and stores, using its exact arithmetic.
+Block outputs keep their layouts. The folds defer to the enabled NHWC GroupNorm scope for each block.
 
 Where: sgm ResBlock._forward (SDXL UNet and the ControlNets built from sgm) and the sgm VAE ResnetBlock.forward, as
 CondFuncs installed by sd_hijack_unet after the NHWC GroupNorm ones (so these run first and defer to them). Only for the
@@ -27,6 +26,11 @@ include it.
 
 from __future__ import annotations
 
+from functools import cache
+import hashlib
+from importlib import metadata
+import os
+
 import sgm.modules.diffusionmodules.model as sgm_vae
 import torch
 import torch.nn.functional as F
@@ -39,6 +43,83 @@ ENABLED = openclaw_env.env_bool(ENV_NAME, True)
 
 _CL = torch.channels_last
 _TORCH_SILU_FORWARD = torch.nn.SiLU.forward
+_SILU_TORCH_BUILD = "2.15.0a0+fd23299d96.nv26.11"
+_SILU_TRITON_BUILD = "3.9.0+git20469696.nv26.11"
+_SILU_LIBDEVICE_DIGEST = "7e46db290976f7d8988b85c8820a135595ede636faa1ca7de63e67f8c775456f"
+_SILU_BLOCK_C = 64
+_SILU_BLOCK_HW = 128
+_SILU_MIN_ELEMENTS = 2 * 320 * 128 * 128  # Smallest measured profitable shape.
+_SILU_MIN_PIXELS = 64 * 64  # Smallest spatial extent exercised by the integrated runs.
+
+
+@cache
+def _silu_device_supported(device_index: int) -> bool:
+    # CUDA device capabilities are stable for the lifetime of the process.
+    return torch.cuda.get_device_capability(device_index) == (12, 1)
+
+
+@cache
+def _silu_kernel_config():
+    """The validated Triton kernel and toolkit, fixed for this process by the runtime image."""
+    try:
+        if metadata.version("triton") != _SILU_TRITON_BUILD:
+            return None
+    except metadata.PackageNotFoundError:
+        return None
+
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
+    libdevice = os.path.join(cuda_home, "nvvm", "libdevice", "libdevice.10.bc")
+    try:
+        with open(libdevice, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != _SILU_LIBDEVICE_DIGEST:
+                return None
+    except OSError:
+        return None
+
+    from modules.openclaw_layout_folds_kernel import nchw_to_channels_last_silu
+
+    return nchw_to_channels_last_silu, (("libdevice", libdevice),)
+
+
+def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
+    """Try the validated CUDA specialization on the layout fold's 4D input."""
+    if (
+        torch.__version__ != _SILU_TORCH_BUILD or torch.version.cuda != "13.5"
+        or type(x) is not torch.Tensor or x.layout != torch.strided or not x.is_cuda or x.dtype != torch.bfloat16
+        or torch.is_grad_enabled() or x.is_neg()
+    ):
+        return None
+
+    elements = x.numel()
+    if elements < _SILU_MIN_ELEMENTS:
+        return None
+    n, c, h, w = x.shape
+    pixels = h * w
+    if pixels < _SILU_MIN_PIXELS or c < 128 or c % _SILU_BLOCK_C or x.stride() != (c * pixels, pixels, w, 1):
+        return None
+    grid = ((pixels + _SILU_BLOCK_HW - 1) // _SILU_BLOCK_HW, c // _SILU_BLOCK_C, n)
+    # Positive dimensions follow from the minimum element count. Keep all grid dimensions in CUDA's range.
+    if grid[0] >= 2**31 or grid[1] > 65535 or grid[2] > 65535 or x.data_ptr() % 16:
+        return None
+    if (x.storage_offset() + elements) * x.element_size() > x.untyped_storage().nbytes():
+        return None
+    # A raw pointer launch bypasses the dispatcher. Leave intercepted ATen calls to PyTorch.
+    if torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode():
+        return None
+    if x.device.index != torch.cuda.current_device() or not _silu_device_supported(x.device.index):
+        return None
+    config = _silu_kernel_config()
+    if config is None:
+        return None
+
+    kernel, extern_libs = config
+    out = torch.empty_like(x, memory_format=_CL)
+    # Both graph paths warm this dispatch on a side stream before recording the same input layout.
+    kernel[grid](
+        x, out, c, pixels, BLOCK_C=_SILU_BLOCK_C, BLOCK_HW=_SILU_BLOCK_HW, num_warps=8,
+        extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
+    )
+    return out
 
 
 def _gn_reads_nchw(x: torch.Tensor) -> bool:
@@ -56,6 +137,9 @@ def silu_for_conv(x: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
         x.dim() == 4 and not x.is_contiguous(memory_format=_CL) and isinstance(conv, torch.nn.Conv2d)
         and nhwc_group_norm.is_nhwc(conv.weight) and not getattr(shared.opts, "lora_functional", False)
     ):
+        tiled = _tiled_silu(x)
+        if tiled is not None:
+            return tiled
         return torch.ops.aten.silu.out(x, out=torch.empty_like(x, memory_format=_CL))
     return F.silu(x)
 

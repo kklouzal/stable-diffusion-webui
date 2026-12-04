@@ -11,6 +11,7 @@ CUDA tests (GPU host): the same blocks at SDXL UNet and VAE production sizes, bi
 Timing and copy-kernel counts: tools/benchmark_layout_folds.py.
 """
 import copy
+from math import prod
 import os
 import subprocess
 import sys
@@ -174,6 +175,18 @@ def test_vae_decoder_end_to_end(cuda_like):
     assert torch.equal(off, on)
 
 
+def test_cpu_silu_layout_fold_never_probes_the_cuda_kernel(default_runtime, monkeypatch):
+    def unexpected_probe():
+        pytest.fail("CPU SiLU must stay in the ATen layout fold")
+
+    monkeypatch.setattr(folds, "_silu_kernel_config", unexpected_probe)
+    x = _input((1, 64, 8, 12), torch.contiguous_format)
+    conv = torch.nn.Conv2d(64, 64, 3).to(BF16).to(memory_format=CL)
+    expected = torch.ops.aten.silu.out(x, out=torch.empty_like(x, memory_format=CL))
+    actual = folds.silu_for_conv(x, conv)
+    assert torch.equal(actual, expected) and actual.stride() == expected.stride()
+
+
 def test_folds_compose_with_the_fast_transpose(cuda_like):
     """With both switches the out GroupNorm already gets NCHW input: only in_layers[0] still needs the transpose."""
     calls = []
@@ -286,6 +299,61 @@ def _cuda(module):
 def _cuda_input(shape, seed=0, memory_format=CL):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     return (torch.randn(shape, generator=generator, device="cuda") * 2 + 0.5).to(BF16).contiguous(memory_format=memory_format)
+
+
+@needs_cuda
+def test_cuda_tiled_silu_matches_aten_bits_through_graph_replay(default_runtime, monkeypatch):
+    if (
+        torch.__version__ != folds._SILU_TORCH_BUILD or torch.version.cuda != "13.5"
+        or torch.cuda.get_device_capability() != (12, 1) or folds._silu_kernel_config() is None
+    ):
+        pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
+
+    # Repeat every BF16 encoding to the measured UNet shape, including signed zeros and nonfinite bit patterns.
+    bit_patterns = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16).view(BF16)
+    shape = (2, 320, 128, 128)
+    x = bit_patterns.repeat(prod(shape) // bit_patterns.numel()).reshape(shape)
+    conv = torch.nn.Conv2d(320, 32, 3, device="cuda", dtype=BF16).to(memory_format=CL)
+    selected = []
+    tiled = folds._tiled_silu
+
+    def track_dispatch(value):
+        result = tiled(value)
+        selected.append(result is not None)
+        return result
+
+    monkeypatch.setattr(folds, "_tiled_silu", track_dispatch)
+
+    def check_against_aten(actual):
+        expected = torch.ops.aten.silu.out(x, out=torch.empty_like(x, memory_format=CL))
+        assert actual.stride() == expected.stride()
+        actual_bits = actual.permute(0, 2, 3, 1).view(torch.int16)
+        expected_bits = expected.permute(0, 2, 3, 1).view(torch.int16)
+        assert torch.equal(actual_bits, expected_bits)
+
+    with torch.inference_mode():
+        assert tiled(x.view(256, 320, 8, 16)) is None
+        current = torch.cuda.current_stream()
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(current)
+        with torch.cuda.stream(warmup):
+            eager = folds.silu_for_conv(x, conv)
+        current.wait_stream(warmup)
+        check_against_aten(eager)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = folds.silu_for_conv(x, conv)
+        graph.replay()
+        check_against_aten(captured)
+        x.copy_(x.flip(-1))
+        graph.replay()
+        check_against_aten(captured)
+
+        # The kernel sees physical storage. PyTorch must handle a virtual negation on that same storage.
+        assert tiled(torch._neg_view(x)) is None
+
+    assert selected == [True, True]
 
 
 @needs_cuda

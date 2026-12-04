@@ -1,0 +1,17 @@
+"""Tiled BF16 SiLU writing dense NCHW input directly to channels-last storage."""
+
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def nchw_to_channels_last_silu(source, target, channels, pixels, BLOCK_C: tl.constexpr, BLOCK_HW: tl.constexpr):
+    base = tl.program_id(2).to(tl.int64) * channels * pixels
+    hw = tl.program_id(0).to(tl.int64) * BLOCK_HW + tl.arange(0, BLOCK_HW)
+    c = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = (c[:, None] < channels) & (hw[None, :] < pixels)
+    value = tl.load(source + base + c[:, None] * pixels + hw[None, :], mask=mask, other=0).to(tl.float32)
+    # ATen widens BF16 and finishes the entire SiLU expression in FP32 before rounding at the store.
+    value = tl.div_rn(value, libdevice.add_rn(1.0, libdevice.exp(-value)))
+    tl.store(target + base + c[:, None] + hw[None, :] * channels, value.to(tl.bfloat16), mask=mask)
