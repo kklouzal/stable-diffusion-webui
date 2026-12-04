@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import torch
 
-from modules import openclaw_env
+from modules import openclaw_env, openclaw_gb10_triton
 from modules.openclaw_nhwc_groupnorm import is_nhwc
 
 ENV_NAME = "OPENCLAW_GN_FAST_TRANSPOSE"
@@ -81,4 +81,13 @@ def for_group_norm(x: torch.Tensor) -> torch.Tensor:
         or -(-x.shape[1] // BLOCK_C) > _MAX_GRID_YZ
     ):
         return x
+    # Preserve the NCHW reduction for these covered layouts. ATen's logical copy observes tensor
+    # overrides, active transforms and lazy sign bits that a Triton pointer cannot represent.
+    if (
+        type(x) is not torch.Tensor or x.is_neg()
+        or openclaw_gb10_triton.torch_dispatch_intercepted()
+        or (x.is_cuda and x.device.index != torch.cuda.current_device())
+        or -(-(x.shape[2] * x.shape[3]) // BLOCK_HW) >= 2**31
+    ):
+        return x.contiguous()
     return transpose(x)

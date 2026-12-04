@@ -36,7 +36,7 @@ import re
 import torch
 import torch.nn.functional as F
 
-from modules import devices, openclaw_env
+from modules import devices, openclaw_env, openclaw_gb10_triton
 from modules.sd_hijack_utils import CondFunc
 
 ENABLED = openclaw_env.env_bool("OPENCLAW_FUSED_GEGLU", True)
@@ -97,23 +97,30 @@ def _launch_options(block: int) -> dict:
 def fusable(h: torch.Tensor) -> bool:
     """Whether fused_geglu reproduces `a * F.gelu(gate)` for proj output `h` bit for bit (and needs no autograd)."""
     return (
-        h.is_cuda
+        type(h) is torch.Tensor
+        and not openclaw_gb10_triton.torch_dispatch_intercepted()
+        and h.is_cuda and h.layout == torch.strided and not h.is_nested and not h.is_neg()
         and h.dtype in _FUSED_DTYPES
         and h.dim() >= 1
         and h.shape[-1] % 2 == 0
         and h.is_contiguous()
         and not (h.requires_grad and torch.is_grad_enabled())
+        and h.device.index == torch.cuda.current_device()
     )
 
 
 def fused_geglu(h: torch.Tensor) -> torch.Tensor:
     """`a, gate = h.chunk(2, dim=-1); return a * F.gelu(gate)` in one kernel; `h` must satisfy fusable()."""
     inner = h.shape[-1] // 2
-    out = torch.empty(h.shape[:-1] + (inner,), dtype=h.dtype, device=h.device)
     rows = h.numel() // h.shape[-1] if h.shape[-1] else 0
+    block = _block_size(inner)
+    column_blocks = -(-inner // block)
+    if rows >= 2**31 or column_blocks > 65535:
+        a, gate = h.chunk(2, dim=-1)
+        return a * F.gelu(gate)
+    out = torch.empty(h.shape[:-1] + (inner,), dtype=h.dtype, device=h.device)
     if rows and inner:
-        block = _block_size(inner)
-        _kernel()[(rows, -(-inner // block))](h, out, inner, BLOCK=block, **_launch_options(block))
+        _kernel()[(rows, column_blocks)](h, out, inner, BLOCK=block, **_launch_options(block))
     return out
 
 

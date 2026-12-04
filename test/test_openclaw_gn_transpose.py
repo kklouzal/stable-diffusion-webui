@@ -252,6 +252,26 @@ _BITS = {BF16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int
 
 
 @needs_cuda
+def test_cuda_lazy_negative_transpose_preserves_logical_values(cuda_switch_on):
+    x = torch._neg_view(_cuda_cl((2, 32, 4, 3), BF16))
+    with torch.inference_mode():
+        actual = gn_transpose.for_group_norm(x)
+        expected = x.contiguous()
+    assert actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@needs_cuda
+def test_cuda_forward_ad_transpose_preserves_tangent(cuda_switch_on):
+    x = _cuda_cl((2, 32, 4, 3), torch.float32, special=False)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(x, x.clone())
+        actual = torch.autograd.forward_ad.unpack_dual(gn_transpose.for_group_norm(dual))
+        assert actual.primal.is_contiguous() and torch.equal(actual.primal, x)
+        assert actual.tangent is not None and torch.equal(actual.tangent, x)
+
+
+@needs_cuda
 @pytest.mark.parametrize("dtype", _CUDA_DTYPES, ids=str)
 @pytest.mark.parametrize("shape", _CUDA_SHAPES, ids=str)
 def test_cuda_transpose_equals_contiguous_bit_for_bit(cuda_switch_on, shape, dtype):

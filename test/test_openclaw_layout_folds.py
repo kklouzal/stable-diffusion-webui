@@ -244,6 +244,30 @@ def test_functional_lora_keeps_the_upstream_conv_inputs(cuda_like):
     assert folds.silu_for_conv(x, block.in_layers[2]).is_contiguous(memory_format=CL)
 
 
+@pytest.mark.parametrize("operation", ["silu", "add"])
+def test_layout_fold_preserves_forward_ad_under_no_grad(cuda_like, operation):
+    x = torch.randn((2, 8, 3, 4))
+    if operation == "add":
+        x = x.contiguous(memory_format=CL)
+    conv = torch.nn.Conv2d(8, 8, 3).to(memory_format=CL)
+    norm = torch.nn.GroupNorm(2, 8)
+    other = torch.randn(2, 8, 1, 1)
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
+        if operation == "silu":
+            result = folds.silu_for_conv(dual, conv)
+            expected = F.silu(dual)
+            assert result.is_contiguous(memory_format=CL)
+        else:
+            result = folds.add_for_group_norm(dual, other, norm)
+            expected = dual + other
+            assert result.is_contiguous()
+        actual = torch.autograd.forward_ad.unpack_dual(result)
+        reference = torch.autograd.forward_ad.unpack_dual(expected)
+        assert torch.equal(actual.primal, reference.primal)
+        assert torch.equal(actual.tangent, reference.tangent)
+
+
 def test_cpu_group_norm_keeps_the_upstream_add(upstream, default_runtime):
     """On CPU ATen's group_norm reads channels_last as it is: the add stays channels_last (the SiLU fold still applies)."""
     upstream.setattr(sd_hijack_unet, "bf16_native_norm_eligible", lambda module, x: x.dtype == BF16 and not torch.is_grad_enabled())

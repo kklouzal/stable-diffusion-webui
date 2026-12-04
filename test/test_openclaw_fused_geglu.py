@@ -127,6 +127,40 @@ def test_fusable_needs_cuda():
     assert not fused.fusable(torch.zeros(2, 8, dtype=BF16))
 
 
+@needs_cuda
+def test_cuda_projection_hook_returning_negative_view_uses_logical_values():
+    module = sgm_attention.GEGLU(4, 2).to("cuda", BF16)
+    storage = torch.tensor([[1, 2, 3, 4]], device="cuda", dtype=BF16)
+    projected = torch._neg_view(storage)
+    handle = module.proj.register_forward_hook(lambda *_: projected)
+    try:
+        with torch.inference_mode():
+            assert torch.equal(module(storage), _eager(projected))
+    finally:
+        handle.remove()
+
+
+@needs_cuda
+def test_cuda_forward_ad_uses_eager_geglu_derivative():
+    h = torch.ones(1, 4, device="cuda", dtype=BF16)
+    module = SimpleNamespace(proj=lambda x: x)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(h, h.clone())
+        actual = torch.autograd.forward_ad.unpack_dual(fused.geglu_forward(None, module, dual))
+        expected = torch.autograd.forward_ad.unpack_dual(_eager(dual))
+        assert torch.equal(actual.primal, expected.primal)
+        assert torch.equal(actual.tangent, expected.tangent)
+
+
+@needs_cuda
+def test_cuda_grid_y_overflow_uses_eager_geglu(monkeypatch):
+    # Force one column per block so the device's grid-y limit is reached with small test storage.
+    monkeypatch.setattr(fused, "_block_size", lambda inner: 1)
+    h = torch.ones((1, 2 * 65536), device="cuda", dtype=BF16)
+    with torch.inference_mode():
+        assert torch.equal(fused.fused_geglu(h), _eager(h))
+
+
 def _compile_ptx(dtype, block, **overrides):
     """The fused kernel's PTX for GB10 (sm_121) with fused_geglu's launch options (and `overrides`), without a GPU."""
     triton = pytest.importorskip("triton")

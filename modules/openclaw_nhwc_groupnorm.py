@@ -53,6 +53,8 @@ from typing import Any
 
 import torch
 
+from modules import openclaw_gb10_triton
+
 UNET = "unet"
 SILU = "silu"
 VAE = "vae"
@@ -209,15 +211,22 @@ def launch_config(n: int, c: int, hw: int) -> dict[str, int]:
     }
 
 
-def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bias: torch.Tensor, eps: float, silu: bool) -> torch.Tensor:
+def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bias: torch.Tensor, eps: float, silu: bool) -> torch.Tensor | None:
     n, c, h, w = x.shape
     hw = h * w
     config = launch_config(n, c, hw)
     block_c, tiles = config["block_c"], config["tiles"]
+    chunks = n * (c // block_c)
+    # stats/apply launch one grid-y entry per chunk. Pixel and per-group statistics indices
+    # use signed 32-bit arithmetic before widening sample offsets. The power-of-two lane
+    # blocks divide 2**31; even the rounded final lane fits. For masked combine lanes,
+    # (2**31 // tile_hw) * channels_per_group is also a multiple of _COMBINE_BLOCK.
+    if chunks > 65535 or hw >= 2**31 or tiles * (c // groups) >= 2**31:
+        _fallback("unsupported_grid")
+        return None
     partial = torch.empty((2, n, tiles, c), device=x.device, dtype=torch.float32)
     stats = torch.empty((n, groups, 2), device=x.device, dtype=torch.float32)
     y = torch.empty_like(x)  # channels_last, like x
-    chunks = n * (c // block_c)
     kernels.channel_stats_kernel[(tiles, chunks)](
         x, partial[0], partial[1], hw, c, tiles,
         TILE_HW=config["tile_hw"], BLOCK_HW=config["stats_block_hw"], BLOCK_C=block_c, num_warps=4,
@@ -245,22 +254,33 @@ def group_norm(module: torch.nn.GroupNorm, x: torch.Tensor, act: str | None = No
         _fallback("kernels_not_loaded")
         return None
     weight, bias = module.weight, module.bias
-    if not _on_cuda(x) or torch.is_grad_enabled() or weight is None or bias is None or x.numel() == 0:
+    if (type(x) is not torch.Tensor or not _on_cuda(x) or torch.is_grad_enabled() or x.is_neg()
+            or openclaw_gb10_triton.torch_dispatch_intercepted() or (x.is_cuda and x.device.index != torch.cuda.current_device())
+            or weight is None or bias is None or x.numel() == 0):
         _fallback("unsupported_call")
         return None
     if not is_nhwc(x):
         _fallback("not_nhwc")
         return None
     channels = x.shape[1]
-    if x.dtype not in _DTYPES or weight.dtype != x.dtype or bias.dtype != x.dtype or channels % _MIN_BLOCK_C:
+    groups = module.num_groups
+    if (x.dtype not in _DTYPES or weight.dtype != x.dtype or bias.dtype != x.dtype or channels % _MIN_BLOCK_C
+            or groups < 1 or groups > 65535 or channels % groups):
         _fallback("unsupported_shape_or_dtype")
         return None
     if not class_chain_ready(module):
         _fallback("groupnorm_forward_chain")
         return None
-    # weight/bias are read after class_chain_ready: the Lora merge may have replaced them (same dtype and shape).
-    y = _launch(kernels, x, module.num_groups, module.weight, module.bias, float(module.eps), act == "silu")
-    _COUNTS["group_norm_silu" if act else "group_norm"] += 1
+    # LoRA preparation may replace a parameter. The CUDA kernels index these final tensors at unit stride.
+    weight, bias = module.weight, module.bias
+    if any(type(t) not in (torch.Tensor, torch.nn.Parameter) or t.device != x.device or t.dtype != x.dtype
+           or t.layout != torch.strided or t.shape != (channels,) or not t.is_contiguous() or t.is_neg()
+           for t in (weight, bias)):
+        _fallback("unsupported_affine")
+        return None
+    y = _launch(kernels, x, groups, weight, bias, float(module.eps), act == "silu")
+    if y is not None:
+        _COUNTS["group_norm_silu" if act else "group_norm"] += 1
     return y
 
 

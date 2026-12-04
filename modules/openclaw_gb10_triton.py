@@ -13,6 +13,12 @@ _TRITON_BUILD = "3.9.0+git20469696.nv26.11"
 _LIBDEVICE_DIGEST = "7e46db290976f7d8988b85c8820a135595ede636faa1ca7de63e67f8c775456f"
 
 
+def torch_dispatch_intercepted():
+    """Raw kernels bypass active Torch overrides and transformations, including forward AD under no_grad."""
+    return (torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+            or torch._C._are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0)
+
+
 def torch_build_supported():
     return torch.__version__ == _TORCH_BUILD and torch.version.cuda == "13.5"
 

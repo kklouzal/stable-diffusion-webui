@@ -79,8 +79,7 @@ def controlnet_decoder_join(left, skip, residual):
     if (
         not ENABLED or type(residual) is not torch.Tensor
         or not openclaw_gb10_triton.torch_build_supported() or torch.is_grad_enabled()
-        or torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
-        or torch._C._are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0
+        or openclaw_gb10_triton.torch_dispatch_intercepted()
         or any(type(t) is not torch.Tensor or t.ndim != 4 or t.layout != torch.strided
                or t.dtype != torch.bfloat16 or t.is_neg() for t in (left, skip, residual))
     ):
@@ -137,9 +136,6 @@ def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
         return None
     if (x.storage_offset() + elements) * x.element_size() > x.untyped_storage().nbytes():
         return None
-    # A raw pointer launch bypasses the dispatcher. Leave intercepted ATen calls to PyTorch.
-    if torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode():
-        return None
     if x.device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(x.device.index):
         return None
     config = _layout_fold_kernels()
@@ -160,8 +156,6 @@ def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor) -> torch.Tensor 
     """Try a CUDA BF16 timestep add using the stock fold's dense NCHW destination."""
     if (
         not openclaw_gb10_triton.torch_build_supported() or type(h) is not torch.Tensor or type(other) is not torch.Tensor
-        or torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
-        or torch._C._are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0
         or torch.is_grad_enabled() or h.ndim != 4 or h.numel() < _ADD_MIN_ELEMENTS
         or not h.is_cuda or other.device != h.device or h.dtype != torch.bfloat16 or other.dtype != torch.bfloat16
         or h.layout != torch.strided or other.layout != torch.strided or h.is_neg() or other.is_neg()
@@ -215,6 +209,8 @@ def silu_for_conv(x: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
         x.dim() == 4 and not x.is_contiguous(memory_format=_CL) and isinstance(conv, torch.nn.Conv2d)
         and nhwc_group_norm.is_nhwc(conv.weight) and not getattr(shared.opts, "lora_functional", False)
     ):
+        if openclaw_gb10_triton.torch_dispatch_intercepted():
+            return F.silu(x).contiguous(memory_format=_CL)
         tiled = _tiled_silu(x)
         if tiled is not None:
             return tiled
@@ -229,6 +225,8 @@ def add_for_group_norm(h: torch.Tensor, other: torch.Tensor, norm: torch.nn.Modu
         and nhwc_group_norm.is_nhwc(h)
         and _gn_reads_nchw(h)
     ):
+        if openclaw_gb10_triton.torch_dispatch_intercepted():
+            return (h + other).contiguous()
         tiled = _tiled_group_norm_add(h, other)
         if tiled is not None:
             return tiled

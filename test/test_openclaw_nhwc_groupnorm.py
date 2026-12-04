@@ -234,6 +234,30 @@ def test_group_norm_declines_unsupported_calls(kernel):
     assert len(kernel) == 1
 
 
+@pytest.mark.parametrize("shape", [(65536, 32, 1, 2), (1, 32, 1, 2**31), (1, 32768, 1, 2**30)])
+def test_group_norm_declines_out_of_range_grid_or_padded_lane_before_allocation(shape):
+    x = torch.empty(shape, dtype=BF16, device="meta", memory_format=CL)
+    affine = torch.empty((shape[1],), dtype=BF16, device="meta")
+    assert nhwc._launch(None, x, 8, affine, affine, 1e-5, False) is None
+
+
+@pytest.mark.parametrize("representation", ["negative_input", "strided_weight", "negative_bias"])
+def test_group_norm_keeps_logical_inputs_and_affine_parameters(kernel, representation):
+    nhwc.set_scopes("all")
+    norm = _bf16_cl(torch.nn.GroupNorm(8, 64))
+    x = _input((2, 64, 8, 12))
+    if representation == "negative_input":
+        x = torch._neg_view(x)
+    elif representation == "strided_weight":
+        norm.weight = torch.nn.Parameter(torch.arange(128, dtype=BF16)[::2])
+    else:
+        norm.bias = torch.nn.Parameter(torch._neg_view(norm.bias.detach()))
+    with torch.no_grad():
+        assert nhwc.group_norm(norm, x) is None
+        assert torch.equal(norm(x), F.group_norm(x, 8, norm.weight, norm.bias, norm.eps))
+    assert kernel == []
+
+
 def test_hooks_or_instance_forward_overrides_keep_the_module_calls(kernel):
     block = _resblock()
     x, emb = _input((2, 64, 8, 12)), _input((2, 128), torch.contiguous_format, 1)
@@ -509,6 +533,17 @@ _CUDA_SHAPES = [
 
 def _cuda_norm(channels, eps):
     return randomize(torch.nn.GroupNorm(32, channels, eps=eps)).to("cuda", BF16)
+
+
+@needs_cuda
+def test_cuda_vae_norm_reads_noncontiguous_affine_values(kernels_on):
+    norm = sd_hijack_unet.VaeGroupNorm(8, 64, device="cuda", dtype=BF16)
+    with torch.no_grad():
+        norm.weight.zero_()
+        norm.bias = torch.nn.Parameter(torch.arange(128, device="cuda", dtype=BF16)[::2])
+        x = torch.ones((2, 64, 3, 4), device="cuda", dtype=BF16).contiguous(memory_format=CL)
+        actual = norm(x)
+        assert torch.equal(actual, norm.bias[None, :, None, None].expand_as(x))
 
 
 @needs_cuda
