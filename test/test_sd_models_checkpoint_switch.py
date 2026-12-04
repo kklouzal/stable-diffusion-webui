@@ -7,7 +7,9 @@ resident on the GPU, which is the case the in-place path exists for.
 """
 
 import contextlib
+import json
 import os
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -607,3 +609,86 @@ def test_checkpoint_replacement_during_read_does_not_certify_old_weights(monkeyp
     with pytest.raises(RuntimeError, match="Checkpoint source changed while reading weights"):
         sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
     assert model.checkpoint_file_key == first_key
+
+
+
+def _edit_mapped_fp32_tensor(path, name, value):
+    """Write into the existing inode so already mapped tensors see the edit."""
+    with path.open("r+b") as source:
+        header_size = int.from_bytes(source.read(8), "little")
+        entry = json.loads(source.read(header_size))[name]
+        assert entry["dtype"] == "F32"
+        start, end = entry["data_offsets"]
+        source.seek(8 + header_size + start)
+        source.write(struct.pack("<f", value) * ((end - start) // 4))
+
+
+def test_meta_load_rejects_a_checkpoint_edited_between_parameter_copies(monkeypatch, tmp_path):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=False)
+    monkeypatch.setattr(sd_models, "checkpoints_loaded", sd_models.collections.OrderedDict())
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    monkeypatch.setitem(shared.opts.data, "sd_checkpoint_cache", 1)
+    monkeypatch.setitem(shared.opts.data, "disable_mmap_load_safetensors", False)
+    info, weights = _checkpoint("checkpoint", 2)
+    path = tmp_path / info.filename
+    save_file(weights, path)
+    info.filename = str(path)
+    parsed = sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
+    with sd_models.sd_disable_initialization.InitializeOnMeta():
+        model = TinySD()
+
+    def change_after_first_copy(_module, _incompatible_keys):
+        _edit_mapped_fp32_tensor(path, "model.diffusion_model.2.weight", 7.0)
+
+    model.model.diffusion_model[0].register_load_state_dict_post_hook(change_after_first_copy)
+    with sd_models.sd_disable_initialization.LoadStateDictOnMeta(parsed, device=torch.device("cpu")):
+        with pytest.raises(RuntimeError, match="Checkpoint source changed while applying weights"):
+            sd_models.load_model_weights(model, info, parsed, sd_models.Timer())
+
+    assert torch.equal(model.model.diffusion_model[0].weight, weights["model.diffusion_model.0.weight"])
+    second = model.model.diffusion_model[2].weight
+    assert torch.equal(second, torch.full_like(second, 7.0))
+    assert model.checkpoint_file_key is None
+    assert not hasattr(model, "checkpoint_load_token")
+    assert not sd_models.checkpoints_loaded
+    assert shared.opts.sd_checkpoint_hash is None
+    assert "load_vae" not in recorder.events
+    assert "publish_checkpoint_commit" not in recorder.events
+
+
+def test_cached_checkpoint_edit_in_after_load_hook_rolls_back_reload(monkeypatch, tmp_path):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True)
+    monkeypatch.setattr(sd_models, "checkpoints_loaded", sd_models.collections.OrderedDict())
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    monkeypatch.setitem(shared.opts.data, "sd_checkpoint_cache", 2)
+    monkeypatch.setitem(shared.opts.data, "disable_mmap_load_safetensors", False)
+    alternate_info, alternate_weights = _checkpoint("alternate", 2)
+    path = tmp_path / alternate_info.filename
+    save_file(alternate_weights, path)
+    alternate_info.filename = str(path)
+    alternate = sd_models.get_checkpoint_state_dict(alternate_info, sd_models.Timer())
+    sd_models.load_model_weights(TinySD(), alternate_info, alternate, sd_models.Timer())
+    alternate_cache_key = (*alternate.source_file_key, alternate_info.sha256)
+    assert alternate_cache_key in sd_models.checkpoints_loaded
+    model, base_info = _loaded_model(tmp_path)
+    base_key = model.checkpoint_file_key
+    base = {key: tensor.clone() for key, tensor in model.state_dict().items()}
+
+    def change_after_load(state_dict):
+        if state_dict.source_file_key == alternate.source_file_key:
+            _edit_mapped_fp32_tensor(path, "model.diffusion_model.2.weight", 7.0)
+
+    model.after_load_weights = change_after_load
+    recorder.events.clear()
+    with pytest.raises(RuntimeError, match="Checkpoint source changed while applying weights"):
+        sd_models.reload_model_weights(model, alternate_info)
+
+    assert sd_models.model_data.sd_model is model
+    assert model.sd_checkpoint_info is base_info
+    assert model.checkpoint_file_key == base_key
+    assert shared.opts.sd_checkpoint_hash == base_info.sha256
+    for key, tensor in model.state_dict().items():
+        assert torch.equal(tensor, base[key]), key
+    assert alternate_cache_key not in sd_models.checkpoints_loaded
+    assert list(sd_models.checkpoints_loaded) == [(*base_key, base_info.sha256)]
+    assert "publish_checkpoint_commit" not in recorder.events

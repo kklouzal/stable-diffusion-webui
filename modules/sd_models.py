@@ -688,9 +688,6 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
         # prevent model to load state dict in fp8
         model.half()
 
-    if not SkipWritingToConfig.skip:
-        shared.opts.data["sd_model_checkpoint"] = checkpoint_info.title
-
     set_model_type(model, state_dict)
     set_model_fields(model)
     if 'ztsnr' in state_dict:
@@ -708,14 +705,12 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
 
     torchao_quant_enabled = torchao_weight_quant_requested(model)
     source_parameters = set(state_dict) if torchao_quant_enabled and source_file_key is not None else ()
-    if shared.opts.sd_checkpoint_cache > 0 and not torchao_quant_enabled and source_file_key is not None:
-        # cache newly loaded non-TorchAO-quantized model. MXFP8/NVFP4 reloads
-        # need a pristine state_dict because LoadStateDictOnMeta intentionally
-        # mutates its input and stale/meta cache entries can later fail with
-        # "Cannot copy out of meta tensor; no data!".
-        cache_key = _state_dict_cache_key(checkpoint_info, source_file_key)
-        cache.drop_stale_file_entries(checkpoints_loaded, cache_key)
-        checkpoints_loaded[cache_key] = state_dict.copy()
+    cache_key = _state_dict_cache_key(checkpoint_info, source_file_key) if source_file_key is not None else None
+    cache_candidate = None
+    if shared.opts.sd_checkpoint_cache > 0 and not torchao_quant_enabled and cache_key is not None:
+        # LoadStateDictOnMeta consumes its dictionary. Keep a separate mapping for the cache,
+        # which is published only after the load has succeeded.
+        cache_candidate = state_dict.copy()
     elif torchao_quant_enabled:
         # TorchAO quantized paths must never retain checkpoint state-dict cache
         # entries: the optimized/meta loading path can mutate cached tensors
@@ -739,6 +734,12 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
 
     if hasattr(model, "after_load_weights"):
         model.after_load_weights(state_dict)
+
+    # CPU Safetensors mappings can change during parameter copies or their hooks.
+    # Validate after the last source-tensor read, before any cache or checkpoint commit.
+    if source_file_key is not None and cache.file_cache_key(checkpoint_info.filename) != source_file_key:
+        checkpoints_loaded.pop(cache_key, None)
+        raise RuntimeError(f"Checkpoint source changed while applying weights: {checkpoint_info.filename}")
 
     del state_dict
 
@@ -837,10 +838,8 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     model.first_stage_model.to(devices.dtype_vae)
     timer.record("apply dtype to VAE")
 
-    # clean up cache if limit is reached
-    while len(checkpoints_loaded) > shared.opts.sd_checkpoint_cache:
-        checkpoints_loaded.popitem(last=False)
-
+    if not SkipWritingToConfig.skip:
+        shared.opts.data["sd_model_checkpoint"] = checkpoint_info.title
     model.sd_model_hash = sd_model_hash
     model.sd_model_checkpoint = checkpoint_info.filename
     model.sd_checkpoint_info = checkpoint_info
@@ -854,6 +853,13 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     sd_vae.clear_loaded_vae()
     sd_vae.load_vae(model, vae_file, vae_source)
     timer.record("load VAE")
+
+    if cache_candidate is not None:
+        cache.drop_stale_file_entries(checkpoints_loaded, cache_key)
+        checkpoints_loaded[cache_key] = cache_candidate
+    while len(checkpoints_loaded) > shared.opts.sd_checkpoint_cache:
+        checkpoints_loaded.popitem(last=False)
+
     model.checkpoint_file_key = source_file_key
     model.checkpoint_load_token = object()
 
