@@ -25,9 +25,11 @@ from typing import Union
 from modules import cache, shared, devices, sd_models, errors, scripts, sd_hijack, torchao_model_cache, torchao_weight_quant, openclaw_cuda_graphs, openclaw_cache_epochs
 import modules.textual_inversion.textual_inversion as textual_inversion
 import modules.models.sd3.mmdit
+import open_clip.model
+import sgm.modules.encoders.modules
 
 
-LORA_SOURCE_SCHEMA_REVISION = "lora-source-v3"
+LORA_SOURCE_SCHEMA_REVISION = "lora-source-v4"
 LORA_APPLIED_IMPLEMENTATION_REVISION = "lora-applied-v4"
 _network_application_lock = threading.RLock()
 _lora_steady_state_lock = threading.Lock()
@@ -159,8 +161,41 @@ def convert_diffusers_name_to_compvis(key, is_sd2, layer_mapping):
     return key
 
 
+def _reset_openclip_projection_before_load(clip, *_args):
+    projection = clip.network_lora_clip_g_projection
+    if getattr(projection, "network_current_names", ()):
+        # Partial checkpoint loads can omit the raw projection. Restore the base before resetting its backup.
+        if projection.network_weights_backup is None:
+            raise RuntimeError("Missing base backup for the applied SDXL CLIP-G text projection")
+        network_restore_weights_from_backup(projection)
+    network_reset_cached_weight(projection)
+    sd_model = sd_models.model_data.sd_model
+    if getattr(sd_model, "network_lora_clip_g_projection", None) is projection:
+        sd_model.network_lora_model_token = None
+
+
+def _sdxl_clip_g_text_projection(embedder):
+    if (
+        type(embedder) is not sd_hijack.sd_hijack_open_clip.FrozenOpenCLIPEmbedder2WithCustomWords
+        or type(embedder.wrapped) is not sgm.modules.encoders.modules.FrozenOpenCLIPEmbedder2
+        or embedder.wrapped.legacy
+    ):
+        return None
+    clip = embedder.wrapped.model
+    if type(clip) is not open_clip.model.CLIP or type(clip.text_projection) is not torch.nn.Parameter or clip.text_projection.ndim != 2:
+        return None
+
+    projection = getattr(clip, "network_lora_clip_g_projection", None)
+    if projection is None:
+        projection = network.OpenCLIPTextProjection(clip)
+        clip.network_lora_clip_g_projection = projection
+        clip.register_load_state_dict_pre_hook(_reset_openclip_projection_before_load)
+    return projection
+
+
 def assign_network_names_to_compvis_modules(sd_model):
     network_layer_mapping = {}
+    clip_g_projection = None
 
     if shared.sd_model.is_sdxl:
         for i, embedder in enumerate(shared.sd_model.conditioner.embedders):
@@ -171,6 +206,9 @@ def assign_network_names_to_compvis_modules(sd_model):
                 network_name = f'{i}_{name.replace(".", "_")}'
                 network_layer_mapping[network_name] = module
                 module.network_layer_name = network_name
+
+            if i == 1:
+                clip_g_projection = _sdxl_clip_g_text_projection(embedder)
     else:
         cond_stage_model = getattr(shared.sd_model.cond_stage_model, 'wrapped', shared.sd_model.cond_stage_model)
 
@@ -186,8 +224,10 @@ def assign_network_names_to_compvis_modules(sd_model):
 
     previous = getattr(sd_model, "network_layer_mapping", None)
     layers_replaced = previous is None or previous.keys() != network_layer_mapping.keys() or any(previous[name] is not layer for name, layer in network_layer_mapping.items())
+    projection_replaced = getattr(sd_model, "network_lora_clip_g_projection", None) is not clip_g_projection
     sd_model.network_layer_mapping = network_layer_mapping
-    _adopt_model(sd_model, layers_replaced)
+    sd_model.network_lora_clip_g_projection = clip_g_projection
+    _adopt_model(sd_model, layers_replaced or projection_replaced)
 
 
 def _adopt_model(sd_model, layers_replaced=False):
@@ -410,12 +450,16 @@ def current_text_encoder_state_identity():
 
 
 def _apply_loaded_state_to_model():
+    model = getattr(shared, "sd_model", None)
+    projection = getattr(model, "network_lora_clip_g_projection", None)
+    if projection is not None:
+        # Raw pooling reads the Parameter directly, like a packed attention projection.
+        # It follows the merged-weight lifetime even when ordinary LoRA forwards are functional.
+        network_apply_weights(projection)
     if _application_mode() == "functional":
         return
-    model = getattr(shared, "sd_model", None)
-    mapping = getattr(model, "network_layer_mapping", {})
     seen = set()
-    for layer in mapping.values():
+    for layer in getattr(model, "network_layer_mapping", {}).values():
         marker = id(layer)
         if marker in seen:
             continue
@@ -621,6 +665,7 @@ def load_network(name, network_on_disk):
 
     keys_failed_to_match = {}
     layer_mapping = shared.sd_model.network_layer_mapping
+    clip_g_projection = getattr(shared.sd_model, "network_lora_clip_g_projection", None)
     is_sd2 = 'model_transformer_resblocks' in layer_mapping
     if hasattr(shared.sd_model, 'diffusers_weight_map'):
         diffusers_weight_map = shared.sd_model.diffusers_weight_map
@@ -658,10 +703,15 @@ def load_network(name, network_on_disk):
 
         if diffusers_weight_map:
             key = diffusers_weight_map.get(key_network_without_network_parts, key_network_without_network_parts)
+        elif clip_g_projection is not None and key_network_without_network_parts == "lora_te2_text_projection":
+            key = network.SDXL_CLIP_G_TEXT_PROJECTION
         else:
             key = convert_diffusers_name_to_compvis(key_network_without_network_parts, is_sd2, layer_mapping)
 
-        key, sd_module = network_layer_for_key(layer_mapping, key)
+        if clip_g_projection is not None and key == network.SDXL_CLIP_G_TEXT_PROJECTION:
+            sd_module = clip_g_projection
+        else:
+            key, sd_module = network_layer_for_key(layer_mapping, key)
 
         if sd_module is None:
             m = re_x_proj.match(key)
@@ -727,6 +777,21 @@ def load_network(name, network_on_disk):
         logging.info("LoRA %s: retained complete legacy UNet groups for %d overlapping targets", name, legacy_target_count)
 
     for key, weights in matched_networks.items():
+        if isinstance(weights.sd_module, network.OpenCLIPTextProjection):
+            factors = {"lora_up.weight", "lora_down.weight"}
+            if not factors <= weights.w.keys() <= factors | {"alpha", "scale"}:
+                raise ValueError(f"LoRA {name}: SDXL CLIP-G text projection requires standard up/down factors without bias")
+            up, down = weights.w["lora_up.weight"], weights.w["lora_down.weight"]
+            out_dim, in_dim = weights.sd_module.weight.shape
+            if (
+                up.ndim != 2 or down.ndim != 2 or not up.is_floating_point() or not down.is_floating_point()
+                or up.shape[0] != out_dim or down.shape[1] != in_dim or up.shape[1] != down.shape[0] or down.shape[0] == 0
+            ):
+                raise ValueError(
+                    f"LoRA {name}: SDXL CLIP-G text projection factors must compose to [{out_dim}, {in_dim}], "
+                    f"got up {tuple(up.shape)}, down {tuple(down.shape)}"
+                )
+
         net_module = None
         for nettype in module_types:
             net_module = nettype.create_module(net, weights)

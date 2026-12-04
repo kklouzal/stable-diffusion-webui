@@ -1,6 +1,7 @@
 from __future__ import annotations
 import math
 import os
+import weakref
 from collections import namedtuple
 
 import torch
@@ -70,10 +71,44 @@ class NetworkOnDisk:
             return self.alias
 
 
+SDXL_CLIP_G_TEXT_PROJECTION = "1_model_text_projection_parameter"
+
+
+class OpenCLIPTextProjection:
+    """A linear-style view of the raw right-multiplied OpenCLIP parameter."""
+
+    network_layer_name = SDXL_CLIP_G_TEXT_PROJECTION
+    bias = None
+
+    def __init__(self, clip):
+        self._clip_ref = weakref.ref(clip)
+
+    @property
+    def clip(self):
+        clip = self._clip_ref()
+        if clip is None:
+            raise RuntimeError("SDXL CLIP-G text projection owner was released")
+        return clip
+
+    @property
+    def network_weights_backup(self):
+        return getattr(self.clip, "network_weights_backup", None)
+
+    @network_weights_backup.setter
+    def network_weights_backup(self, value):
+        # Model teardown already releases backups on registered modules.
+        self.clip.network_weights_backup = value
+
+    @property
+    def weight(self):
+        # Standard LoRA factors are [out, rank] and [rank, in]. Pooling multiplies by [in, out].
+        return self.clip.text_projection.T
+
+
 def is_text_encoder_key(sd_key):
     """Whether a layer key (NetworkModule.sd_key) names a text encoder layer: the layers that use te_multiplier. The
     U-Net's keys start with diffusion_model_, so their transformer blocks are past the first 20 characters."""
-    return 'transformer' in sd_key[:20]
+    return sd_key == SDXL_CLIP_G_TEXT_PROJECTION or 'transformer' in sd_key[:20]
 
 
 class Network:  # LoraModule
