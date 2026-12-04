@@ -20,52 +20,52 @@ def cfg_conditioning(p, cond, uncond):
     return {"c_concat": [image_conditioning], "c_crossattn": [torch.cat([uncond, cond])]}
 
 
-def find_noise_for_image(p, cond, uncond, cfg_scale, steps):
+def _invert_noise(p, cond, uncond, cfg_scale, steps, *, sigma_adjustment):
     x = p.init_latent
-
-    s_in = x.new_ones([x.shape[0]])
-    if shared.sd_model.parameterization == "v":
-        dnw = K.external.CompVisVDenoiser(shared.sd_model)
-        skip = 1
-    else:
-        dnw = K.external.CompVisDenoiser(shared.sd_model)
-        skip = 0
+    model = shared.sd_model
+    dnw = K.external.CompVisVDenoiser(model) if model.parameterization == "v" else K.external.CompVisDenoiser(model)
     sigmas = dnw.get_sigmas(steps).flip(0)
-
+    s_in = x.new_ones([x.shape[0]])
     shared.state.sampling_steps = steps
 
     for i in trange(1, len(sigmas)):
         shared.state.sampling_step += 1
-
         x_in = torch.cat([x] * 2)
-        sigma_in = torch.cat([sigmas[i] * s_in] * 2)
+        sigma = sigmas[i - 1] if sigma_adjustment else sigmas[i]
+        sigma_in = torch.cat([sigma * s_in] * 2)
         cond_in = cfg_conditioning(p, cond, uncond)
 
-        c_out, c_in = [K.utils.append_dims(k, x_in.ndim) for k in dnw.get_scalings(sigma_in)[skip:]]
-        t = dnw.sigma_to_t(sigma_in)
+        if sigma_adjustment and i == 1:
+            # The adjusted inversion evaluates the first model timestep at positive sigma,
+            # with input and output scaling from sigma zero for both eps and v prediction.
+            t = dnw.sigma_to_t(torch.cat([sigmas[i] * s_in] * 2))
+            c_out, c_in = (K.utils.append_dims(v, x_in.ndim) for v in dnw.get_scalings(sigma_in)[-2:])
+            denoised_batch = x_in + model.apply_model(x_in * c_in, t, cond=cond_in) * c_out
+            divisor = 2 * sigmas[i]
+        else:
+            denoised_batch = dnw(x_in, sigma_in, cond=cond_in)
+            divisor = sigma
 
-        eps = shared.sd_model.apply_model(x_in * c_in, t, cond=cond_in)
-        denoised_uncond, denoised_cond = (x_in + eps * c_out).chunk(2)
-
+        denoised_uncond, denoised_cond = denoised_batch.chunk(2)
         denoised = denoised_uncond + (denoised_cond - denoised_uncond) * cfg_scale
-
-        d = (x - denoised) / sigmas[i]
-        dt = sigmas[i] - sigmas[i - 1]
-
-        x = x + d * dt
-
+        x = x + (x - denoised) / divisor * (sigmas[i] - sigmas[i - 1])
         sd_samplers_common.store_latent(x)
-
-        # This shouldn't be necessary, but solved some VRAM issues
-        del x_in, sigma_in, cond_in, c_out, c_in, t,
-        del eps, denoised_uncond, denoised_cond, denoised, d, dt
+        del x_in, sigma_in, cond_in, denoised_batch, denoised_uncond, denoised_cond, denoised
 
     shared.state.nextjob()
+    if sigma_adjustment:
+        return x / sigmas[-1], sigmas[-1]
+    scale = x.std(dim=tuple(range(1, x.ndim)), keepdim=True)
+    if not torch.all(torch.isfinite(scale) & (scale > 0)):
+        raise ValueError("Image noise inversion requires a finite, nonzero standard deviation for each image")
+    return x / scale, sigmas[-1]
 
-    return x / x.std()
+
+def find_noise_for_image(p, cond, uncond, cfg_scale, steps):
+    return _invert_noise(p, cond, uncond, cfg_scale, steps, sigma_adjustment=False)[0]
 
 
-Cached = namedtuple("Cached", ["owners", "key", "input_bytes", "noise"])
+Cached = namedtuple("Cached", ["owners", "key", "input_bytes", "inversion"])
 
 
 def inversion_cache_inputs(p, model, cond, uncond):
@@ -117,55 +117,7 @@ def inversion_cache_inputs(p, model, cond, uncond):
 
 # Based on changes suggested by briansemrau in https://github.com/AUTOMATIC1111/stable-diffusion-webui/issues/736
 def find_noise_for_image_sigma_adjustment(p, cond, uncond, cfg_scale, steps):
-    x = p.init_latent
-
-    s_in = x.new_ones([x.shape[0]])
-    if shared.sd_model.parameterization == "v":
-        dnw = K.external.CompVisVDenoiser(shared.sd_model)
-        skip = 1
-    else:
-        dnw = K.external.CompVisDenoiser(shared.sd_model)
-        skip = 0
-    sigmas = dnw.get_sigmas(steps).flip(0)
-
-    shared.state.sampling_steps = steps
-
-    for i in trange(1, len(sigmas)):
-        shared.state.sampling_step += 1
-
-        x_in = torch.cat([x] * 2)
-        sigma_in = torch.cat([sigmas[i - 1] * s_in] * 2)
-        cond_in = cfg_conditioning(p, cond, uncond)
-
-        c_out, c_in = [K.utils.append_dims(k, x_in.ndim) for k in dnw.get_scalings(sigma_in)[skip:]]
-
-        if i == 1:
-            t = dnw.sigma_to_t(torch.cat([sigmas[i] * s_in] * 2))
-        else:
-            t = dnw.sigma_to_t(sigma_in)
-
-        eps = shared.sd_model.apply_model(x_in * c_in, t, cond=cond_in)
-        denoised_uncond, denoised_cond = (x_in + eps * c_out).chunk(2)
-
-        denoised = denoised_uncond + (denoised_cond - denoised_uncond) * cfg_scale
-
-        if i == 1:
-            d = (x - denoised) / (2 * sigmas[i])
-        else:
-            d = (x - denoised) / sigmas[i - 1]
-
-        dt = sigmas[i] - sigmas[i - 1]
-        x = x + d * dt
-
-        sd_samplers_common.store_latent(x)
-
-        # This shouldn't be necessary, but solved some VRAM issues
-        del x_in, sigma_in, cond_in, c_out, c_in, t,
-        del eps, denoised_uncond, denoised_cond, denoised, d, dt
-
-    shared.state.nextjob()
-
-    return x / sigmas[-1]
+    return _invert_noise(p, cond, uncond, cfg_scale, steps, sigma_adjustment=True)[0]
 
 
 class Script(scripts.Script):
@@ -242,30 +194,26 @@ class Script(scripts.Script):
                 and noise_cache.key == cache_inputs[1]
                 and all(torch.equal(current, previous) for current, previous in zip(cache_inputs[2], noise_cache.input_bytes, strict=True))
             ):
-                rec_noise = noise_cache.noise
+                inversion = noise_cache.inversion
             else:
                 noise_cache = None
                 shared.state.job_count += 1
-                if sigma_adjustment:
-                    rec_noise = find_noise_for_image_sigma_adjustment(p, cond, uncond, cfg, st)
-                else:
-                    rec_noise = find_noise_for_image(p, cond, uncond, cfg, st)
+                inversion = _invert_noise(p, cond, uncond, cfg, st, sigma_adjustment=sigma_adjustment)
                 if cache_inputs is not None:
                     owners, key, input_bytes = cache_inputs
-                    noise_cache = Cached(owners, key, tuple(t.clone() for t in input_bytes), rec_noise)
+                    noise_cache = Cached(owners, key, tuple(t.clone() for t in input_bytes), inversion)
 
-            rand_noise = processing.create_random_tensors(p.init_latent.shape[1:], seeds=seeds, subseeds=subseeds, subseed_strength=p.subseed_strength, seed_resize_from_h=p.seed_resize_from_h, seed_resize_from_w=p.seed_resize_from_w, p=p)
+            rec_noise, inversion_sigma = inversion
+            rand_noise = p.rng.next()
 
             combined_noise = ((1 - randomness) * rec_noise + randomness * rand_noise) / ((randomness**2 + (1-randomness)**2) ** 0.5)
 
             if sampler is None:
                 sampler = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
 
-            sigmas = sampler.model_wrap.get_sigmas(p.steps)
-
-            noise_dt = combined_noise - (p.init_latent / sigmas[0])
-
-            p.seed = p.seed + 1
+            # Express recovered noise relative to the full inversion. A weaker forward
+            # noising level retains the corresponding fraction of the original latent.
+            noise_dt = combined_noise - (p.init_latent / inversion_sigma)
 
             return sampler.sample_img2img(p, p.init_latent, noise_dt, conditioning, unconditional_conditioning, image_conditioning=p.image_conditioning)
 

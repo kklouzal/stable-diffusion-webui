@@ -155,26 +155,6 @@ def store_latent(decoded):
             shared.state.assign_current_image(sample_to_image(decoded))
 
 
-def is_sampler_using_eta_noise_seed_delta(p):
-    """returns whether sampler from config will use eta noise seed delta for image creation"""
-
-    from modules import sd_samplers
-    sampler_config = sd_samplers.find_sampler_config(p.sampler_name)
-
-    eta = p.eta
-
-    if eta is None and p.sampler is not None:
-        eta = p.sampler.eta
-
-    if eta is None and sampler_config is not None:
-        eta = 0 if sampler_config.options.get("default_eta_is_0", False) else 1.0
-
-    if eta == 0:
-        return False
-
-    return sampler_config.options.get("uses_ensd", False)
-
-
 class InterruptedException(BaseException):
     pass
 

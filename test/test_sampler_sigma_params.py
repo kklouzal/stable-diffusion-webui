@@ -25,6 +25,8 @@ DEFAULTS = dict(s_churn=0.0, s_tmin=0.0, s_tmax=0.0, s_noise=1.0)
 
 @pytest.fixture
 def make_sampler(monkeypatch):
+    # initialize() installs the request RNG in k-diffusion. Restore it when this stand-in request ends.
+    monkeypatch.setattr(sd_samplers_common.k_diffusion.sampling, "torch", torch)
     model_data = sd_models.SdModelData()
     model_data.sd_model = SimpleNamespace(model=SimpleNamespace(conditioning_key="crossattn"), alphas_cumprod=torch.ones(1), create_denoiser=lambda: SimpleNamespace())
     model_data.was_loaded_at_least_once = True
@@ -129,3 +131,20 @@ def test_sampler_exposes_failure_and_only_returns_partial_latent_on_interruption
             sampler.launch_sampling(3, stop)
     else:
         assert sampler.launch_sampling(3, stop) is partial
+
+
+@pytest.mark.parametrize(("delta", "paste_delta"), [(31337, 0), (0, 31337)])
+def test_infotext_recovers_eta_seed_delta_across_hires_and_changed_settings(monkeypatch, make_sampler, delta, paste_delta):
+    from modules import infotext_utils
+    from modules import processing as processing_module
+
+    make_sampler("Euler")
+    p = processing_module.StableDiffusionProcessingTxt2Img(sampler_name="Euler", enable_hr=True, hr_sampler_name="Euler a")
+    p.extra_generation_params["Hires sampler"] = "Euler a"
+    p.all_negative_prompts = [""]
+    monkeypatch.setitem(shared.opts.data, "eta_noise_seed_delta", delta)
+    text = processing_module.create_infotext(p, ["portrait"], [37], [47])
+    params = infotext_utils.parse_generation_parameters(text, skip_fields=[])
+    monkeypatch.setitem(shared.opts.data, "eta_noise_seed_delta", paste_delta)
+    assert not any(name == "eta_noise_seed_delta" for _, name, _ in infotext_utils.get_override_settings({}))
+    assert ("ENSD", "eta_noise_seed_delta", delta) in infotext_utils.get_override_settings(params)

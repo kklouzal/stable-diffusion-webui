@@ -48,3 +48,23 @@ def test_slerp_curved_path_preserves_endpoint_order():
 
     torch.testing.assert_close(rng.slerp(0.0, low, high), low)
     torch.testing.assert_close(rng.slerp(1.0, low, high), high)
+
+
+@pytest.mark.parametrize(("source_size", "target_size"), [((7, 9), (4, 6)), ((5, 4), (4, 7)), ((4, 3), (7, 2))])
+def test_seed_resize_copies_the_entire_centered_overlap(monkeypatch, source_size, target_size):
+    monkeypatch.setattr(rng.shared, "opts", types.SimpleNamespace(randn_source="CPU", eta_noise_seed_delta=0), raising=False)
+    monkeypatch.setattr(rng.shared, "device", torch.device("cpu"))
+    monkeypatch.setattr(rng.devices, "device", torch.device("cpu"))
+    seed = 1234
+    source = torch.randn((4, *source_size), generator=torch.Generator().manual_seed(seed))
+    expected = torch.randn((4, *target_size), generator=torch.Generator().manual_seed(seed))
+    offsets = [(dst - src) // 2 for src, dst in zip(source_size, target_size)]
+    for y in range(target_size[0]):
+        for x in range(target_size[1]):
+            sy, sx = y - offsets[0], x - offsets[1]
+            if 0 <= sy < source_size[0] and 0 <= sx < source_size[1]:
+                expected[:, y, x] = source[:, sy, sx]
+    with torch.random.fork_rng(devices=[]):
+        actual = rng.ImageRNG((4, *target_size), [seed], seed_resize_from_h=source_size[0] * 8,
+                              seed_resize_from_w=source_size[1] * 8).next()
+    torch.testing.assert_close(actual[0], expected, atol=0, rtol=0)

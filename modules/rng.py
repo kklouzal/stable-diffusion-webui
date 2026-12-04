@@ -123,8 +123,8 @@ class ImageRNG:
                 x = randn(seed, self.shape, generator=generator)
                 dx = (self.shape[2] - noise_shape[2]) // 2
                 dy = (self.shape[1] - noise_shape[1]) // 2
-                w = noise_shape[2] if dx >= 0 else noise_shape[2] + 2 * dx
-                h = noise_shape[1] if dy >= 0 else noise_shape[1] + 2 * dy
+                w = min(self.shape[2], noise_shape[2])
+                h = min(self.shape[1], noise_shape[1])
                 tx = 0 if dx < 0 else dx
                 ty = 0 if dy < 0 else dy
                 dx = max(-dx, 0)

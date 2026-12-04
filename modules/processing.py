@@ -1040,10 +1040,6 @@ def create_infotext(p, all_prompts, all_seeds, all_subseeds, comments=None, iter
     prompt_text = p.main_prompt if use_main_prompt else all_prompts[index]
     negative_prompt = p.main_negative_prompt if use_main_prompt else all_negative_prompts[index]
 
-    uses_ensd = opts.eta_noise_seed_delta != 0
-    if uses_ensd:
-        uses_ensd = sd_samplers_common.is_sampler_using_eta_noise_seed_delta(p)
-
     generation_params = {
         "Steps": p.steps,
         "Sampler": p.sampler_name,
@@ -1070,7 +1066,8 @@ def create_infotext(p, all_prompts, all_seeds, all_subseeds, comments=None, iter
         "Conditional mask weight": getattr(p, "inpainting_mask_weight", shared.opts.inpainting_mask_weight) if p.is_using_inpainting_conditioning else None,
         "Clip skip": None if clip_skip <= 1 else clip_skip,
         "SDXL CLIP-L skip": opts.sdxl_clip_l_skip if getattr(shared.sd_model, "is_sdxl", False) and opts.sdxl_clip_l_skip else None,
-        "ENSD": opts.eta_noise_seed_delta if uses_ensd else None,
+        # A missing delta reuses the current setting on infotext paste, including for a different hires sampler.
+        "ENSD": opts.eta_noise_seed_delta or 0,
         "Token merging ratio": None if token_merging_ratio == 0 else token_merging_ratio,
         "Token merging ratio hr": None if not enable_hr or token_merging_ratio_hr == 0 else token_merging_ratio_hr,
         "Init image hash": getattr(p, 'init_img_hash', None),
