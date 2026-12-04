@@ -155,6 +155,10 @@ kept the parsed adapters and base-weight backups resident and reapplied the stac
 went from 29.775 s to 18.825 s. Adapter publication went from 17.242 s to 6.336 s. Every paired image matched
 pixel for pixel. The transfer window retains each source until its CUDA copy completes and drains before publication.
 
+The tiled BF16 timestep add uses the existing GroupNorm input layout. Six warm pairs on the same workflow went
+from a 12.523 s median to 12.478 s with identical pixels. The plain 1024² fixture and its fresh-graph-capture
+variant also matched pixel for pixel. Their latency differences were smaller and varied by pair.
+
 ## Parked work
 
 - **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the

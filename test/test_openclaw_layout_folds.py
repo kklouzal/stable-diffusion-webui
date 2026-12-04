@@ -179,11 +179,26 @@ def test_cpu_silu_layout_fold_never_probes_the_cuda_kernel(default_runtime, monk
     def unexpected_probe():
         pytest.fail("CPU SiLU must stay in the ATen layout fold")
 
-    monkeypatch.setattr(folds, "_silu_kernel_config", unexpected_probe)
+    monkeypatch.setattr(folds, "_layout_fold_kernels", unexpected_probe)
     x = _input((1, 64, 8, 12), torch.contiguous_format)
     conv = torch.nn.Conv2d(64, 64, 3).to(BF16).to(memory_format=CL)
     expected = torch.ops.aten.silu.out(x, out=torch.empty_like(x, memory_format=CL))
     actual = folds.silu_for_conv(x, conv)
+    assert torch.equal(actual, expected) and actual.stride() == expected.stride()
+
+
+def test_cpu_standin_add_keeps_aten_nchw_fold(monkeypatch):
+    def unexpected_probe():
+        pytest.fail("The CPU stand-in for the CUDA layout policy must stay on ATen")
+
+    monkeypatch.setattr(folds, "_gn_reads_nchw", lambda _x: True)
+    monkeypatch.setattr(folds, "_layout_fold_kernels", unexpected_probe)
+    h = _input((2, 64, 8, 12))
+    bias = _input((2, 64, 1, 1), torch.contiguous_format)
+    norm = torch.nn.GroupNorm(32, 64)
+    with torch.inference_mode():
+        expected = torch.add(h, bias, out=torch.empty(h.shape, dtype=BF16))
+        actual = folds.add_for_group_norm(h, bias, norm)
     assert torch.equal(actual, expected) and actual.stride() == expected.stride()
 
 
@@ -305,7 +320,7 @@ def _cuda_input(shape, seed=0, memory_format=CL):
 def test_cuda_tiled_silu_matches_aten_bits_through_graph_replay(default_runtime, monkeypatch):
     if (
         not folds.openclaw_gb10_triton.torch_build_supported()
-        or torch.cuda.get_device_capability() != (12, 1) or folds._silu_kernel_config() is None
+        or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None
     ):
         pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
 
@@ -354,6 +369,90 @@ def test_cuda_tiled_silu_matches_aten_bits_through_graph_replay(default_runtime,
         assert tiled(torch._neg_view(x)) is None
 
     assert selected == [True, True]
+
+
+@needs_cuda
+def test_cuda_tiled_group_norm_add_matches_aten_bits_through_graph_replay(monkeypatch):
+    if (
+        not folds.openclaw_gb10_triton.torch_build_supported()
+        or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None
+    ):
+        pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
+
+    # Every BF16 input encoding over an odd spatial tile tail; broadcast critical BF16 values in both rows.
+    shape = (2, 1280, 41, 41)
+    bit_patterns = torch.arange(-32768, 32768, device="cuda", dtype=torch.int32).to(torch.int16).view(BF16)
+    h = bit_patterns.repeat((prod(shape) + len(bit_patterns) - 1) // len(bit_patterns))[:prod(shape)]
+    h = h.reshape(shape).contiguous(memory_format=CL)
+    bias_bits = (0x0000, 0x8000, 0x0001, 0x807F, 0x0080, 0x3F80, 0xBF80, 0x7F80, 0xFF80, 0x7F81, 0xFFD2, 0x7FFF)
+    bias = torch.tensor(bias_bits, dtype=torch.int32, device="cuda").to(torch.int16).view(BF16)
+    bias = bias.repeat((2 * 1280 + len(bias) - 1) // len(bias))[:2 * 1280].reshape(2, 1280, 1, 1)
+    norm = torch.nn.GroupNorm(32, 1280)
+    tiled = folds._tiled_group_norm_add
+    selected = []
+
+    def track_dispatch(value, embedding):
+        out = tiled(value, embedding)
+        selected.append(out is not None)
+        return out
+
+    monkeypatch.setattr(folds, "_tiled_group_norm_add", track_dispatch)
+
+    def check_against_aten(actual):
+        expected = torch.add(h, bias, out=torch.empty(shape, device=h.device, dtype=BF16))
+        assert actual.stride() == expected.stride()
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
+        current = torch.cuda.current_stream()
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(current)
+        with torch.cuda.stream(warmup):
+            eager = folds.add_for_group_norm(h, bias, norm)
+        current.wait_stream(warmup)
+        check_against_aten(eager)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = folds.add_for_group_norm(h, bias, norm)
+        graph.replay()
+        check_against_aten(captured)
+        h.copy_(h.flip(-1))
+        bias.neg_()
+        graph.replay()
+        check_against_aten(captured)
+
+    assert selected == [True, True]
+
+
+@needs_cuda
+def test_cuda_tiled_group_norm_add_ineligible_broadcasts_still_use_aten_nchw(monkeypatch):
+    if (
+        not folds.openclaw_gb10_triton.torch_build_supported()
+        or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None
+    ):
+        pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
+
+    tiled = folds._tiled_group_norm_add
+    selected = []
+
+    def track_dispatch(value, embedding):
+        out = tiled(value, embedding)
+        selected.append(out is not None)
+        return out
+
+    monkeypatch.setattr(folds, "_tiled_group_norm_add", track_dispatch)
+    h = _cuda_input((2, 640, 80, 80))
+    bias = _cuda_input((2, 640, 1, 1), 1, torch.contiguous_format)
+    non_dense_bias = _cuda_input((2, 1280, 1, 1), 1, torch.contiguous_format)[:, ::2]
+    norm = torch.nn.GroupNorm(32, 640)
+    cases = [(h, bias[:1]), (h, non_dense_bias), (h, bias.float()), (h[:1, :, :40, :40].contiguous(memory_format=CL), bias[:1])]
+    with torch.inference_mode():
+        for value, emb in cases:
+            expected = torch.add(value, emb, out=torch.empty(value.shape, device=value.device, dtype=torch.result_type(value, emb)))
+            actual = folds.add_for_group_norm(value, emb, norm)
+            assert torch.equal(actual, expected) and actual.stride() == expected.stride()
+    assert selected == [False] * len(cases)
 
 
 @needs_cuda

@@ -8,7 +8,7 @@ NCHW on the covered CUDA paths. The folds write each elementwise result in the l
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
 - add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
 The folded ops keep the ATen values while writing the consumer's layout. For eligible BF16 tensors on the validated
-GB10 build, a tiled SiLU kernel replaces ATen's strided write with tiled loads and stores, using its exact arithmetic.
+GB10 build, tiled SiLU and timestep-add kernels replace the strided writes with coalesced loads and stores.
 Block outputs keep their layouts. The folds defer to the enabled NHWC GroupNorm scope for each block.
 
 Where: sgm ResBlock._forward (SDXL UNet and the ControlNets built from sgm) and the sgm VAE ResnetBlock.forward, as
@@ -44,18 +44,21 @@ _SILU_BLOCK_C = 64
 _SILU_BLOCK_HW = 128
 _SILU_MIN_ELEMENTS = 2 * 320 * 128 * 128  # Smallest measured profitable shape.
 _SILU_MIN_PIXELS = 64 * 64  # Smallest spatial extent exercised by the integrated runs.
+_ADD_TILE = 64
+_ADD_MIN_ELEMENTS = 2 * 1280 * 40 * 40  # Smallest screened add volume and spatial extent.
+_ADD_MIN_PIXELS = 40 * 40
 
 
 @cache
-def _silu_kernel_config():
-    """The validated Triton kernel and toolkit, fixed for this process by the runtime image."""
+def _layout_fold_kernels():
+    """The validated Triton kernels and toolkit, fixed for this process by the runtime image."""
     extern_libs = openclaw_gb10_triton.toolkit_libraries()
     if extern_libs is None:
         return None
 
-    from modules.openclaw_layout_folds_kernel import nchw_to_channels_last_silu
+    from modules import openclaw_layout_folds_kernel
 
-    return nchw_to_channels_last_silu, extern_libs
+    return openclaw_layout_folds_kernel, extern_libs
 
 
 def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
@@ -85,15 +88,59 @@ def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
         return None
     if x.device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(x.device.index):
         return None
-    config = _silu_kernel_config()
+    config = _layout_fold_kernels()
     if config is None:
         return None
 
-    kernel, extern_libs = config
+    kernels, extern_libs = config
     out = torch.empty_like(x, memory_format=_CL)
     # Both graph paths warm this dispatch on a side stream before recording the same input layout.
-    kernel[grid](
+    kernels.nchw_to_channels_last_silu[grid](
         x, out, c, pixels, BLOCK_C=_SILU_BLOCK_C, BLOCK_HW=_SILU_BLOCK_HW, num_warps=8,
+        extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
+    )
+    return out
+
+
+def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor) -> torch.Tensor | None:
+    """Try a CUDA BF16 timestep add using the stock fold's dense NCHW destination."""
+    if (
+        not openclaw_gb10_triton.torch_build_supported() or type(h) is not torch.Tensor or type(other) is not torch.Tensor
+        or torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+        or torch._C._are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0
+        or torch.is_grad_enabled() or h.ndim != 4 or h.numel() < _ADD_MIN_ELEMENTS
+        or not h.is_cuda or other.device != h.device or h.dtype != torch.bfloat16 or other.dtype != torch.bfloat16
+        or h.layout != torch.strided or other.layout != torch.strided or h.is_neg() or other.is_neg()
+    ):
+        return None
+
+    n, c, rows, cols = h.shape
+    pixels = rows * cols
+    if (
+        pixels < _ADD_MIN_PIXELS or c % _ADD_TILE
+        or h.stride() != (pixels * c, 1, cols * c, c)
+        or other.shape != (n, c, 1, 1) or other.stride() != (c, 1, 1, 1)
+    ):
+        return None
+    grid = ((pixels + _ADD_TILE - 1) // _ADD_TILE, c // _ADD_TILE, n)
+    if grid[0] >= 2**31 or grid[1] > 65535 or grid[2] > 65535:
+        return None
+    if any(
+        t.data_ptr() % 16 or (t.storage_offset() + t.numel()) * t.element_size() > t.untyped_storage().nbytes()
+        for t in (h, other)
+    ):
+        return None
+    if h.device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(h.device.index):
+        return None
+    config = _layout_fold_kernels()
+    if config is None:
+        return None
+
+    kernels, extern_libs = config
+    # Allocating a new contiguous destination keeps it disjoint from both inputs and in the current stream's pool.
+    out = torch.empty(h.shape, dtype=h.dtype, device=h.device)
+    kernels.channels_last_add_to_nchw[grid](
+        h, other, out, c, pixels, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
         extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
     )
     return out
@@ -127,9 +174,12 @@ def add_for_group_norm(h: torch.Tensor, other: torch.Tensor, norm: torch.nn.Modu
         isinstance(norm, torch.nn.GroupNorm)
         and nhwc_group_norm.is_nhwc(h)
         and _gn_reads_nchw(h)
-        and torch.broadcast_shapes(h.shape, other.shape) == h.shape
     ):
-        return torch.add(h, other, out=torch.empty(h.shape, dtype=torch.result_type(h, other), device=h.device))
+        tiled = _tiled_group_norm_add(h, other)
+        if tiled is not None:
+            return tiled
+        if torch.broadcast_shapes(h.shape, other.shape) == h.shape:
+            return torch.add(h, other, out=torch.empty(h.shape, dtype=torch.result_type(h, other), device=h.device))
     return h + other
 
 
