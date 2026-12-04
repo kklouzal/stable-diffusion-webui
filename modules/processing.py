@@ -904,11 +904,17 @@ def decode_latent_batch(model, batch):
             f"To disable this behavior, disable the '{autofix_dtype_setting}' setting.{autofix_dtype_comment}"
         )
 
-        devices.dtype_vae = autofix_dtype
-        model.first_stage_model.to(devices.dtype_vae)
-        batch = batch.to(devices.dtype_vae)
-        decoded = decode_first_stage(model, batch)
-        devices.test_for_nans(decoded, "vae")
+        def retry():
+            # Do not capture a new decoder graph before the precision retry has passed.
+            retry_batch = batch.to(autofix_dtype)
+            if getattr(model, "decode_first_stage_takes_float32", False):
+                retry_batch = retry_batch.float()
+            approximation = approximation_indexes.get(shared.opts.sd_vae_decode_method, 0)
+            result = sd_samplers_common.samples_to_images_tensor(retry_batch, approximation, model)
+            devices.test_for_nans(result, "vae")
+            return result
+
+        decoded = sd_vae.retry_vae_precision(model, autofix_dtype, retry)
 
     return DecodedSamples(decoded.to(target_device))
 

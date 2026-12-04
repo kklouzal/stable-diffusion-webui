@@ -405,43 +405,54 @@ class UnetHook(nn.Module):
     def call_vae_using_process(p, x, mask=None):
         vae_cache = controlnet_vae_cache(p)
         try:
-            if x.shape[1] > 3:
-                x = x[:, 0:3, :, :]
-            x = x * 2.0 - 1.0
-            if mask is not None:
-                x = x * (1.0 - mask)
-            x = x.type(devices.dtype_vae)
-            input_dtype = x.dtype
-            cache_key = vae_cache.hash(x) if vae_cache is not None else None
+            def prepare_input(dtype):
+                source = x[:, 0:3, :, :] if x.shape[1] > 3 else x
+                normalized = source * 2.0 - 1.0
+                if mask is not None:
+                    normalized = normalized * (1.0 - mask)
+                return normalized.type(dtype)
+
+            encoder_input = prepare_input(devices.dtype_vae)
+            input_dtype = encoder_input.dtype
+            cache_key = vae_cache.hash(encoder_input) if vae_cache is not None else None
             vae_output = vae_cache.cache.get(cache_key) if vae_cache is not None else None
             if vae_output is None:
-                with devices.autocast():
-                    vae_output = torch.stack([
-                        p.sd_model.get_first_stage_encoding(
-                            p.sd_model.encode_first_stage(torch.unsqueeze(img, 0).to(device=devices.device))
+                model = p.sd_model
+
+                def encode(images):
+                    return torch.stack([
+                        model.get_first_stage_encoding(
+                            model.encode_first_stage(torch.unsqueeze(img, 0).to(device=devices.device))
                         )[0].to(img.device)
-                        for img in x
+                        for img in images
                     ])
-                    if not torch.isfinite(vae_output).all().item():
-                        logger.info('ControlNet found nonfinite values in the VAE encoding. \n '
-                                    'Now ControlNet will automatically retry.\n '
-                                    'To always start with 32-bit VAE, use --no-half-vae commandline flag.')
-                        devices.dtype_vae = torch.float32
-                        x = x.to(devices.dtype_vae)
-                        p.sd_model.first_stage_model.to(devices.dtype_vae)
-                        vae_output = torch.stack([
-                            p.sd_model.get_first_stage_encoding(
-                                p.sd_model.encode_first_stage(torch.unsqueeze(img, 0).to(device=devices.device))
-                            )[0].to(img.device)
-                            for img in x
-                        ])
-                        if not torch.isfinite(vae_output).all().item():
-                            raise ValueError("ControlNet's full-precision VAE encode still produced nonfinite values")
+
+                with devices.autocast():
+                    vae_output = encode(encoder_input)
+                    finite = torch.isfinite(vae_output).all().item()
+                if not finite:
+                    from modules import sd_vae
+
+                    logger.info('ControlNet found nonfinite values in the VAE encoding. \n '
+                                'Now ControlNet will automatically retry.\n '
+                                'To always start with 32-bit VAE, use --no-half-vae commandline flag.')
+                    # Rebuild from the untouched hint, without holding its normalized copy during the ordinary encode.
+                    encoder_input = prepare_input(torch.float32)
+
+                    def retry():
+                        with devices.autocast():
+                            result = encode(encoder_input)
+                            if not torch.isfinite(result).all().item():
+                                raise ValueError("ControlNet's full-precision VAE encode still produced nonfinite values")
+                            return result
+
+                    vae_output = sd_vae.retry_vae_precision(model, torch.float32, retry)
+                if vae_cache is not None and devices.dtype_vae != input_dtype:
+                    # The precision recovery changed the encoder and the effective input.
+                    vae_cache = controlnet_vae_cache(p)
+                    if vae_cache is not None:
+                        cache_key = vae_cache.hash(encoder_input)
                 if vae_cache is not None:
-                    if devices.dtype_vae != input_dtype:
-                        # The precision recovery changed the encoder and the effective input.
-                        vae_cache = controlnet_vae_cache(p)
-                        cache_key = vae_cache.hash(x)
                     vae_cache.cache[cache_key] = vae_output
                 logger.info(f'ControlNet used {str(devices.dtype_vae)} VAE to encode {vae_output.shape}.')
             latent = vae_output

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -187,3 +188,101 @@ def test_custom_loader_can_still_transform_checkpoint_shapes(vae_request, monkey
     assert sd_vae.get_loaded_vae_name() == vae_request.bad.name
     assert torch.equal(model.first_stage_model[0].weight, torch.full((2, 2), 7.0))
     assert torch.equal(model.first_stage_model[1].weight, torch.ones(2, 2))
+
+
+@pytest.mark.parametrize("stage", ["success", "move_failure", "retry_failure"])
+def test_decode_precision_retry_is_transactional(vae_request, monkeypatch, stage):
+    monkeypatch.setattr(devices, "dtype_vae", torch.bfloat16)
+    monkeypatch.setattr(shared, "device", torch.device("cpu"))
+    monkeypatch.setattr(shared.state, "interrupted", False)
+    monkeypatch.setattr(shared.cmd_opts, "disable_nan_check", False)
+    monkeypatch.setitem(shared.opts.data, "sd_vae", vae_request.good.name)
+    monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
+    monkeypatch.setitem(shared.opts.data, "sd_checkpoint_hash", "original-checkpoint-hash")
+    monkeypatch.setitem(shared.opts.data, "auto_vae_precision", True)
+    monkeypatch.setitem(shared.opts.data, "auto_vae_precision_bfloat16", False)
+    model = vae_request.new_checkpoint()
+    sd_vae.reload_vae_weights(model)
+    identity = (model.checkpoint_file_key, model.loaded_vae_file_key, model.loaded_vae_hash, _vae_epochs())
+    active = []
+
+    @contextmanager
+    def graph_boundary(domain, reason):
+        assert reason == "vae_precision_retry"
+        assert sd_models.model_data.lock._is_owned()
+        active.append(domain)
+        try:
+            yield
+        finally:
+            assert active.pop() == domain
+
+    monkeypatch.setattr(sd_models.openclaw_cuda_graphs, "mutable_runtime_boundary",
+                        lambda reason, details=None: graph_boundary("unet", reason))
+    monkeypatch.setattr(sd_models.openclaw_vae_decode_graphs, "mutable_runtime_boundary",
+                        lambda reason: graph_boundary("vae", reason))
+    decoded_attempts = []
+
+    def decode(latent):
+        decoded_attempts.append((tuple(active), devices.dtype_vae))
+        image = latent[:, :3]
+        if devices.dtype_vae != torch.float32 or stage == "retry_failure":
+            return torch.full_like(image, float("nan"))
+        return image.clone()
+
+    model.decode_first_stage = decode
+    model.decode_first_stage_takes_float32 = True
+    batch = torch.arange(16, dtype=torch.float32).view(1, 4, 2, 2)
+    move_observation = []
+
+    if stage == "move_failure":
+        def fail_move(*_args, **_kwargs):
+            move_observation.append((tuple(active), devices.dtype_vae, model.first_stage_model[0].weight.dtype))
+            raise RuntimeError("second VAE layer refused precision change")
+
+        monkeypatch.setattr(model.first_stage_model[1], "_apply", fail_move)
+        with pytest.raises(RuntimeError, match="second VAE layer refused precision change"):
+            processing.decode_latent_batch(model, batch)
+        assert move_observation == [(("unet", "vae"), torch.bfloat16, torch.float32)]
+        assert decoded_attempts == [((), torch.bfloat16)]
+    elif stage == "retry_failure":
+        with pytest.raises(devices.NansException, match="produced in VAE"):
+            processing.decode_latent_batch(model, batch)
+    else:
+        decoded = processing.decode_latent_batch(model, batch)
+        assert torch.equal(torch.stack(list(decoded)), batch[:, :3])
+
+    assert active == []
+    if stage != "move_failure":
+        assert decoded_attempts == [((), torch.bfloat16), (("unet", "vae"), torch.float32)]
+    if stage == "success":
+        assert devices.dtype_vae == torch.float32
+        assert all(parameter.dtype == torch.float32 for parameter in model.first_stage_model.parameters())
+        assert sd_models.model_data.sd_model is model
+        assert (model.checkpoint_file_key, model.loaded_vae_file_key, model.loaded_vae_hash, _vae_epochs()) == identity
+    else:
+        assert devices.dtype_vae == torch.bfloat16
+        assert sd_models.model_data.sd_model is None
+        assert model not in sd_models.model_data.loaded_sd_models
+        assert model.checkpoint_file_key is None and model.loaded_vae_hash is None
+        assert sd_vae.get_loaded_vae_name() is None
+        assert sd_vae.get_loaded_vae_hash() is None
+
+
+def test_vae_precision_retry_preserves_primary_error_if_retirement_fails(vae_request, monkeypatch):
+    model = vae_request.new_checkpoint()
+    primary = RuntimeError("retry failed")
+
+    def fail_retirement(retired):
+        assert retired is model and retired.loaded_vae_hash is None
+        raise ValueError("retirement failed")
+
+    def retry():
+        raise primary
+
+    monkeypatch.setattr(sd_models, "_retire_failed_checkpoint_model", fail_retirement)
+    with pytest.raises(RuntimeError, match="retry failed") as failure:
+        sd_vae.retry_vae_precision(model, torch.bfloat16, retry)
+
+    assert failure.value is primary
+    assert any("retirement failed" in note for note in primary.__notes__)
+    assert devices.dtype_vae == torch.float32

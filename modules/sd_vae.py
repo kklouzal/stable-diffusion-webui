@@ -343,6 +343,24 @@ def _retire_failed_vae_model(model):
     sd_models._retire_failed_checkpoint_model(model)
 
 
+def retry_vae_precision(model, dtype, retry):
+    """Keep promoted VAE precision after a validated retry and retire an uncertified model on failure."""
+    with sd_models.model_data.lock, sd_models._model_acceleration_boundary("vae_precision_retry", model):
+        previous_dtype = devices.dtype_vae
+        try:
+            model.first_stage_model.to(dtype)
+            # Legacy first-stage hooks read this global during the protected retry.
+            devices.dtype_vae = dtype
+            return retry()
+        except BaseException as retry_error:
+            devices.dtype_vae = previous_dtype
+            try:
+                _retire_failed_vae_model(model)
+            except BaseException as retirement_error:
+                retry_error.add_note(f"Retiring the failed VAE model also failed: {type(retirement_error).__name__}: {retirement_error}")
+            raise
+
+
 def _reload_vae_weights(sd_model, vae_file):
     if not sd_model:
         sd_model = shared.sd_model

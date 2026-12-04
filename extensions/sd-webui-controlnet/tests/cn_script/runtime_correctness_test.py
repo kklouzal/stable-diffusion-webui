@@ -5,6 +5,7 @@ import struct
 import tempfile
 import types
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -94,6 +95,36 @@ class TestControlVaeCache(unittest.TestCase):
         self.assertEqual(latent.dtype, torch.bfloat16)
         self.assertEqual(tuple(latent.shape), (1, 4, 2, 2))
         self.assertTrue(torch.equal(latent, again))
+
+    def test_successful_vae_retry_uses_original_hint_and_matches_the_next_request(self):
+        encoded = []
+
+        def encode_first_stage(image):
+            encoded.append(image.clone())
+            if image.dtype == torch.bfloat16:
+                return torch.full_like(image, float('nan'))
+            return (image - 0.0625) * 16
+
+        vae = torch.nn.Linear(1, 1, dtype=torch.bfloat16)
+        model = types.SimpleNamespace(first_stage_model=vae, encode_first_stage=encode_first_stage,
+                                      get_first_stage_encoding=lambda z: z)
+        p = types.SimpleNamespace(sd_model=model)
+        pixels = torch.full((1, 3, 2, 2), 0.53125 + 2**-14)
+        expected_input = pixels * 2 - 1
+        with mock.patch.multiple(devices, device=torch.device("cpu"), dtype_vae=torch.bfloat16,
+                                 dtype_unet=torch.bfloat16, autocast=nullcontext):
+            first = UnetHook.call_vae_using_process(p, pixels)
+            self.assertEqual(devices.dtype_vae, torch.float32)
+            self.assertEqual(vae.weight.dtype, torch.float32)
+            # The recovered value was published under the precise, promoted input.
+            self.assertTrue(torch.equal(UnetHook.call_vae_using_process(p, pixels), first))
+            self.assertEqual(len(encoded), 2)
+            next_request = UnetHook.call_vae_using_process(types.SimpleNamespace(sd_model=model), pixels)
+
+        self.assertTrue(torch.equal(encoded[1], expected_input))
+        self.assertTrue(torch.equal(encoded[2], expected_input))
+        self.assertTrue(torch.equal(first, next_request))
+        self.assertEqual(first[0, 0, 0, 0].item(), 0.001953125)
 
 
 class TestSdxlScheduleTables(unittest.TestCase):
