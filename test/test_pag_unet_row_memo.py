@@ -370,6 +370,8 @@ class Harness:
             "modules.scripts": stub("modules.scripts", script_callbacks=self.script_callbacks),
             # cldm keeps ControlNet weights' layout with the NHWC GroupNorm switch (real module: torch-only, off here).
             "modules.openclaw_nhwc_groupnorm": load_source("modules.openclaw_nhwc_groupnorm", "modules/openclaw_nhwc_groupnorm.py"),
+            # This CPU harness exercises ControlNet's ordinary decoder join.
+            "modules.openclaw_layout_folds": stub("modules.openclaw_layout_folds", controlnet_decoder_join=lambda *_args: None),
             "ldm": stub("ldm", package=True),
             "ldm.modules": stub("ldm.modules", package=True),
             "ldm.modules.diffusionmodules": stub("ldm.modules.diffusionmodules", package=True),
@@ -381,7 +383,7 @@ class Harness:
             "ldm.models.diffusion": stub("ldm.models.diffusion", package=True),
             "ldm.models.diffusion.ddpm": stub("ldm.models.diffusion.ddpm", extract_into_tensor=extract_into_tensor),
         })
-        for name in ("devices", "lowvram", "rng", "scripts", "openclaw_nhwc_groupnorm"):
+        for name in ("devices", "lowvram", "rng", "scripts", "openclaw_nhwc_groupnorm", "openclaw_layout_folds"):
             setattr(cn_modules["modules"], name, cn_modules[f"modules.{name}"])
         with isolated_modules(cn_modules, {"modules", "scripts", "ldm"}):
             self.hook = importlib.import_module("scripts.hook")

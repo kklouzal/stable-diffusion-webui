@@ -165,6 +165,10 @@ Every pair matched pixel for pixel. When large GPU-to-CPU backups are repeatedly
 pages of each private CPU destination before the copy. The backups stay in ordinary pageable memory. Requests
 that reuse the applied stack skip backup creation.
 
+The SDXL ControlNet decoder writes the skip residual directly into its concatenation output when the tensors have
+the validated BF16 layouts. Six warm pairs at each resolution gave **12.462 → 12.413 s** at 1280² and
+**7.668 → 7.651 s** at 1024². All paired pixels matched. The requests kept the same 23-LoRA depth-ControlNet recipe.
+
 ## Parked work
 
 - **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the

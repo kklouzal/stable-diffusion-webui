@@ -17,7 +17,7 @@ from scripts.enums import (
     ControlNetUnionControlType,
 )
 from scripts.ipadapter.ipadapter_model import ImageEmbed
-from modules import devices, lowvram, openclaw_cache_epochs, openclaw_cuda_graphs, rng, shared, scripts, sd_unet_row_memo
+from modules import devices, lowvram, openclaw_cache_epochs, openclaw_cuda_graphs, openclaw_layout_folds, rng, shared, scripts, sd_unet_row_memo
 from modules.sd_hijack_unet import th
 
 from ldm.modules.diffusionmodules.openaimodel import UNetModel
@@ -219,6 +219,14 @@ def aligned_adding(base, x, require_channel_alignment):
             x = th.nn.functional.interpolate(x, size=(base_h, base_w), mode="nearest")
 
     return base + x
+
+
+def decoder_join(left, skip, residual, require_channel_alignment, is_sdxl):
+    if is_sdxl and not require_channel_alignment:
+        joined = openclaw_layout_folds.controlnet_decoder_join(left, skip, residual)
+        if joined is not None:
+            return joined
+    return th.cat([left, aligned_adding(skip, residual, require_channel_alignment)], dim=1)
 
 
 # DFS Search for Torch.nn.Module, Written by Lvmin
@@ -1045,7 +1053,7 @@ class UnetHook(nn.Module):
             # U-Net Decoder
             for i, module in enumerate(self.output_blocks):
                 self.current_h_shape = (h.shape[0], h.shape[1], h.shape[2], h.shape[3])
-                h = th.cat([h, aligned_adding(hs.pop(), total_controlnet_embedding.pop(), require_inpaint_hijack)], dim=1)
+                h = decoder_join(h, hs.pop(), total_controlnet_embedding.pop(), require_inpaint_hijack, is_sdxl)
                 h = module(h, emb, context)
 
             # U-Net Output

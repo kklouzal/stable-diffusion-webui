@@ -416,6 +416,7 @@ def _hook_import_stubs():
         "modules.sd_unet_row_memo": row_memo,
         "modules.openclaw_cache_epochs": module("modules.openclaw_cache_epochs"),
         "modules.openclaw_cuda_graphs": module("modules.openclaw_cuda_graphs"),
+        "modules.openclaw_layout_folds": module("modules.openclaw_layout_folds", controlnet_decoder_join=lambda *_args: None),
         "modules.rng": module("modules.rng"),
         "modules.devices": module(
             "modules.devices",

@@ -7,6 +7,7 @@ NCHW on the covered CUDA paths. The folds write each elementwise result in the l
   copies an NCHW input with input.contiguous(channels_last) first; on a channels_last input that is a no-op, so the conv
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
 - add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
+- controlnet_decoder_join: write the decoder skip sum into the same output layout as the stock concatenation.
 The folded ops keep the ATen values while writing the consumer's layout. For eligible BF16 tensors on the validated
 GB10 build, tiled SiLU and timestep-add kernels replace the strided writes with coalesced loads and stores.
 Block outputs keep their layouts. The folds defer to the enabled NHWC GroupNorm scope for each block.
@@ -47,6 +48,7 @@ _SILU_MIN_PIXELS = 64 * 64  # Smallest spatial extent exercised by the integrate
 _ADD_TILE = 64
 _ADD_MIN_ELEMENTS = 2 * 1280 * 40 * 40  # Smallest screened add volume and spatial extent.
 _ADD_MIN_PIXELS = 40 * 40
+_DECODER_MIN_PIXELS = 40 * 40  # Smallest decoder shape included in native screening.
 
 
 @cache
@@ -59,6 +61,58 @@ def _layout_fold_kernels():
     from modules import openclaw_layout_folds_kernel
 
     return openclaw_layout_folds_kernel, extern_libs
+
+
+def _decoder_nhwc(tensor):
+    _, channels, rows, cols = tensor.shape
+    pixels = rows * cols
+    if tensor.stride() == (pixels * channels, 1, cols * channels, channels):
+        return True
+    if tensor.stride() == (pixels * channels, pixels, cols, 1):
+        return False
+    return None
+
+
+def controlnet_decoder_join(left, skip, residual):
+    """Write the two decoder inputs straight into the qualified concatenation output."""
+    # The qualified Torch build has no named-tensor API, and subclasses use the stock path.
+    if (
+        not ENABLED or type(residual) is not torch.Tensor
+        or not openclaw_gb10_triton.torch_build_supported() or torch.is_grad_enabled()
+        or torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+        or torch._C._are_functorch_transforms_active() or torch.autograd.forward_ad._current_level >= 0
+        or any(type(t) is not torch.Tensor or t.ndim != 4 or t.layout != torch.strided
+               or t.dtype != torch.bfloat16 or t.is_neg() for t in (left, skip, residual))
+    ):
+        return None
+
+    n, left_c, rows, cols = left.shape
+    skip_c = skip.shape[1]
+    pixels = rows * cols
+    device = left.device
+    if (
+        n not in (1, 2) or rows <= 1 or cols <= 1 or pixels < _DECODER_MIN_PIXELS
+        or left_c not in (320, 640, 1280) or skip_c not in (320, 640, 1280)
+        or skip.shape != (n, skip_c, rows, cols) or residual.shape != skip.shape
+        or not left.is_cuda or skip.device != device or residual.device != device
+    ):
+        return None
+
+    left_nhwc, skip_nhwc = _decoder_nhwc(left), _decoder_nhwc(skip)
+    if left_nhwc is None or skip_nhwc is None or _decoder_nhwc(residual) is not False:
+        return None
+    if device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(device.index):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    # With ordinary dense inputs of the same shape, the add keeps the skip operand's layout.
+    # ATen cat uses NCHW if either operand is NCHW and keeps NHWC when both operands are NHWC.
+    memory_format = _CL if left_nhwc and skip_nhwc else torch.contiguous_format
+    out = torch.empty((n, left_c + skip_c, rows, cols), device=device, dtype=left.dtype, memory_format=memory_format)
+    out[:, :left_c].copy_(left)
+    torch.add(skip, residual, out=out[:, left_c:])
+    return out
 
 
 def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:

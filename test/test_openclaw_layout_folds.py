@@ -317,6 +317,51 @@ def _cuda_input(shape, seed=0, memory_format=CL):
 
 
 @needs_cuda
+@pytest.mark.parametrize("n,rows,cols,left_format,skip_format", [
+    (2, 40, 40, torch.contiguous_format, torch.contiguous_format),
+    (1, 40, 41, CL, torch.contiguous_format),
+    (1, 41, 40, torch.contiguous_format, CL),
+    (2, 80, 80, CL, CL),
+])
+def test_cuda_controlnet_decoder_join_preserves_raw_bits_and_layout(n, rows, cols, left_format, skip_format):
+    if (not folds.openclaw_gb10_triton.torch_build_supported()
+            or torch.cuda.get_device_capability() != (12, 1)):
+        pytest.skip("Requires the qualified GB10 specialization")
+
+    def raw_values(channels, step, memory_format):
+        raw = torch.arange(n * channels * rows * cols, device="cuda", dtype=torch.int32) * step
+        return raw.to(torch.int16).view(BF16).reshape(n, channels, rows, cols).contiguous(memory_format=memory_format)
+
+    left = raw_values(640, 3, left_format)
+    skip = raw_values(320, 1, skip_format)
+    residual = raw_values(320, 419, torch.contiguous_format)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
+        expected = torch.cat([left, skip + residual], dim=1)
+        actual = folds.controlnet_decoder_join(left, skip, residual)
+    assert actual is not None and actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@needs_cuda
+def test_cuda_controlnet_decoder_join_defers_to_aten_for_unqualified_inputs(monkeypatch):
+    if (not folds.openclaw_gb10_triton.torch_build_supported()
+            or torch.cuda.get_device_capability() != (12, 1)):
+        pytest.skip("Requires the qualified GB10 specialization")
+
+    left = _cuda_input((1, 640, 40, 40))
+    skip = _cuda_input((1, 320, 40, 40))
+    residual = _cuda_input((1, 320, 40, 40), memory_format=torch.contiguous_format)
+    assert folds.controlnet_decoder_join(left, skip, residual) is None  # Autograd enabled.
+    with torch.inference_mode():
+        assert folds.controlnet_decoder_join(left, skip, residual[:, :, :1, :1]) is None
+        assert folds.controlnet_decoder_join(left, skip, residual.to(memory_format=CL)) is None
+        assert folds.controlnet_decoder_join(left, skip, residual.float()) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            assert folds.controlnet_decoder_join(left, skip, residual) is None
+
+
+@needs_cuda
 def test_cuda_tiled_silu_matches_aten_bits_through_graph_replay(default_runtime, monkeypatch):
     if (
         not folds.openclaw_gb10_triton.torch_build_supported()
