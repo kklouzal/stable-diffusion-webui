@@ -323,18 +323,21 @@ def resize_image(resize_mode, im, width, height, upscaler_name=None):
 
         resized = resize(im, src_w, src_h)
         res = Image.new("RGB", (width, height))
-        res.paste(resized, box=(width // 2 - src_w // 2, height // 2 - src_h // 2))
+        left = width // 2 - src_w // 2
+        top = height // 2 - src_h // 2
+        right = left + src_w
+        bottom = top + src_h
+        res.paste(resized, box=(left, top))
 
-        if ratio < src_ratio:
-            fill_height = height // 2 - src_h // 2
-            if fill_height > 0:
-                res.paste(resized.resize((width, fill_height), box=(0, 0, width, 0)), box=(0, 0))
-                res.paste(resized.resize((width, fill_height), box=(0, resized.height, width, resized.height)), box=(0, fill_height + src_h))
-        elif ratio > src_ratio:
-            fill_width = width // 2 - src_w // 2
-            if fill_width > 0:
-                res.paste(resized.resize((fill_width, height), box=(0, 0, 0, height)), box=(0, 0))
-                res.paste(resized.resize((fill_width, height), box=(resized.width, 0, resized.width, height)), box=(fill_width + src_w, 0))
+        # Centering can leave different amounts of padding on opposite sides.
+        if top > 0:
+            res.paste(resized.resize((width, top), box=(0, 0, width, 0)), box=(0, 0))
+        if bottom < height:
+            res.paste(resized.resize((width, height - bottom), box=(0, src_h, width, src_h)), box=(0, bottom))
+        if left > 0:
+            res.paste(resized.resize((left, height), box=(0, 0, 0, height)), box=(0, 0))
+        if right < width:
+            res.paste(resized.resize((width - right, height), box=(src_w, 0, src_w, height)), box=(right, 0))
 
     return res
 
