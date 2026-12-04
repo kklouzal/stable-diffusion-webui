@@ -1,12 +1,14 @@
 import importlib
 import types
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
 utils = importlib.import_module("extensions.sd-webui-controlnet.tests.utils", "utils")
 
+from scripts.enums import HiResFixOption  # noqa: E402
 from scripts.ipadapter import plugable_ipadapter  # noqa: E402
 from scripts.ipadapter.ipadapter_model import ImageEmbed, IPAdapterModel, To_KV  # noqa: E402
 
@@ -36,7 +38,7 @@ def merge_heads(t):
     return t.transpose(1, 2).reshape(t.shape[0], -1, INNER)
 
 
-def oracle(attn, x, context, w_k, w_v, row_embeds, weight, region=None):
+def oracle(attn, x, context, w_k, w_v, row_embeds, weight, region=None, region_size=(LATENT_H, LATENT_W)):
     """One row at a time: IPAttnProcessor2_0 of tencent-ailab/IP-Adapter."""
     rows = []
     for i, emb in enumerate(row_embeds):
@@ -47,7 +49,7 @@ def oracle(attn, x, context, w_k, w_v, row_embeds, weight, region=None):
         ip = merge_heads(F.scaled_dot_product_attention(q, key, value))
         ip = ip * weight
         if region is not None:
-            ip = ip * F.interpolate(region, size=(LATENT_H, LATENT_W), mode="bilinear").view(1, -1, 1)
+            ip = ip * F.interpolate(region, size=region_size, mode="bilinear").view(1, -1, 1)
         rows.append(attn.to_out(hidden + ip))
     return torch.cat(rows)
 
@@ -116,6 +118,53 @@ class TestIPAdapterAttention(unittest.TestCase):
             expected = self.attn.to_out(plain)
             self.adapter(weight={3: 1.0}, transformer_index=0)
             self.assertTrue(torch.equal(self.attn(x, context), expected))
+
+    def test_hook_applies_only_on_the_configured_hires_pass(self):
+        x = torch.randn(2, SEQ, INNER)
+        context = torch.randn(2, 7, CONTEXT_DIM)
+        model = types.SimpleNamespace(
+            cond_mark=torch.tensor([1.0, 0.0]).view(-1, 1, 1, 1), current_sampling_percent=0.5)
+        ipadapter = types.SimpleNamespace(
+            ip_layers=self.to_kv, is_sdxl=True, to=lambda *args, **kwargs: None,
+            get_image_emb=lambda _features: ImageEmbed(self.cond, self.uncond))
+        with torch.no_grad():
+            plain = self.attn.to_out(merge_heads(F.scaled_dot_product_attention(
+                split_heads(self.attn.to_q(x)), split_heads(self.attn.to_k(context)), split_heads(self.attn.to_v(context)))))
+            guided = oracle(self.attn, x, context, self.w_k, self.w_v, [self.cond, self.uncond], weight=0.7)
+            self.assertFalse(torch.equal(plain, guided))
+
+        for option, outputs in ((HiResFixOption.BOTH, (guided, guided)),
+                                (HiResFixOption.LOW_RES_ONLY, (guided, plain)),
+                                (HiResFixOption.HIGH_RES_ONLY, (plain, guided))):
+            with self.subTest(option=option):
+                adapter = plugable_ipadapter.PlugableIPAdapter(ipadapter)
+                with mock.patch.object(plugable_ipadapter, "set_model_attn2_replace") as install:
+                    adapter.hook(model, object(), weight=0.7, start=0.0, end=1.0,
+                                 latent_width=LATENT_W, latent_height=LATENT_H, effective_region_mask=None,
+                                 hr_option=option)
+                plugable_ipadapter.hack_blk(self.attn, install.call_args_list[0].args[2], Attn)
+                try:
+                    for phase, expected in zip((False, True), outputs, strict=True):
+                        model.is_in_high_res_fix = phase
+                        torch.testing.assert_close(self.attn(x, context), expected, rtol=1e-5, atol=1e-5)
+                finally:
+                    plugable_ipadapter.clear_all_ip_adapter()
+
+    def test_region_mask_follows_actual_grid_across_aspect_changes(self):
+        region = torch.arange(SEQ, dtype=torch.float32).view(1, 1, LATENT_H, LATENT_W) / (SEQ - 1)
+        self.adapter(region=region)
+        model = types.SimpleNamespace(cond_mark=torch.ones(1, 1, 1, 1), current_sampling_percent=0.5)
+        plugable_ipadapter.current_model = model
+        context = torch.randn(1, 7, CONTEXT_DIM)
+        for height, width in ((4, 6), (6, 4), (5, 7), (4, 6)):
+            with self.subTest(shape=(height, width)):
+                model.current_h_shape = (1, INNER, height, width)
+                x = torch.randn(1, height * width, INNER)
+                with torch.no_grad():
+                    actual = self.attn(x, context)
+                    expected = oracle(self.attn, x, context, self.w_k, self.w_v, [self.cond],
+                                      weight=0.7, region=region, region_size=(height, width))
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
 class TestIPAdapterPlusUncond(unittest.TestCase):

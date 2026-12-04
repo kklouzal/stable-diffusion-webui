@@ -5,7 +5,7 @@ from threading import RLock
 from typing import Union, Dict, Optional
 
 from .ipadapter_model import ImageEmbed, IPAdapterModel
-from ..enums import StableDiffusionVersion, TransformerID
+from ..enums import HiResFixOption, StableDiffusionVersion, TransformerID
 
 
 def get_block(model, flag):
@@ -112,6 +112,7 @@ class PlugableIPAdapter(torch.nn.Module):
         self.image_emb = None
         self.p_start = 0.0
         self.p_end = 1.0
+        self.hr_option = HiResFixOption.BOTH
         self.latent_width: int = 0
         self.latent_height: int = 0
         self.effective_region_mask = None
@@ -127,6 +128,7 @@ class PlugableIPAdapter(torch.nn.Module):
         self.reset()
         self.image_emb = None
         self.effective_region_mask = None
+        self.hr_option = HiResFixOption.BOTH
         self.latent_width = self.latent_height = 0
 
     @torch.no_grad()
@@ -141,12 +143,14 @@ class PlugableIPAdapter(torch.nn.Module):
         latent_height: int,
         effective_region_mask: Optional[torch.Tensor],
         dtype=torch.float32,
+        hr_option: HiResFixOption = HiResFixOption.BOTH,
     ):
         global current_model
         current_model = model
 
         self.p_start = start
         self.p_end = end
+        self.hr_option = hr_option
         self.latent_width = latent_width
         self.latent_height = latent_height
         self.effective_region_mask = effective_region_mask
@@ -223,11 +227,11 @@ class PlugableIPAdapter(torch.nn.Module):
             return out
 
         _, sequence_length, _ = out.shape
-        mask = self.region_masks.get((sequence_length, out.device))
-        if mask is None:
-            # sequence_length = mask_h * mask_w
-            # sequence_length = (latent_height * factor) * (latent_height * factor)
-            # sequence_length = (latent_height * latent_height) * factor ^ 2
+        spatial_shape = getattr(current_model, "current_h_shape", None)
+        if spatial_shape is not None and spatial_shape[-2] * spatial_shape[-1] == sequence_length:
+            mask_h, mask_w = spatial_shape[-2:]
+        else:
+            # Keep the latent-aspect fallback for calls without a matching UNet block shape.
             factor = math.sqrt(sequence_length / (self.latent_width * self.latent_height))
             assert (
                 factor > 0
@@ -235,13 +239,19 @@ class PlugableIPAdapter(torch.nn.Module):
             mask_h = int(self.latent_height * factor)
             mask_w = int(self.latent_width * factor)
 
+        key = (sequence_length, out.device)
+        cached = self.region_masks.get(key)
+        if cached is None or cached[:2] != (mask_h, mask_w):
             # (1, mask_h * mask_w, 1): broadcast over the call's rows and channels.
             mask = torch.nn.functional.interpolate(
                 self.effective_region_mask.to(out.device),
                 size=(mask_h, mask_w),
                 mode="bilinear",
             ).view(1, -1, 1)
-            self.region_masks[(sequence_length, out.device)] = mask
+            # The same number of tokens can come from a different aspect ratio.
+            self.region_masks[key] = (mask_h, mask_w, mask)
+        else:
+            mask = cached[2]
         return out * mask
 
     def attn_eval(
@@ -284,6 +294,7 @@ class PlugableIPAdapter(torch.nn.Module):
             if (
                 current_sampling_percent < self.p_start
                 or current_sampling_percent > self.p_end
+                or self.hr_option.disabled_on_pass(getattr(current_model, "is_in_high_res_fix", False))
                 or weight == 0.0
             ):
                 return None

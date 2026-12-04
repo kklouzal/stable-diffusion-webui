@@ -47,7 +47,8 @@ from scripts.hook import restore_secondary_hijacks
 
 
 def clear_all_secondary_control_models(m):
-    restore_secondary_hijacks(m)
+    if m is not None:
+        restore_secondary_hijacks(m)
     clear_all_lllite()
     clear_all_ip_adapter()
 
@@ -775,6 +776,9 @@ class Script(scripts.Script, metaclass=(
         return h, w, hr_y, hr_x
 
     def controlnet_main_entry(self, p):
+        # Output callbacks and maps belong to this request even if the previous cleanup failed.
+        self.post_processors = []
+        self.detected_map = []
         sd_ldm = p.sd_model
         unet = sd_ldm.model.diffusion_model
         self.noise_modifier = None
@@ -964,6 +968,7 @@ class Script(scripts.Script, metaclass=(
                     latent_width=w // 8,
                     latent_height=h // 8,
                     effective_region_mask=param.effective_region_mask,
+                    hr_option=param.hr_option,
                 )
             if param.control_model_type == ControlModelType.Controlllite:
                 param.control_model.hook(
@@ -1044,26 +1049,34 @@ class Script(scripts.Script, metaclass=(
         return
 
     def postprocess(self, p, processed, *args):
-        sd_ldm = p.sd_model
-        unet = sd_ldm.model.diffusion_model
-
-        clear_all_secondary_control_models(unet)
-
+        detected_maps = self.detected_map or ()
+        self.detected_map = []
+        self.post_processors = []
         self.noise_modifier = None
+        self.enabled_units.clear()
+        p.controlnet_vae_cache = None
+
+        network = self.latest_network
+        sd_ldm = p.sd_model
+        # A failed VAE retry can retire the checkpoint before script cleanup reaches this request.
+        unet = sd_ldm.model.diffusion_model if sd_ldm is not None else None
+        clear_all_secondary_control_models(unet)
 
         for control_lora in getattr(p, 'controlnet_control_loras', []):
             unbind_control_lora(control_lora)
         p.controlnet_control_loras = []
 
-        self.post_processors = []
-        setattr(p, 'controlnet_vae_cache', None)
+        if network is None:
+            return
+        network.restore()
+        self.latest_network = None
+        if sd_ldm is None:
+            return
 
         processor_params_flag = (', '.join(getattr(processed, 'extra_generation_params', []))).lower()
 
-        self.enabled_units.clear()
-
-        if shared.opts.data.get("control_net_detectmap_autosaving", False) and self.latest_network is not None:
-            for detect_map, module in self.detected_map:
+        if shared.opts.data.get("control_net_detectmap_autosaving", False):
+            for detect_map, module in detected_maps:
                 detectmap_dir = os.path.join(shared.opts.data.get("control_net_detectedmap_dir", ""), module)
                 if not os.path.isabs(detectmap_dir):
                     detectmap_dir = os.path.join(p.outpath_samples, detectmap_dir)
@@ -1072,26 +1085,18 @@ class Script(scripts.Script, metaclass=(
                     img = Image.fromarray(detect_map.clip(0, 255).astype(np.uint8))
                     save_image(img, detectmap_dir, module)
 
-        if self.latest_network is None:
-            return
-
         if not shared.opts.data.get("control_net_no_detectmap", False):
             if 'sd upscale' not in processor_params_flag:
-                if self.detected_map is not None:
-                    for detect_map, module in self.detected_map:
-                        if detect_map is None:
-                            continue
-                        detect_map = detect_map.copy()
-                        detect_map = external_code.visualize_inpaint_mask(detect_map)
-                        processed.images.extend([
-                            Image.fromarray(
-                                detect_map.clip(0, 255).astype(np.uint8)
-                            )
-                        ])
-
-        self.latest_network.restore()
-        self.latest_network = None
-        self.detected_map.clear()
+                for detect_map, module in detected_maps:
+                    if detect_map is None:
+                        continue
+                    detect_map = detect_map.copy()
+                    detect_map = external_code.visualize_inpaint_mask(detect_map)
+                    processed.images.extend([
+                        Image.fromarray(
+                            detect_map.clip(0, 255).astype(np.uint8)
+                        )
+                    ])
 
         # No gc.collect()/torch_gc() here: request-end memory release is the core
         # pipeline's policy; forcing it again per request only churns the allocator.

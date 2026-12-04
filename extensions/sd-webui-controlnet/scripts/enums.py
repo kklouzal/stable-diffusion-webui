@@ -204,6 +204,9 @@ class HiResFixOption(Enum):
     LOW_RES_ONLY = "Low res only"
     HIGH_RES_ONLY = "High res only"
 
+    def disabled_on_pass(self, is_hires: bool) -> bool:
+        return self is (HiResFixOption.LOW_RES_ONLY if is_hires else HiResFixOption.HIGH_RES_ONLY)
+
 
 class InputMode(Enum):
     # Single image to a single ControlNet unit.

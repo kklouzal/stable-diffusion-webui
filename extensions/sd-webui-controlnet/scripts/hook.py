@@ -176,15 +176,7 @@ class ControlParams:
         self.used_hint_inpaint_hijack = None
 
     def disabled_by_hr_option(self, is_in_high_res_fix: bool) -> bool:
-        if self.hr_option == HiResFixOption.BOTH:
-            control_disabled = False
-        elif self.hr_option == HiResFixOption.LOW_RES_ONLY:
-            control_disabled = is_in_high_res_fix
-        elif self.hr_option == HiResFixOption.HIGH_RES_ONLY:
-            control_disabled = not is_in_high_res_fix
-        else:
-            assert False, "NOTREACHED"
-        return control_disabled
+        return self.hr_option.disabled_on_pass(is_in_high_res_fix)
 
     def apply_effective_region_mask(self, out: torch.Tensor) -> torch.Tensor:
         if self.effective_region_mask is None:
@@ -1336,6 +1328,7 @@ class UnetHook(nn.Module):
             # Only detach the wrapper installed by this owner. If another actor
             # changed model.forward, leave that live callable untouched.
             if model.forward is wrapper and wrapper is self._forward_hook_wrapper:
+                restore_secondary_hijacks(model)
                 model.forward = model._controlnet_forward_hook_baseline
                 del model._controlnet_forward_hook_baseline
                 del model._controlnet_forward_hook_owner
