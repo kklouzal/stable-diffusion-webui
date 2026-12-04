@@ -965,6 +965,9 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
     with openclaw_cache_epochs.epoch_transaction():
         with _network_application_lock:
             publication_started = time.perf_counter()
+            # Applying an incompatible adapter can fail after a successful parse. Leave the previous
+            # parsed cache and its eviction order intact until the application has committed.
+            _publish_applied_state(prepared, emb_db=emb_db)
             for source_key, net in staged_publications:
                 canonical_path = source_key[0]
                 stale_keys = [key for key in networks_in_memory if key != source_key and key[0] == canonical_path]
@@ -979,7 +982,6 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
                 openclaw_cache_epochs.bump_epoch("lora_source_epoch", reason="published")
                 for source_key, _net in staged_publications:
                     openclaw_cache_epochs.observe("E12", "publish", reason="published", semantic_key=source_key)
-            _publish_applied_state(prepared, emb_db=emb_db)
             _publish_infotext_hashes(prepared)
 
     purge_networks_from_memory()

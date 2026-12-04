@@ -272,6 +272,39 @@ def test_in_memory_cache_evicts_least_recently_requested(lora_networks, monkeypa
     assert [key[0].rsplit("/", 1)[-1] for key in networks.networks_in_memory] == ["c.safetensors", "a.safetensors"]
 
 
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_rejected_lora_application_preserves_the_parsed_cache(lora_networks, monkeypatch, tmp_path, capacity):
+    import torch
+    from safetensors.torch import save_file
+
+    networks = lora_networks
+    key = "diffusion_model_layer"
+    layer = torch.nn.Linear(1, 1, bias=False)
+    layer.network_layer_name = key
+    monkeypatch.setattr(networks.shared.sd_model, "network_layer_mapping", {key: layer})
+    monkeypatch.setitem(networks.shared.opts.data, "lora_in_memory_limit", capacity)
+    paths = {name: tmp_path / f"{name}.safetensors" for name in ("working", "other")}
+    disks = {name: SimpleNamespace(filename=str(path), shorthash="", read_hash=lambda: None) for name, path in paths.items()}
+    monkeypatch.setattr(networks, "available_networks", disks)
+    monkeypatch.setattr(networks, "available_network_aliases", disks)
+    save_file({key + ".diff": torch.ones(1, 1)}, paths["working"])
+    assert networks.load_networks(["working"])
+    before_cache = list(networks.networks_in_memory.items())
+    before_epochs = (_epoch(networks, "lora_source_epoch"), _epoch(networks, "lora_applied_epoch"))
+    before_weights = layer.weight.detach().clone()
+    before_active = list(networks.loaded_networks)
+
+    # A rejected replacement must keep the working revision. A rejected distinct source must not grow the cache.
+    for name, path in paths.items():
+        save_file({key + ".diff": torch.ones(2, 1)}, path)
+        with pytest.raises(RuntimeError, match=rf"LoRA {name} cannot be applied.*delta shape"):
+            networks.load_networks([name])
+        assert list(networks.networks_in_memory.items()) == before_cache
+        assert (_epoch(networks, "lora_source_epoch"), _epoch(networks, "lora_applied_epoch")) == before_epochs
+        assert networks.loaded_networks == before_active
+        assert torch.equal(layer.weight, before_weights)
+
+
 def test_alias_switch_reuses_source_tensors_and_multiplier_owner(lora_networks, monkeypatch):
     networks = lora_networks
     base, _module, tensor_payload = _base_network(networks)
