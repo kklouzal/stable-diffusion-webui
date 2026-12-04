@@ -84,6 +84,11 @@ class ExtraNetwork:
         pass
 
 
+def _registered_network(name):
+    network = extra_network_registry.get(name)
+    return extra_network_aliases.get(name) if network is None else network
+
+
 def lookup_extra_networks(extra_network_data):
     """returns a dict mapping ExtraNetwork objects to lists of arguments for those extra networks.
 
@@ -105,11 +110,7 @@ def lookup_extra_networks(extra_network_data):
     res = {}
 
     for extra_network_name, extra_network_args in list(extra_network_data.items()):
-        extra_network = extra_network_registry.get(extra_network_name, None)
-        alias = extra_network_aliases.get(extra_network_name, None)
-
-        if alias is not None and extra_network is None:
-            extra_network = alias
+        extra_network = _registered_network(extra_network_name)
 
         if extra_network is None:
             logging.info(f"Skipping unknown extra network: {extra_network_name}")
@@ -198,6 +199,10 @@ def parse_prompt(prompt):
         name = m.group(1)
         args = m.group(2)
 
+        # Group equivalent spellings before their lexical order is lost.
+        network = _registered_network(name)
+        if network is not None and extra_network_registry.get(network.name) is network:
+            name = network.name
         res[name].append(ExtraNetworkParams(items=args.split(":")))
 
         return ""

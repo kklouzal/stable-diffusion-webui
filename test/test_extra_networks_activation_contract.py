@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from modules import extra_networks
 
@@ -183,3 +184,68 @@ def test_disabled_networks_clear_prior_and_configured_state_except_training_hype
     extra_networks.activate(processing, data, for_hires=True)
     assert shared.loaded_hypernetworks == [current_training]
     assert lora_calls == [[], []]
+
+
+
+def test_interleaved_lora_aliases_keep_the_lexical_ia3_weight_and_duplicates(registry, lora_networks):
+    networks = lora_networks
+    key = "diffusion_model_test"
+    layer = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        layer.weight.fill_(2)
+
+    def adapter(name, module, tensors):
+        net = networks.network.Network(name, SimpleNamespace(filename=f"{name}.safetensors"))
+        weights = networks.network.NetworkWeights(name, key, tensors, layer)
+        net.modules[key] = module(net, weights)
+        return net
+
+    full = networks.network_full.NetworkModuleFull
+    adapters = {
+        "a": adapter("a", full, {"diff": torch.tensor([[1.0]])}),
+        "b": adapter("b", networks.network_ia3.NetworkModuleIa3, {"weight": torch.tensor([0.5]), "on_input": torch.tensor(False)}),
+        "c": adapter("c", full, {"diff": torch.tensor([[2.0]])}),
+    }
+
+    class OrderedLoRA(extra_networks.ExtraNetwork):
+        def activate(self, _processing, params):
+            networks.loaded_networks[:] = [adapters[item.items[0]] for item in params]
+
+    lora = OrderedLoRA("lora")
+    extra_networks.register_extra_network(lora)
+    extra_networks.register_extra_network_alias(lora, "lyco")
+
+    mixed = "first<lora:a><lyco:b><lora:c><lora:a>"
+    stripped, data = extra_networks.parse_prompt(mixed)
+    assert stripped == "first"
+    extra_networks.activate(SimpleNamespace(scripts=None), data)
+
+    # IA3 acts on W after the first additive adapter. All operations here
+    # are exactly representable, so reordering cannot hide behind rounding.
+    with torch.no_grad():
+        merged, bias = networks.network_merge_loaded_deltas(layer, key)
+    assert torch.equal(merged, torch.tensor([[(2 + 1) * 1.5 + 2 + 1]]))
+    assert bias is None
+
+    # Batch prompts with identical effective adapters may use different alias spellings.
+    same = "second<lora:a><lora:b><lyco:c><lyco:a>"
+    assert extra_networks.parse_prompts([mixed, same])[0] == ["first", "second"]
+    with pytest.raises(ValueError, match="Different extra networks"):
+        extra_networks.parse_prompts([mixed, "second<lora:a><lora:c><lyco:b><lora:a>"])
+
+
+def test_alias_canonicalization_preserves_unknown_and_unregistered_alias_handling(registry):
+    events = []
+    lora = RecordingNetwork("lora", events)
+    primary = RecordingNetwork("lyco", events)
+    alias_only = RecordingNetwork("alias_only", events)
+    extra_networks.register_extra_network(lora)
+    extra_networks.register_extra_network(primary)
+    extra_networks.register_extra_network_alias(lora, "lyco")
+    extra_networks.register_extra_network_alias(alias_only, "alias")
+
+    stripped, data = extra_networks.parse_prompt("prompt<unknown:plain><lyco:primary><alias:alias only>")
+    assert stripped == "prompt"
+    assert [params.items for params in data["unknown"]] == [["plain"]]
+    extra_networks.activate(SimpleNamespace(scripts=None), data)
+    assert events == [("lyco", [["primary"]]), ("alias_only", [["alias only"]]), ("lora", [])]
