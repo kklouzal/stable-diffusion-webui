@@ -140,3 +140,67 @@ def test_init_mask_is_prepare_image_mask(harness):  # noqa: F811
     assert np.array_equal(np.asarray(expected), oracle)
     assert p.extra_generation_params["Mask mode"] == "Inpaint not masked"
     assert "Mask blur" in p.extra_generation_params
+
+
+def test_loopback_original_fill_samples_the_new_init_latent(harness):  # noqa: F811
+    size = (64, 48)
+    p = harness.make([_random_image("RGB", size, 91)], image_mask=_half_mask(size), inpainting_fill=2)
+    p.inpainting_fill = 1  # Loopback switches to original content on its next iteration.
+    p.init_images = [_random_image("RGB", size, 92)]
+    p.init([""], [2], [2])
+    current = p.init_latent.clone()
+    p.rng = SimpleNamespace(next=lambda: torch.zeros_like(current))
+    p.scripts = None
+    p.initial_noise_multiplier = 1.0
+    p.sampler.sample_img2img = lambda p_, latent, *_args, **_kwargs: latent
+    assert torch.equal(p.sample(None, None, [2], [2], 0.0, [""]), current)
+
+
+def test_unmasked_reinit_releases_generated_mask_overlay_and_crop(harness):  # noqa: F811
+    size = (64, 48)
+    p = harness.make([_random_image("RGB", size, 93)], image_mask=_half_mask(size), inpaint_full_res=True)
+    assert p.overlay_images and p.paste_to is not None and p.mask is not None
+    p.image_mask = None
+    p.init([""], [2], [2])
+    assert p.overlay_images is None and p.paste_to is None and p.mask_for_overlay is None
+    assert p.mask is None and p.nmask is None
+
+
+def test_unmasked_reinit_preserves_caller_replacements(harness):  # noqa: F811
+    size = (64, 48)
+    crop = (0, 0, 32, 24)
+    p = harness.make([_random_image("RGB", size, 95)], image_mask=_half_mask(size), paste_to=crop)
+    overlay = [Image.new('RGBA', size)]
+    replacement_mask = torch.ones_like(p.mask)
+    p.overlay_images, p.mask = overlay, replacement_mask
+    p.image_mask = None
+    p.init([""], [2], [2])
+    assert p.overlay_images is overlay and p.paste_to is crop and p.mask is replacement_mask
+
+
+def test_latent_resize_inpaint_encodes_source_mask_before_stretching(harness):  # noqa: F811
+    source = _random_image('RGB', (32, 24), 96)
+    mask_bytes = np.full((24, 32), 64, dtype=np.uint8)
+    mask_bytes[:, 16:] = 192
+    model = harness.model
+    model.is_sdxl_inpaint = True
+    model.dtype = torch.float32
+    model.encode_first_stage = lambda image: torch.nn.functional.avg_pool2d(image, 8)
+    model.get_first_stage_encoding = lambda encoded: encoded
+    p = harness.make([source], width=64, height=48, resize_mode=3, image_mask=Image.fromarray(mask_bytes),
+                     mask_round=False, inpainting_fill=1)
+    mask = torch.from_numpy(mask_bytes.copy())[None, None].float() / 255.0
+    source_pixels = harness.encoded[0] * 2 - 1
+    masked = model.encode_first_stage(source_pixels * (1 - mask))
+    expected = torch.cat([torch.nn.functional.interpolate(mask, (6, 8)),
+                          torch.nn.functional.interpolate(masked, (6, 8), mode='bilinear', align_corners=False)], dim=1)
+    torch.testing.assert_close(p.image_conditioning, expected)
+
+
+def test_latent_resize_edit_conditions_on_the_target_grid(harness):  # noqa: F811
+    harness.model.cond_stage_key = 'edit'
+    harness.model.encode_first_stage = lambda image: SimpleNamespace(mode=lambda: torch.nn.functional.avg_pool2d(image, 8))
+    p = harness.make([_random_image('RGB', (32, 24), 97)], width=64, height=48, resize_mode=3)
+    expected = torch.nn.functional.interpolate(torch.nn.functional.avg_pool2d(harness.encoded[0] * 2 - 1, 8),
+                                               (6, 8), mode='bilinear', align_corners=False)
+    torch.testing.assert_close(p.image_conditioning, expected)

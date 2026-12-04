@@ -349,3 +349,27 @@ def test_taesd_init_tracks_encoder_file_identity(harness, monkeypatch):
     assert not harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
     assert harness.make([raw]).openclaw_img2img_init_cache_stats["last_hit"]
     assert len(harness.encoded) == 3
+
+
+def test_palette_alpha_changes_invalidate_the_init_latent(harness):
+    transparent = Image.new("P", (64, 48))
+    transparent.putpalette(bytes((80, 40, 20, 0)), rawmode="RGBA")
+    opaque = transparent.copy()
+    opaque.putpalette(bytes((80, 40, 20, 255)), rawmode="RGBA")
+    harness.make([transparent])
+    result = harness.make([opaque])
+    assert not result.openclaw_img2img_init_cache_stats['last_hit']
+    assert len(harness.encoded) == 2 and not torch.equal(*harness.encoded)
+    assert harness.make([opaque.copy()]).openclaw_img2img_init_cache_stats['last_hit']
+
+
+def test_unmasked_cache_hit_preserves_current_overlay(harness):
+    image = _random_image('RGB', (64, 48), 94)
+    overlay = Image.new('RGBA', image.size, (1, 2, 3, 255))
+    harness.make([image], overlay_images=[overlay])
+    without_overlay = harness.make([image])
+    assert without_overlay.openclaw_img2img_init_cache_stats['last_hit']
+    assert without_overlay.overlay_images is None
+    different = Image.new('RGBA', image.size, (4, 5, 6, 255))
+    with_overlay = harness.make([image], overlay_images=[different])
+    assert with_overlay.overlay_images == [different]

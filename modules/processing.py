@@ -33,7 +33,7 @@ import modules.sd_vae as sd_vae
 from ldm.data.util import AddMiDaS
 from ldm.models.diffusion.ddpm import LatentDepth2ImageDiffusion
 
-from einops import repeat, rearrange
+from einops import repeat
 from blendmodes.blend import blendLayers, BlendType
 
 
@@ -206,7 +206,8 @@ def _conditioning_extra_network_data(extra_network_data):
 
 
 # color_corrections is cached separately: only when the request computed it (a caller's preset value is its own).
-_IMG2IMG_INIT_CACHE_ATTRS = ("init_latent", "image_conditioning", "mask", "nmask", "mask_for_overlay", "overlay_images", "paste_to")
+# Only unmasked requests enter this cache. Compositing state belongs to its caller.
+_IMG2IMG_INIT_CACHE_ATTRS = ("init_latent", "image_conditioning")
 
 
 def _image_to_chw_float32_array(image, scale_to_signed=False):
@@ -423,27 +424,30 @@ class StableDiffusionProcessing:
 
         return txt2img_image_conditioning(self.sd_model, x, width or self.width, height or self.height)
 
-    def depth2img_image_conditioning(self, source_image):
-        # Use the AddMiDaS helper to Format our source image to suit the MiDaS model
+    def depth2img_image_conditioning(self, source_image, latent_image=None):
+        # AddMiDaS accepts one signed HWC image at a time via NumPy/OpenCV.
         transformer = AddMiDaS(model_type="dpt_hybrid")
-        transformed = transformer({"jpg": rearrange(source_image[0], "c h w -> h w c")})
-        midas_in = torch.from_numpy(transformed["midas_in"][None, ...]).to(device=shared.device)
-        midas_in = repeat(midas_in, "1 ... -> n ...", n=self.batch_size)
+        source_rows = source_image.permute(0, 2, 3, 1).to(device="cpu", dtype=torch.float32)
+        transformed = [transformer({"jpg": row})["midas_in"] for row in source_rows]
+        midas_in = torch.from_numpy(np.stack(transformed)).to(device=shared.device)
 
-        conditioning_image = images_tensor_to_samples(source_image*0.5+0.5, approximation_indexes.get(opts.sd_vae_encode_method))
-        conditioning = torch.nn.functional.interpolate(
-            self.sd_model.depth_model(midas_in),
-            size=conditioning_image.shape[2:],
-            mode="bicubic",
-            align_corners=False,
-        )
+        # Full VAE encoding can sample the posterior. Keep the draw even when resize mode 3
+        # supplies a different diffusion grid than the source image's encoded grid.
+        encoded = images_tensor_to_samples(source_image * 0.5 + 0.5, approximation_indexes.get(opts.sd_vae_encode_method))
+        target_size = encoded.shape[2:] if latent_image is None else latent_image.shape[2:]
+        batch_size = self.batch_size if latent_image is None else latent_image.shape[0]
+        midas_in = midas_in.expand(batch_size, -1, -1, -1)
+        depth = self.sd_model.depth_model(midas_in)
+        conditioning = torch.nn.functional.interpolate(depth, size=target_size, mode="bicubic", align_corners=False)
 
-        (depth_min, depth_max) = torch.aminmax(conditioning)
-        depth_range = depth_max - depth_min
-        if depth_range == 0:
-            return torch.zeros_like(conditioning)
-        conditioning = 2. * (conditioning - depth_min) / depth_range - 1.
-        return conditioning
+        depth_min, depth_max = torch.aminmax(conditioning.flatten(1), dim=1)
+        depth_min = depth_min[:, None, None, None]
+        depth_range = depth_max[:, None, None, None] - depth_min
+        # Bicubic interpolation can introduce rounding noise into an exactly constant map.
+        source_min, source_max = torch.aminmax(depth.flatten(1), dim=1)
+        flat = ((source_max - source_min) == 0)[:, None, None, None] | (depth_range == 0)
+        normalized = 2. * (conditioning - depth_min) / depth_range.masked_fill(flat, 1.) - 1.
+        return normalized.masked_fill_(flat, 0.)
 
     def edit_image_conditioning(self, source_image):
         conditioning_image = shared.sd_model.encode_first_stage(source_image).mode()
@@ -490,6 +494,10 @@ class StableDiffusionProcessing:
         # Encode the new masked image using first stage of network.
         conditioning_image = self.sd_model.get_first_stage_encoding(self.sd_model.encode_first_stage(conditioning_image))
 
+        # Latent resize encodes the original pixels and stretches their latent representation.
+        if getattr(self, "resize_mode", None) == 3 and conditioning_image.shape[-2:] != latent_image.shape[-2:]:
+            conditioning_image = torch.nn.functional.interpolate(conditioning_image, size=latent_image.shape[-2:], mode="bilinear", align_corners=False)
+
         # Create the concatenated conditioning tensor to be fed to `c_concat`
         conditioning_mask = torch.nn.functional.interpolate(conditioning_mask, size=latent_image.shape[-2:])
         conditioning_mask = conditioning_mask.expand(conditioning_image.shape[0], -1, -1, -1)
@@ -518,10 +526,13 @@ class StableDiffusionProcessing:
         source_image = devices.cond_cast_float(source_image)
 
         if isinstance(self.sd_model, LatentDepth2ImageDiffusion):
-            return self.depth2img_image_conditioning(source_image)
+            return self.depth2img_image_conditioning(source_image, latent_image)
 
         if self.sd_model.cond_stage_key == "edit":
-            return self.edit_image_conditioning(source_image)
+            conditioning = self.edit_image_conditioning(source_image)
+            if getattr(self, "resize_mode", None) == 3 and conditioning.shape[-2:] != latent_image.shape[-2:]:
+                conditioning = torch.nn.functional.interpolate(conditioning, size=latent_image.shape[-2:], mode="bilinear", align_corners=False)
+            return conditioning
 
         if self.sampler.conditioning_key in {'hybrid', 'concat'}:
             return self.inpainting_image_conditioning(source_image, latent_image, image_mask=image_mask, round_image_mask=round_image_mask)
@@ -530,7 +541,7 @@ class StableDiffusionProcessing:
             return self.unclip_image_conditioning(source_image)
 
         # is_sdxl_inpaint
-        return self.inpainting_image_conditioning(source_image, latent_image, image_mask=image_mask)
+        return self.inpainting_image_conditioning(source_image, latent_image, image_mask=image_mask, round_image_mask=round_image_mask)
 
     def init(self, all_prompts, all_seeds, all_subseeds):
         pass
@@ -1960,6 +1971,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
     init_latent: torch.Tensor = field(default=None, init=False)
     # "latent noise" fill: (unfilled init latent, seeds of the noise filled into init_latent); sample() refills per batch.
     latent_noise_fill: tuple = field(default=None, init=False)
+    _generated_inpaint_state: dict = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -2158,6 +2170,13 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
     def init(self, all_prompts, all_seeds, all_subseeds):
         self.extra_generation_params["Denoising strength"] = self.denoising_strength
+        # Loopback reuses this processing object with its previous result as the next input.
+        self.latent_noise_fill = None
+        if self._generated_inpaint_state:
+            for field_name, previous in self._generated_inpaint_state.items():
+                if getattr(self, field_name) is previous:
+                    setattr(self, field_name, None)
+        self._generated_inpaint_state = {} if self.image_mask is not None else None
 
         self.image_cfg_scale: float = self.image_cfg_scale if shared.sd_model.cond_stage_key == "edit" else None
 
@@ -2165,6 +2184,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         crop_region = None
 
         image_mask = self.image_mask
+        source_conditioning_mask = None
 
         if image_mask is not None:
             # image_mask is passed in as RGBA by the legacy UI layer to support alpha masks,
@@ -2178,7 +2198,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
                 self.extra_generation_params["Mask blur"] = self.mask_blur
 
             if self.inpaint_full_res:
-                self.mask_for_overlay = image_mask
+                self._generated_inpaint_state["mask_for_overlay"] = self.mask_for_overlay = image_mask
                 mask = image_mask.convert('L')
                 crop_region = masking.get_crop_region_v2(mask, self.inpaint_full_res_padding)
                 if crop_region:
@@ -2186,7 +2206,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
                     x1, y1, x2, y2 = crop_region
                     mask = mask.crop(crop_region)
                     image_mask = images.resize_image(2, mask, self.width, self.height)
-                    self.paste_to = (x1, y1, x2-x1, y2-y1)
+                    self._generated_inpaint_state["paste_to"] = self.paste_to = (x1, y1, x2-x1, y2-y1)
                     self.extra_generation_params["Inpaint area"] = "Only masked"
                     self.extra_generation_params["Masked area padding"] = self.inpaint_full_res_padding
                 else:
@@ -2198,13 +2218,16 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
                     model_hijack.comments.append(massage)
                     logging.info(massage)
             else:
+                # The inpainting VAE sees source-sized pixels in latent resize mode.
+                if self.resize_mode == 3:
+                    source_conditioning_mask = image_mask
                 # resize_mode 3 stretches the init latent to the target size (bilinear), so the mask stretches too.
                 image_mask = images.resize_image(0 if self.resize_mode == 3 else self.resize_mode, image_mask, self.width, self.height)
                 np_mask = np.asarray(image_mask, dtype=np.float32)
                 np_mask = np.clip(np_mask * 2, 0, 255).astype(np.uint8)
-                self.mask_for_overlay = Image.fromarray(np_mask)
+                self._generated_inpaint_state["mask_for_overlay"] = self.mask_for_overlay = Image.fromarray(np_mask)
 
-            self.overlay_images = []
+            self._generated_inpaint_state["overlay_images"] = self.overlay_images = []
 
         latent_mask = self.latent_mask if self.latent_mask is not None else image_mask
 
@@ -2229,7 +2252,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
                 if crop_region is None and self.resize_mode == 3 and image.size != (self.width, self.height):
                     overlay_image = image.resize((self.width, self.height), resample=images.LANCZOS)
                 if self.mask_for_overlay.size != overlay_image.size:
-                    self.mask_for_overlay = images.resize_image(self.resize_mode, self.mask_for_overlay, overlay_image.width, overlay_image.height)
+                    self._generated_inpaint_state["mask_for_overlay"] = self.mask_for_overlay = images.resize_image(self.resize_mode, self.mask_for_overlay, overlay_image.width, overlay_image.height)
                 image_masked = Image.new('RGBa', overlay_image.size)
                 image_masked.paste(overlay_image.convert("RGBA").convert("RGBa"), mask=ImageOps.invert(self.mask_for_overlay.convert('L')))
 
@@ -2263,8 +2286,10 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
 
         if len(imgs) == 1:
             repeat_init_latent = self.batch_size > 1
-            if self.overlay_images is not None:
+            if self.overlay_images is not None and len(self.overlay_images) == 1 and self.batch_size > 1:
                 self.overlay_images = self.overlay_images * self.batch_size
+                if self._generated_inpaint_state is not None:
+                    self._generated_inpaint_state["overlay_images"] = self.overlay_images
 
             if self.color_corrections is not None and len(self.color_corrections) == 1:
                 self.color_corrections = self.color_corrections * self.batch_size
@@ -2318,6 +2343,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
             init_mask = latent_mask
             latmask = _resize_latent_mask(init_mask, (self.init_latent.shape[3], self.init_latent.shape[2]), self.mask_round)
             self.mask, self.nmask = _latent_blend_masks(latmask, self.init_latent.shape[1])
+            self._generated_inpaint_state.update(mask=self.mask, nmask=self.nmask)
 
             if self.inpainting_fill == 2:
                 # Filled here with the first batch's seeds (what sample() would draw for it); sample() refills each later
@@ -2330,7 +2356,8 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
             elif self.inpainting_fill == 3:
                 self.init_latent = self.init_latent * self.mask
 
-        self.image_conditioning = self.img2img_image_conditioning((image * 2 - 1).to(devices.dtype_vae), self.init_latent, image_mask, self.mask_round)
+        conditioning_mask = image_mask if source_conditioning_mask is None else source_conditioning_mask
+        self.image_conditioning = self.img2img_image_conditioning((image * 2 - 1).to(devices.dtype_vae), self.init_latent, conditioning_mask, self.mask_round)
         self._store_img2img_init_cache(init_cache_key, init_cache_started, cache_extra_generation_params, add_color_corrections)
 
     def close(self):

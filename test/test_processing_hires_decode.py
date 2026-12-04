@@ -213,3 +213,53 @@ def test_latent_hires_conditioning_matches_the_sampled_latent(monkeypatch, kind,
         assert image_conditioning.shape == (1, 5, 1, 1)
     else:
         assert image_conditioning.shape == (1, 5, *x.shape[-2:])
+
+
+@pytest.mark.parametrize("dtype,target", [(torch.float32, (5, 7)), (torch.float32, (3, 4)), (torch.bfloat16, (3, 4))])
+def test_depth_conditioning_preserves_batch_rows_and_latent_grid(monkeypatch, dtype, target):
+    class DepthModel:
+        def depth_model(self, transformed):
+            # Keep input-dependent directional detail, and give the uniform input a nonzero constant map.
+            first_channels = transformed[:, :1]
+            constant = first_channels.amin(dim=(2, 3), keepdim=True) > 0.75
+            return torch.where(constant, 3.75, first_channels)
+
+    p = StableDiffusionProcessingTxt2Img.__new__(StableDiffusionProcessingTxt2Img)
+    p.batch_size = 3
+    model = DepthModel()
+    monkeypatch.setattr(processing, "LatentDepth2ImageDiffusion", DepthModel)
+    monkeypatch.setattr(type(p), "sd_model", model)
+    monkeypatch.setattr(shared, "device", torch.device("cpu"), raising=False)
+    monkeypatch.setattr(processing, "opts", SimpleNamespace(sd_vae_encode_method="Full"))
+    monkeypatch.setattr(devices, "unet_needs_upcast", False)
+    encoded = []
+
+    def sample_posterior(image, approximation):
+        encoded.append((image, approximation))
+        return torch.rand(len(image), 4, 3, 4)
+
+    monkeypatch.setattr(processing, "images_tensor_to_samples", sample_posterior)
+    horizontal = torch.linspace(-1, 1, 32).expand(3, 24, -1)
+    vertical = torch.linspace(-0.5, 0.25, 24)[None, :, None].expand(3, -1, 32)
+    source = torch.stack([horizontal, vertical, torch.ones_like(horizontal)]).to(dtype)
+    latents = torch.zeros(3, 4, *target)
+    rng = torch.get_rng_state()
+    try:
+        actual = p.img2img_image_conditioning(source, latents)
+        after = torch.get_rng_state()
+        torch.set_rng_state(rng)
+        torch.rand(3, 4, 3, 4)
+        assert torch.equal(torch.get_rng_state(), after)
+    finally:
+        torch.set_rng_state(rng)
+
+    assert len(encoded) == 1 and torch.equal(encoded[0][0], source * 0.5 + 0.5)
+    assert actual.shape == (3, 1, *target)
+    transform = processing.AddMiDaS(model_type="dpt_hybrid")
+    for index, image in enumerate(source[:2]):
+        row = transform({"jpg": image.float().permute(1, 2, 0)})["midas_in"]
+        depth = model.depth_model(torch.from_numpy(row[None]))
+        expected = torch.nn.functional.interpolate(depth, size=target, mode="bicubic", align_corners=False)[0]
+        lo, hi = torch.aminmax(expected)
+        assert torch.equal(actual[index], 2 * (expected - lo) / (hi - lo) - 1)
+    assert torch.equal(actual[2], torch.zeros_like(actual[2]))

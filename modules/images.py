@@ -922,11 +922,11 @@ def flatten(img, bgcolor):
 def pixel_fingerprint(image):
     """In-memory cache key of a PIL image's content: everything its pixel conversions read (mode, size, palette,
     transparency and the raw pixel bytes)."""
-    palette = image.getpalette() if image.mode in ("P", "PA") else None
+    palette = image.getpalette(None) if image.mode in ("P", "PA") else None
     return (
         image.mode,
         image.size,
-        tuple(palette) if palette is not None else None,
+        (getattr(image.palette, "mode", None), bytes(palette)) if palette is not None else None,
         image.info.get("transparency"),
         hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest(),
     )
