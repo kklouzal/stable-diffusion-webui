@@ -587,7 +587,9 @@ def _publish_applied_state(new_networks, emb_db=None):
                         openclaw_cache_epochs.bump_epoch("tokenizer_epoch", reason="other")
                     openclaw_cache_epochs.observe("E12", "reject", reason="other", semantic_key=wanted_key)
                     openclaw_cuda_graphs.note_lora_loaded()
-                    raise RuntimeError("LoRA application rollback failed closed") from rollback_error
+                    failure = RuntimeError("LoRA application rollback failed closed")
+                    failure.add_note(f"LoRA rollback raised {type(rollback_error).__name__} ({rollback_error})")
+                    raise failure from application_error
                 _applied_state_key = previous_key
                 loaded_bundle_embeddings = previous_bundles
                 openclaw_cache_epochs.observe("E12", "reject", reason="rejected", semantic_key=wanted_key)
