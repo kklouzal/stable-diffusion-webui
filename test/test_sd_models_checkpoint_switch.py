@@ -846,6 +846,52 @@ def test_rollback_rejects_a_different_external_vae_revision(monkeypatch, tmp_pat
     assert "model_loaded_callback" not in recorder.events
 
 
+@pytest.mark.parametrize("promoted", [False, True], ids=["configured-precision", "promoted-precision"])
+def test_failed_checkpoint_switch_certifies_external_vae_precision(monkeypatch, tmp_path, promoted):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True)
+    model, previous = _loaded_model(tmp_path)
+    if promoted:
+        sd_vae.retry_vae_precision(model, torch.float32, lambda: None)
+
+    vae_path, weights = _vae_file(tmp_path, 7)
+    save_file(weights, vae_path)
+    monkeypatch.setattr(sd_vae, "load_vae", _REAL_LOAD_VAE)
+    monkeypatch.setattr(sd_vae, "resolve_vae", lambda _filename: sd_vae.VaeResolution(vae_path))
+    monkeypatch.setattr(sd_vae, "vae_dict", {})
+    monkeypatch.setitem(shared.opts.data, "sd_vae_checkpoint_cache", 0)
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    sd_vae.reload_vae_weights(model, vae_file=vae_path)
+    expected = {key: value.clone() for key, value in model.first_stage_model.state_dict().items()}
+    if promoted:
+        assert any(not torch.equal(value, value.bfloat16().float()) for value in expected.values())
+
+    alternate, alternate_weights = _checkpoint("alternate", 2)
+    path = tmp_path / alternate.filename
+    save_file(alternate_weights, path)
+    alternate.filename = str(path)
+    primary_error = RuntimeError("Injected checkpoint apply failure")
+
+    def fail_alternate(state_dict):
+        if state_dict.source_file_key[0] == str(path):
+            raise primary_error
+
+    model.after_load_weights = fail_alternate
+    recorder.events.clear()
+    with pytest.raises(RuntimeError) as failure:
+        sd_models.reload_model_weights(model, alternate)
+    assert failure.value is primary_error
+    if promoted:
+        assert isinstance(failure.value.__cause__, RuntimeError)
+        assert "Previous VAE precision" in str(failure.value.__cause__)
+        assert sd_models.model_data.sd_model is None and model not in sd_models.model_data.loaded_sd_models
+        assert model.checkpoint_file_key is None and "model_loaded_callback" not in recorder.events
+    else:
+        assert failure.value.__cause__ is None
+        assert sd_models.model_data.sd_model is model and model.sd_checkpoint_info is previous
+        for key, tensor in model.first_stage_model.state_dict().items():
+            assert tensor.dtype == expected[key].dtype and torch.equal(tensor, expected[key])
+
+
 @pytest.mark.parametrize("was_loaded", [False, True], ids=["initial-load", "after-prior-load"])
 def test_fresh_checkpoint_with_a_changed_embedding_retires_before_commit(monkeypatch, tmp_path, was_loaded):
     from modules import hashes

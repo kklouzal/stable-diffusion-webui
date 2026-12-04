@@ -1622,6 +1622,7 @@ def _reload_model_weights(sd_model, info, forced_reload):
     previous_checkpoint = sd_model.sd_checkpoint_info
     previous_file_key = getattr(sd_model, "checkpoint_file_key", None)
     previous_vae_key = getattr(sd_model, "loaded_vae_file_key", None)
+    previous_vae_dtype = getattr(sd_model, "vae_runtime_dtype", devices.dtype_vae)
     reload_exc_info = None
     try:
         load_model_weights(sd_model, checkpoint_info, state_dict, timer)
@@ -1637,6 +1638,10 @@ def _reload_model_weights(sd_model, info, forced_reload):
                 raise RuntimeError(f"Previous checkpoint revision could not be restored: {previous_checkpoint.filename}")
             if getattr(sd_model, "loaded_vae_file_key", None) != previous_vae_key:
                 raise RuntimeError(f"Previous VAE revision could not be restored for checkpoint: {previous_checkpoint.filename}")
+            # A VAE installed after precision promotion may have had full-precision weights. Widening the
+            # normally configured rollback weights cannot recover the discarded bits.
+            if sd_model.vae_runtime_dtype != previous_vae_dtype:
+                raise RuntimeError(f"Previous VAE precision {previous_vae_dtype} could not be restored for checkpoint: {previous_checkpoint.filename}")
         except Exception as rollback_exception:
             _retire_failed_checkpoint_model(sd_model)
             print(f"Failed to restore previous checkpoint after reload failure; preserving original exception: {rollback_exception}", flush=True)

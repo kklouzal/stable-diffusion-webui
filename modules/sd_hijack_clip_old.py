@@ -42,10 +42,11 @@ def process_text_old(self: sd_hijack_clip.FrozenCLIPEmbedderWithCustomWordsBase,
                     i += 1
                 else:
                     emb_len = int(embedding.vec.shape[0])
-                    fixes.append((len(remade_tokens), embedding))
+                    if len(remade_tokens) < maxlen - 2:
+                        fixes.append((len(remade_tokens), embedding))
+                        used_custom_terms.append((embedding.name, embedding.checksum()))
                     remade_tokens += [0] * emb_len
                     multipliers += [mult] * emb_len
-                    used_custom_terms.append((embedding.name, embedding.checksum()))
                     i += embedding_length_in_tokens
 
             if len(remade_tokens) > maxlen - 2:

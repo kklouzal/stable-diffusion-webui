@@ -317,7 +317,8 @@ class EmbeddingsWithFixes(torch.nn.Module):
                 vec = embedding.vec[self.textual_inversion_key] if isinstance(embedding.vec, dict) else embedding.vec
                 # Cast to the embedding table's dtype below; a float32 text encoder keeps the vector's float32.
                 emb = vec
-                emb_len = min(tensor.shape[0] - offset - 1, emb.shape[0])
+                # Offsets index the payload between CLIP's start and end tokens.
+                emb_len = min(tensor.shape[0] - offset - 2, emb.shape[0])
                 tensor = torch.cat([tensor[0:offset + 1], emb[0:emb_len], tensor[offset + 1 + emb_len:]]).to(dtype=inputs_embeds.dtype)
 
             vecs.append(tensor)

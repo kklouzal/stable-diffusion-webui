@@ -189,3 +189,31 @@ def test_textual_inversion_vectors_take_the_embedding_table_dtype(monkeypatch, t
 
     assert out.dtype == table_dtype
     assert torch.equal(out[0, 2], vector[0].to(table_dtype))
+
+
+@pytest.mark.parametrize("ordinary_tokens,visible_rows", [(70, 4), (74, 1), (75, 0), (77, 0)])
+def test_legacy_embedding_respects_clip_payload(monkeypatch, ordinary_tokens, visible_rows):
+    from modules import sd_hijack_clip_old
+
+    monkeypatch.setattr(shared, "opts", SimpleNamespace(emphasis="Original"))
+    vector = torch.arange(8, dtype=torch.float32).reshape(4, 2) + 40
+    embedding = SimpleNamespace(vec=vector, name="fixture", checksum=lambda: "mock")
+    hijack = SimpleNamespace(embedding_db=SimpleNamespace(
+        find_embedding_at_position=lambda tokens, i: (embedding, 1) if tokens[i] == 2 else (None, None),
+    ))
+    tokenizer = SimpleNamespace(get_vocab=lambda: {"word": 1}, convert_tokens_to_string=str)
+    encoder = SimpleNamespace(
+        id_start=3, id_end=4, token_mults={}, hijack=hijack,
+        wrapped=SimpleNamespace(max_length=77, tokenizer=tokenizer),
+        tokenize=lambda texts: [[1] * ordinary_tokens + [2], [1]],
+    )
+    _, batch, used, _, hijack.fixes, _ = sd_hijack_clip_old.process_text_old(encoder, ["with TI", "plain"])
+    table = torch.nn.Embedding.from_pretrained(torch.arange(10, dtype=torch.float32).reshape(5, 2))
+    ids = torch.tensor(batch)
+    expected = table(ids)
+    if visible_rows:
+        expected[0, 1 + ordinary_tokens:1 + ordinary_tokens + visible_rows] = vector[:visible_rows]
+
+    out = sd_hijack.EmbeddingsWithFixes(table, hijack)(ids)
+    assert torch.equal(out, expected)
+    assert used == ([("fixture", "mock")] if visible_rows else [])
