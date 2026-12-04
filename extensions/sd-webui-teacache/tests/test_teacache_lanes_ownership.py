@@ -205,6 +205,103 @@ def test_alternating_ngms_batch_layouts_each_keep_their_own_lane(teacache):
     assert sorted(lane[0][0][0] for lane in session.residuals) == [(1, 4, 2, 2), (2, 4, 2, 2)]
 
 
+class _CountedEncoderBlock(torch.nn.Module):
+    def __init__(self, original):
+        super().__init__()
+        self.original = original
+        self.calls = 0
+
+    def forward(self, *args):
+        self.calls += 1
+        return self.original(*args)
+
+
+def _memo_fixture(teacache):
+    unet = FakeUNet()
+    _patch(teacache, unet)
+    unet.training = False
+    unet.time_embed = torch.nn.Identity().eval()
+    unet.label_emb = torch.nn.Identity().eval()
+    unet.input_blocks = torch.nn.ModuleList(_CountedEncoderBlock(block) for block in unet.input_blocks).eval()
+    teacache.shared.sd_model = SimpleNamespace(model=SimpleNamespace(diffusion_model=unet))
+    session = teacache.TeaCacheSession(threshold=1.0, max_consecutive=1, start=0.0, end=1.0, steps=10)
+    unet.session = session
+    teacache._set_cache(session)
+    return unet, session
+
+
+def _main_and_hidden(teacache, unet, use_memo, step, change=lambda: None, replay_rows=None):
+    row_memo = teacache.sd_unet_row_memo
+    x, timesteps, y = _inputs()
+    context = torch.zeros(2, 3, 8)
+    kwargs = dict(timesteps=timesteps, context=context, y=y)
+    plain_middle = unet.middle_block
+    _begin_step(teacache, step)
+    with torch.inference_mode():
+        if use_memo:
+            memo = row_memo.MainPassMemo(n_cond=1)
+            rec = memo.add_call(x, timesteps, {"crossattn": context, "vector": y})
+            with row_memo.recording(rec):
+                main = unet.forward(x, **kwargs)
+            rec.seal()
+        else:
+            main = unet.forward(x, **kwargs)
+
+        unet.middle_block = lambda h, emb, ctx: h * 3.0
+        try:
+            change()
+            if use_memo:
+                with row_memo.replaying(rec, replay_rows or rec.rows):
+                    if replay_rows is None:
+                        hidden = unet.forward(x, **kwargs)
+                    else:
+                        hidden = unet.forward(x[:replay_rows], **{k: v[:replay_rows] for k, v in kwargs.items()})
+            else:
+                hidden = unet.forward(x, **kwargs)
+        finally:
+            unet.middle_block = plain_middle
+    return main, hidden
+
+
+@pytest.mark.parametrize("main_hit", [False, True])
+def test_pag_reuses_only_the_encoder_prefix_that_teacache_actually_ran(teacache, main_hit):
+    outputs = []
+    counts = []
+    for use_memo in (False, True):
+        unet, session = _memo_fixture(teacache)
+        if main_hit:
+            _main_and_hidden(teacache, unet, use_memo=False, step=0)
+            session.consecutive_hits[session.lane] = 1  # force the hidden lane to refresh
+        original_counts = [block.calls for block in unet.input_blocks]
+        outputs.append(_main_and_hidden(teacache, unet, use_memo, step=1))
+        counts.append([block.calls - before for block, before in zip(unet.input_blocks, original_counts)])
+
+    assert all(torch.equal(reference, candidate) for reference, candidate in zip(*outputs))
+    assert counts[0] == ([2, 2, 1] if main_hit else [2, 2, 2])
+    assert counts[1] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("guard", ["epoch", "hook", "hypertile", "lowvram", "partial_replay"])
+def test_teacache_encoder_replay_falls_back_for_unsafe_scope(teacache, monkeypatch, guard):
+    unet, _ = _memo_fixture(teacache)
+    changes = {
+        "epoch": None,
+        "hook": lambda: unet.input_blocks[-1].register_forward_hook(lambda *_: None),
+        "hypertile": lambda: setattr(teacache.shared.sd_model.model, "__webui_hypertile_enabled", True),
+        "lowvram": lambda: setattr(teacache.shared.sd_model, "lowvram", True),
+        "partial_replay": lambda: None,
+    }
+    if guard == "epoch":
+        epochs = [0]
+        monkeypatch.setattr(teacache.openclaw_cache_epochs, "epoch_subset", lambda _: tuple(epochs))
+        changes["epoch"] = lambda: epochs.append(1)
+    _main_and_hidden(
+        teacache, unet, use_memo=True, step=0, change=changes[guard],
+        replay_rows=1 if guard == "partial_replay" else None,
+    )
+    assert [block.calls for block in unet.input_blocks] == [2, 2, 2]
+
+
 def test_session_counts_hits_per_lane(teacache):
     session = teacache.TeaCacheSession(threshold=1.0, max_consecutive=1, start=0.0, end=1.0, steps=10)
     signature = ((1, 2), "torch.float32", "cpu")

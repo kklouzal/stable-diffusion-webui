@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import Optional
 import threading
+from itertools import chain
 
 import torch
 from sgm.modules.diffusionmodules.openaimodel import timestep_embedding
 
 from modules import headless_ui as gr
-from modules import openclaw_cache_epochs, processing, script_callbacks, scripts, shared
+from modules import openclaw_cache_epochs, openclaw_nhwc_groupnorm, processing, script_callbacks, scripts, sd_unet_row_memo, shared
 from modules.sd_hijack_unet import th
 from modules.sd_sampler_step import sampler_step
 from modules.sd_samplers_common import setup_img2img_steps
@@ -460,6 +461,37 @@ class TeaCacheScript(scripts.Script):
         self.patched_unet = None
 
 
+def _encoder_memo_precision(unet, x):
+    """Preconditions for skipping the same encoder calls in a PAG replay."""
+    model = getattr(shared, "sd_model", None)
+    wrapper = getattr(model, "model", None)
+    cmd_opts = getattr(shared, "cmd_opts", None)
+    if (
+        getattr(wrapper, "diffusion_model", None) is not unet
+        or getattr(model, "lowvram", False)
+        or any(getattr(cmd_opts, key, False) for key in ("lowvram", "medvram", "medvram_sdxl"))
+        or sd_unet_row_memo.hypertile_unet_enabled(wrapper)
+        or torch.is_grad_enabled()
+        or unet.training
+        or x.device.type not in ("cpu", "cuda")
+    ):
+        return None
+    roots = (unet.input_blocks, unet.time_embed)
+    if unet.num_classes is not None:
+        roots += (unet.label_emb,)
+    if not all(isinstance(root, torch.nn.Module) for root in roots):
+        return None
+    modules = tuple(chain.from_iterable(root.modules() for root in roots))
+    if any(module.training for module in modules) or openclaw_nhwc_groupnorm.has_forward_hooks(*modules):
+        return None
+    # PAG and SEG affect the middle block. Include the surrounding precision
+    # mode so reuse also stays on the same numerical lane.
+    return (
+        torch.is_autocast_enabled(x.device.type), torch.get_autocast_dtype(x.device.type),
+        torch.get_float32_matmul_precision(),
+    )
+
+
 def _patched_forward_inner(
     self,
     x: torch.Tensor,
@@ -486,38 +518,61 @@ def _patched_forward_inner(
     if cache is None or cache.disabled_reason or kwargs or _unet_has_external_forward_hook(self):
         return _call_original_forward(self, x, timesteps=timesteps, context=context, y=y, **kwargs)
 
-    hs = []
-    t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False)
-    emb = self.time_embed(t_emb)
+    slot = sd_unet_row_memo.claim()
+    # TeaCache's existing PAG lanes use whole calls. Partial replay changes the
+    # residual-distance average and can change which inference path runs.
+    record = sd_unet_row_memo.can_record(slot, x)
+    replay = slot is not None and slot.replay and slot.rows == slot.rec.rows and slot.rec.prefix is not None
+    precision = _encoder_memo_precision(self, x) if record or replay else None
+    prefix = None
+    if replay and precision is not None:
+        cache.refresh_dependencies(self)
+        owner = (self, cache, cache._dependency_epochs, precision)
+        prefix = sd_unet_row_memo.replay_prefix(slot, owner, x, context, y)
 
-    if self.num_classes is not None:
-        assert y.shape[0] == x.shape[0]
-        emb = emb + self.label_emb(y)
+    encoded = None
+    if prefix is not None:
+        encoded = prefix.state
+        hs = list(encoded["first_skips"])
+        h = hs[-1]
+        emb = encoded["emb"]
+        first_block_residual = encoded["first_block_residual"]
+    else:
+        t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False)
+        emb = self.time_embed(t_emb)
+        if self.num_classes is not None:
+            assert y.shape[0] == x.shape[0]
+            emb = emb + self.label_emb(y)
 
-    h = x
+        first_skip = self.input_blocks[0](x, emb, context)
+        h = self.input_blocks[1](first_skip, emb, context)
+        hs = [first_skip, h]
+        cache.refresh_dependencies(self)
+        first_block_residual = h - first_skip
+        if record and precision is not None:
+            encoded = dict(emb=emb, first_skips=tuple(hs), first_block_residual=first_block_residual, tail_skips=None)
+            owner = (self, cache, cache._dependency_epochs, precision)
+            sd_unet_row_memo.attach_prefix(slot, sd_unet_row_memo.Prefix(owner, x, context, y, encoded))
 
-    # call first two blocks
-    h = self.input_blocks[0](h, emb, context)
-    hs.append(h)
-    original_h = h
-    h = self.input_blocks[1](h, emb, context)
-    hs.append(h)
-
-    cache.refresh_dependencies(self)
+    # Main and hidden paths always make independent cache decisions. A main
+    # cache hit only ran the first two blocks, while a full refresh ran all.
     signature = _call_signature(h, timesteps, context, y)
-    first_block_residual = h - original_h
     cache.update_condition(first_block_residual, signature, context, y)
-
-    # use cache or call full model
     cached_residual = cache.current_residual()
     if cached_residual is not None:
         h = h + cached_residual
     else:
         original_h = h
         try:
-            for module in self.input_blocks[2:]:
-                h = module(h, emb, context)
-                hs.append(h)
+            if prefix is not None and encoded["tail_skips"] is not None:
+                hs.extend(encoded["tail_skips"])
+                h = hs[-1]
+            else:
+                for module in self.input_blocks[2:]:
+                    h = module(h, emb, context)
+                    hs.append(h)
+                if record and encoded is not None:
+                    encoded["tail_skips"] = tuple(hs[2:])
             h = self.middle_block(h, emb, context)
             for module in self.output_blocks:
                 h = th.cat([h, hs.pop()], dim=1)

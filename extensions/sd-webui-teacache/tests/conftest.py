@@ -12,7 +12,7 @@ from types import ModuleType
 import pytest
 import torch
 
-from modules import openclaw_cache_epochs, sd_sampler_step
+from modules import openclaw_cache_epochs, openclaw_nhwc_groupnorm, sd_sampler_step, sd_unet_row_memo
 
 TEACACHE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "teacache.py"
 
@@ -46,6 +46,8 @@ def _install_stub_modules(monkeypatch):
     module("modules")
     monkeypatch.setitem(sys.modules, "modules.sd_sampler_step", sd_sampler_step)
     monkeypatch.setitem(sys.modules, "modules.openclaw_cache_epochs", openclaw_cache_epochs)
+    monkeypatch.setitem(sys.modules, "modules.openclaw_nhwc_groupnorm", openclaw_nhwc_groupnorm)
+    monkeypatch.setitem(sys.modules, "modules.sd_unet_row_memo", sd_unet_row_memo)
     module("modules.headless_ui", Row=lambda *a, **k: None, Slider=lambda *a, **k: None, Number=lambda *a, **k: None)
     module("modules.processing", StableDiffusionProcessing=object)
     module("modules.shared", loaded_hypernetworks=[])
