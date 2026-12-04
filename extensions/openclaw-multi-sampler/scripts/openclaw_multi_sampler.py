@@ -280,7 +280,6 @@ def _normalize_definition(data: dict[str, Any], *, require_name: bool = True) ->
 
 
 def _load_custom_defs() -> list[dict[str, Any]]:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not CUSTOM_FILE.exists():
         return []
     try:
