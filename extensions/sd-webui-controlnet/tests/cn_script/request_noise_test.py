@@ -3,12 +3,14 @@ process.sample() call from the batch's first image seed, not from the global RNG
 import importlib
 import types
 import unittest
+from unittest import mock
 
 import torch
 
 utils = importlib.import_module("extensions.sd-webui-controlnet.tests.utils", "utils")
 
 from modules import rng  # noqa: E402
+from scripts.controlnet import Script  # noqa: E402
 from scripts.hook import AbstractLowScaleModel, UnetHook  # noqa: E402
 
 hook_leak_test = importlib.import_module("extensions.sd-webui-controlnet.tests.cn_script.hook_leak_test")
@@ -64,6 +66,31 @@ class TestRequestNoise(unittest.TestCase):
         sampler = AbstractLowScaleModel()
         expected = sampler.sqrt_alphas_cumprod[500].float() * x0 + sampler.sqrt_one_minus_alphas_cumprod[500].float() * noise
         torch.testing.assert_close(sampler.q_sample(x0, t, noise), expected)
+
+    def test_refiner_uses_the_current_batch_lama_hint(self):
+        script = Script()
+        p = types.SimpleNamespace(refiner_checkpoint="refiner", sd_model=types.SimpleNamespace(
+            sqrt_alphas_cumprod=torch.full((1000,), 0.5),
+            sqrt_one_minus_alphas_cumprod=torch.full((1000,), 0.25),
+        ))
+        hints = [torch.full((1, *SHAPE[1:]), 2.0), torch.full((1, *SHAPE[1:]), -4.0), None]
+        setup_hints = iter(hints)
+
+        def setup_control(_p):
+            script.noise_modifier = next(setup_hints)
+
+        with mock.patch.object(script, "controlnet_hack", side_effect=setup_control) as setup:
+            script.process(p)
+            setup.assert_not_called()
+            for batch, hint in enumerate(hints):
+                with self.subTest(batch=batch):
+                    # Core installs a fresh RNG before invoking each before_process_batch hook.
+                    noise = torch.full(SHAPE, 8.0 + batch)
+                    p.rng = types.SimpleNamespace(next=lambda noise=noise: noise)
+                    script.before_process_batch(p)
+                    expected = noise if hint is None else 0.5 * hint + 0.25 * noise
+                    torch.testing.assert_close(p.rng.next(), expected)
+                    self.assertIsNone(script.noise_modifier)
 
 
 if __name__ == "__main__":

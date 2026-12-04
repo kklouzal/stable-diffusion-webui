@@ -407,8 +407,7 @@ def a1111_hires_size(width, height, hr_scale, hr_resize_x, hr_resize_y):
     p.extra_generation_params = {}
     p.truncate_x = p.truncate_y = 0
     p.applied_old_hires_behavior_to = None
-    with mock.patch("modules.processing.opts", types.SimpleNamespace(use_old_hires_fix_width_height=False)):
-        StableDiffusionProcessingTxt2Img.calculate_target_resolution(p)
+    StableDiffusionProcessingTxt2Img.calculate_target_resolution(p)
     return (p.hr_upscale_to_y // 8 - p.truncate_y) * 8, (p.hr_upscale_to_x // 8 - p.truncate_x) * 8
 
 
@@ -429,13 +428,39 @@ class TestHiresTargetDimensions(unittest.TestCase):
             (1024, 1024, 1.0, 1028, 1040),
             (1024, 768, 1.0, 1500, 1000),
         ]
-        for width, height, hr_scale, hr_resize_x, hr_resize_y in cases:
-            p = StableDiffusionProcessingTxt2Img.__new__(StableDiffusionProcessingTxt2Img)
-            p.width, p.height, p.enable_hr = width, height, True
-            p.hr_scale, p.hr_resize_x, p.hr_resize_y = hr_scale, hr_resize_x, hr_resize_y
-            h, w, hr_y, hr_x = Script.get_target_dimensions(p)
-            self.assertEqual((h, w), (height, width))
-            self.assertEqual((hr_y, hr_x), a1111_hires_size(width, height, hr_scale, hr_resize_x, hr_resize_y), (width, height, hr_scale, hr_resize_x, hr_resize_y))
+        with mock.patch("modules.processing.opts", types.SimpleNamespace(use_old_hires_fix_width_height=False)):
+            for width, height, hr_scale, hr_resize_x, hr_resize_y in cases:
+                p = StableDiffusionProcessingTxt2Img.__new__(StableDiffusionProcessingTxt2Img)
+                p.width, p.height, p.enable_hr = width, height, True
+                p.hr_scale, p.hr_resize_x, p.hr_resize_y = hr_scale, hr_resize_x, hr_resize_y
+                h, w, hr_y, hr_x = Script.get_target_dimensions(p)
+                self.assertEqual((h, w), (height, width))
+                self.assertEqual((hr_y, hr_x), a1111_hires_size(width, height, hr_scale, hr_resize_x, hr_resize_y), (width, height, hr_scale, hr_resize_x, hr_resize_y))
+
+    def test_legacy_dimensions_match_both_passes_before_and_after_core_init(self):
+        cases = [
+            (1024, 1024, (512, 512, 1024, 1024)),
+            (1280, 768, (448, 704, 768, 1280)),
+        ]
+        with mock.patch("modules.processing.opts", types.SimpleNamespace(use_old_hires_fix_width_height=True)):
+            for width, height, expected in cases:
+                with self.subTest(width=width, height=height):
+                    p = StableDiffusionProcessingTxt2Img.__new__(StableDiffusionProcessingTxt2Img)
+                    p.width, p.height, p.enable_hr = width, height, True
+                    p.extra_generation_params = {"Existing metadata": True}
+                    original = p.__dict__.copy()
+
+                    # ControlNet normally prepares hints before p.init() resolves the sizes.
+                    self.assertEqual(Script.get_target_dimensions(p), expected)
+                    self.assertEqual(p.__dict__, original)
+                    self.assertEqual(p.extra_generation_params, {"Existing metadata": True})
+
+                    p.calculate_target_resolution()
+                    self.assertEqual((p.height, p.width), expected[:2])
+                    self.assertEqual(((p.hr_upscale_to_y // 8 - p.truncate_y) * 8,
+                                      (p.hr_upscale_to_x // 8 - p.truncate_x) * 8), expected[2:])
+                    # Refiner workflows prepare ControlNet at the later before-process-batch hook.
+                    self.assertEqual(Script.get_target_dimensions(p), expected)
 
 
 class _FakeUNet:

@@ -1,5 +1,4 @@
 import functools
-import math
 import tracemalloc
 import os
 import logging
@@ -757,40 +756,21 @@ class Script(scripts.Script, metaclass=(
 
     @staticmethod
     def get_target_dimensions(p: StableDiffusionProcessing) -> Tuple[int, int, int, int]:
-        """Returns (h, w, hr_h, hr_w)."""
-        h = align_dim_latent(p.height)
-        w = align_dim_latent(p.width)
+        """Return the first-pass and hires latent dimensions in pixels (h, w, hr_h, hr_w)."""
+        if not isinstance(p, StableDiffusionProcessingTxt2Img) or not p.enable_hr:
+            h = align_dim_latent(p.height)
+            w = align_dim_latent(p.width)
+            return h, w, h, w
 
-        high_res_fix = (
-            isinstance(p, StableDiffusionProcessingTxt2Img)
-            and getattr(p, 'enable_hr', False)
-        )
-        if high_res_fix:
-            # The hires latent size (in pixels) that StableDiffusionProcessingTxt2Img.calculate_target_resolution and
-            # sample_hr_pass produce. This runs in process(), before p.init() computes hr_upscale_to_*/truncate_*, so it
-            # repeats that arithmetic: the upscale target (a scaled size is floored with the core's 1e-9 slack, since
-            # e.g. 800 * 1.15 == 919.9999999999999), the latent of that target, minus the latent rows/columns the
-            # core truncates when both resize dimensions are given (which keeps ceil(requested / 8) latents).
-            truncate_y = truncate_x = 0
-            if p.hr_resize_x == 0 and p.hr_resize_y == 0:
-                hr_y = math.floor(p.height * p.hr_scale + 1e-9)
-                hr_x = math.floor(p.width * p.hr_scale + 1e-9)
-            elif p.hr_resize_y == 0:
-                hr_y, hr_x = p.hr_resize_x * p.height // p.width, p.hr_resize_x
-            elif p.hr_resize_x == 0:
-                hr_y, hr_x = p.hr_resize_y, p.hr_resize_y * p.width // p.height
-            else:
-                if p.width / p.height < p.hr_resize_x / p.hr_resize_y:
-                    hr_y, hr_x = p.hr_resize_x * p.height // p.width, p.hr_resize_x
-                else:
-                    hr_y, hr_x = p.hr_resize_y, p.hr_resize_y * p.width // p.height
-                truncate_y = (hr_y - p.hr_resize_y) // 8
-                truncate_x = (hr_x - p.hr_resize_x) // 8
-            hr_y = align_dim_latent(hr_y) - truncate_y * 8
-            hr_x = align_dim_latent(hr_x) - truncate_x * 8
-        else:
-            hr_y = h
-            hr_x = w
+        # ControlNet can prepare hints before p.init(). Stock sizing may rewrite both passes' dimensions
+        # in legacy hires mode and write infotext, so resolve on a copy with its own metadata.
+        dimensions = copy(p)
+        dimensions.extra_generation_params = {}
+        StableDiffusionProcessingTxt2Img.calculate_target_resolution(dimensions)
+        h = align_dim_latent(dimensions.height)
+        w = align_dim_latent(dimensions.width)
+        hr_y = align_dim_latent(dimensions.hr_upscale_to_y) - dimensions.truncate_y * processing.opt_f
+        hr_x = align_dim_latent(dimensions.hr_upscale_to_x) - dimensions.truncate_x * processing.opt_f
 
         return h, w, hr_y, hr_x
 
@@ -1035,14 +1015,17 @@ class Script(scripts.Script, metaclass=(
         return
 
     def before_process_batch(self, p, *args, **kwargs):
-        if self.noise_modifier is not None:
-            p.rng = HackedImageRNG(rng=p.rng,
-                                   noise_modifier=self.noise_modifier,
-                                   sd_model=p.sd_model)
-        self.noise_modifier = None
+        # Refiner requests defer ControlNet setup until the batch's model is active. Its LaMa hint
+        # must modify this batch's RNG before sampling starts.
         if Script.process_has_sdxl_refiner(p):
             self.controlnet_hack(p)
-        return
+
+        noise_modifier = self.noise_modifier
+        self.noise_modifier = None
+        if noise_modifier is not None:
+            p.rng = HackedImageRNG(rng=p.rng,
+                                   noise_modifier=noise_modifier,
+                                   sd_model=p.sd_model)
 
     def before_hr(self, p, *args, **kwargs):
         # sample_hr_pass computes p.hr_c/p.hr_uc (calculate_hr_conds) after the hook's process_sample marked the
