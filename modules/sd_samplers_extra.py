@@ -1,8 +1,16 @@
 import functools
+import math
 
 import torch
 import tqdm
 import k_diffusion.sampling
+
+
+def _denoise_terminal(model, x, sigma, extra_args, callback):
+    denoised = model(x, sigma * x.new_ones([x.shape[0]]), **({} if extra_args is None else extra_args))
+    if callback is not None:
+        callback({'x': x, 'i': 0, 'sigma': sigma, 'sigma_hat': sigma, 'denoised': denoised})
+    return denoised
 
 
 def _terminal_step_denoises(sampler):
@@ -10,8 +18,7 @@ def _terminal_step_denoises(sampler):
 
     k-diffusion's DPM++ 2M SDE and 3M SDE assign `h` only on steps that do not end at sigma 0 but read it after every
     step, so such a schedule (one-step txt2img, img2img or hires fix with t_enc 0) raises UnboundLocalError. Longer
-    schedules run the original sampler unchanged. The range-based DPM solvers likewise need an explicit terminal
-    update when a single positive sigma leaves no integration interval."""
+    schedules run the original sampler unchanged."""
 
     @functools.wraps(sampler)
     @torch.no_grad()
@@ -22,10 +29,7 @@ def _terminal_step_denoises(sampler):
         if not torch.isfinite(sigmas[0]) or sigmas[0] <= 0:
             raise ValueError("Terminal denoising requires a positive finite starting sigma")
 
-        denoised = model(x, sigmas[0] * x.new_ones([x.shape[0]]), **({} if extra_args is None else extra_args))
-        if callback is not None:
-            callback({'x': x, 'i': 0, 'sigma': sigmas[0], 'sigma_hat': sigmas[0], 'denoised': denoised})
-        return denoised
+        return _denoise_terminal(model, x, sigmas[0], extra_args, callback)
 
     sample.openclaw_terminal_step_denoises = True
     return sample
@@ -36,24 +40,29 @@ for _name in ('sample_dpmpp_2m_sde', 'sample_dpmpp_3m_sde'):
         setattr(k_diffusion.sampling, _name, _terminal_step_denoises(getattr(k_diffusion.sampling, _name)))
 
 
-def _dpm_interval(sigmas):
-    # The solver integrates in log(sigma), through the last positive schedule value.
-    # A nonterminal stage in a chain ends at its handoff to the next stage.
-    return float(sigmas[-2] if sigmas[-1] == 0 else sigmas[-1]), float(sigmas[0])
+@torch.no_grad()
+def _sample_dpm_interval(solver, model, x, sigmas, extra_args, callback, disable, **options):
+    # The solver integrates in log(sigma). A flat stage has no positive interval to integrate,
+    # but an explicit trailing zero still requires a denoiser evaluation.
+    terminal = bool(sigmas[-1] == 0)
+    sigma_min = float(sigmas[-2] if terminal else sigmas[-1])
+    sigma_max = float(sigmas[0])
+    if not math.isfinite(sigma_max) or sigma_max <= 0:
+        raise ValueError("DPM interval requires a positive finite starting sigma")
+    if sigma_min == sigma_max:
+        return _denoise_terminal(model, x, sigmas[0], extra_args, callback) if terminal else x
+
+    return solver(model, x, sigma_min, sigma_max, extra_args=extra_args, callback=callback, disable=disable, **options)
 
 
-@_terminal_step_denoises
 def sample_dpm_fast(model, x, sigmas, extra_args=None, callback=None, disable=None, *, n, eta=0., s_noise=1.):
-    sigma_min, sigma_max = _dpm_interval(sigmas)
-    return k_diffusion.sampling.sample_dpm_fast(model, x, sigma_min, sigma_max, n, extra_args=extra_args,
-                                                callback=callback, disable=disable, eta=eta, s_noise=s_noise)
+    return _sample_dpm_interval(k_diffusion.sampling.sample_dpm_fast, model, x, sigmas, extra_args, callback, disable,
+                                n=n, eta=eta, s_noise=s_noise)
 
 
-@_terminal_step_denoises
 def sample_dpm_adaptive(model, x, sigmas, extra_args=None, callback=None, disable=None, eta=0., s_noise=1.):
-    sigma_min, sigma_max = _dpm_interval(sigmas)
-    return k_diffusion.sampling.sample_dpm_adaptive(model, x, sigma_min, sigma_max, extra_args=extra_args,
-                                                    callback=callback, disable=disable, eta=eta, s_noise=s_noise)
+    return _sample_dpm_interval(k_diffusion.sampling.sample_dpm_adaptive, model, x, sigmas, extra_args, callback,
+                                disable, eta=eta, s_noise=s_noise)
 
 
 @torch.no_grad()

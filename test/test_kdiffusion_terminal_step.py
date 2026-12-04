@@ -93,3 +93,32 @@ def test_invalid_terminal_range_is_rejected_before_denoising(sampling, start):
 
     with pytest.raises(ValueError, match="positive finite"):
         sd_samplers_extra.sample_dpm_fast(toy_model, torch.ones(1, 4, 2, 2), torch.tensor([start, 0.]), n=1)
+
+
+@pytest.mark.parametrize("name", ["sample_dpm_fast", "sample_dpm_adaptive"])
+@pytest.mark.parametrize("terminal", [False, True])
+def test_flat_dpm_stage_only_denoises_at_the_terminal_boundary(sampling, name, terminal):
+    from modules import sd_samplers_extra
+
+    x = torch.ones(2, 4, 2, 2)
+    sigmas = torch.tensor([1., 1., 0.] if terminal else [1., 1.])
+    options = {"n": len(sigmas) - 1} if name == "sample_dpm_fast" else {}
+    calls = []
+    callbacks = []
+
+    def model(latent, sigma, **kwargs):
+        calls.append(sigma)
+        return toy_model(latent, sigma, **kwargs)
+
+    actual = getattr(sd_samplers_extra, name)(model, x, sigmas, extra_args={"shift": 0.125},
+                                              callback=callbacks.append, disable=True, **options)
+    if terminal:
+        expected = toy_model(x, torch.ones(2), shift=0.125)
+        assert len(calls) == len(callbacks) == 1
+        assert torch.equal(calls[0], torch.ones(2))
+        assert callbacks[0]["i"] == 0 and callbacks[0]["sigma"] == 1
+        assert callbacks[0]["denoised"] is actual
+        assert torch.equal(actual, expected)
+    else:
+        assert not calls and not callbacks
+        assert actual is x
