@@ -49,6 +49,8 @@ def _sample_dpm_interval(solver, model, x, sigmas, extra_args, callback, disable
     sigma_max = float(sigmas[0])
     if not math.isfinite(sigma_max) or sigma_max <= 0:
         raise ValueError("DPM interval requires a positive finite starting sigma")
+    if not math.isfinite(sigma_min) or sigma_min <= 0:
+        raise ValueError("DPM interval requires a positive finite ending sigma")
     if sigma_min == sigma_max:
         return _denoise_terminal(model, x, sigmas[0], extra_args, callback) if terminal else x
 

@@ -122,3 +122,17 @@ def test_flat_dpm_stage_only_denoises_at_the_terminal_boundary(sampling, name, t
     else:
         assert not calls and not callbacks
         assert actual is x
+
+
+@pytest.mark.parametrize("name", ["sample_dpm_fast", "sample_dpm_adaptive"])
+@pytest.mark.parametrize("end", [float("nan"), float("inf"), -1.])
+def test_dpm_rejects_invalid_selected_endpoint_before_sampling(sampling, monkeypatch, name, end):
+    from modules import sd_samplers_extra
+
+    def unexpected_solver(*args, **kwargs):
+        pytest.fail("Invalid log-sigma interval reached the solver")
+
+    monkeypatch.setattr(sampling, name, unexpected_solver)
+    options = {"n": 2} if name == "sample_dpm_fast" else {}
+    with pytest.raises(ValueError, match="positive finite ending sigma"):
+        getattr(sd_samplers_extra, name)(toy_model, torch.ones(1, 4, 2, 2), torch.tensor([2., end, 0.]), **options)
