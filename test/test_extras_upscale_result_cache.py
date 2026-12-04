@@ -36,9 +36,16 @@ def extras(initialize, monkeypatch):
     return SimpleNamespace(post=post, run=run, scaler=scaler, calls=calls, shared=shared)
 
 
-def test_real_model_result_follows_weight_revision_and_tile_options(extras, tmp_path, monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_real_model_result_follows_weight_revision_and_tile_options(extras, tmp_path, monkeypatch, device):
     import numpy as np
+    import torch
+    from modules import devices
     from test.test_upscaler_model_cache import _write_tiny_esrgan
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    monkeypatch.setattr(devices, "device_esrgan", torch.device(device))
 
     path = tmp_path / "esrgan.safetensors"
     _write_tiny_esrgan(path, 1)
