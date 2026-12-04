@@ -29,7 +29,7 @@ def soft_inpainting():
         "modules.torch_utils": module("modules.torch_utils", float64=lambda _tensor: torch.float64),
         "modules.processing": module("modules.processing", uncrop=_uncrop, create_binary_mask=lambda image, round=True: image.convert('L')),
         "modules.images": module(
-            "modules.images", resize_image=lambda _mode, image, width, height: image.resize((width, height)),
+            "modules.images", LANCZOS=Image.Resampling.LANCZOS, resize_image=lambda _mode, image, width, height: image.resize((width, height)),
             flatten=lambda image, _color: image.convert('RGB'),
         ),
         "modules.shared": module("modules.shared", opts=SimpleNamespace(img2img_background_color="#ffffff")),
@@ -262,3 +262,47 @@ def test_masks_and_overlays_never_leak_into_a_later_batch_or_request(soft_inpain
     script.masks_for_overlay, script.overlay_images = ["done"], ["done"]
     script.postprocess(p, SimpleNamespace(), False, *SETTINGS)
     assert (script.masks_for_overlay, script.overlay_images) == (None, None)
+
+
+def test_hard_blend_endpoints_preserve_small_latents(soft_inpainting):
+    settings = soft_inpainting.SoftInpaintingSettings(*SETTINGS)
+    a = torch.full((1, 4, 1, 2), 0.00002)
+    b = a * -2
+    mask = torch.tensor([0., 1.]).expand(4, 1, 2)
+    actual = soft_inpainting.latent_blend(settings, a, b, mask)
+    assert torch.equal(actual[..., 0], a[..., 0])
+    assert torch.equal(actual[..., 1], b[..., 1])
+
+
+@pytest.mark.parametrize("decoded", [False, True])
+def test_latent_resize_soft_overlay_matches_output_grid(soft_inpainting, decoded):
+    script = soft_inpainting.Script()
+    p = _inpaint_full_res_processing(resize_mode=3, paste_to=None, init_latent=torch.zeros(1, 4, 8, 8),
+                                     nmask=torch.zeros(4, 8, 8))
+    samples = torch.zeros_like(p.init_latent)
+    samples.already_decoded = decoded
+    script.post_sample(p, SimpleNamespace(samples=samples), True, *SETTINGS)
+    assert script.masks_for_overlay[0].size == (64, 64)
+    assert script.overlay_images[0].size == (64, 64)
+    assert script.overlay_images[0].getextrema() == ((10, 10), (20, 20), (30, 30), (255, 255))
+
+
+def test_decoded_batch_uses_each_rows_mask(soft_inpainting):
+    script = soft_inpainting.Script()
+    masks = torch.tensor([0., 1.])[:, None, None, None].expand(2, 4, 8, 8)
+    p = _inpaint_full_res_processing(nmask=masks, paste_to=None, batch_size=2)
+    samples = torch.zeros(2, 3, 64, 64)
+    samples.already_decoded = True
+    script.post_sample(p, SimpleNamespace(samples=samples), True, *SETTINGS)
+    assert [m.getextrema() for m in script.masks_for_overlay] == [(0, 0), (255, 255)]
+    assert [im.getextrema()[-1] for im in script.overlay_images] == [(255, 255), (0, 0)]
+
+
+def test_zero_composite_threshold_distinguishes_changed_rows(soft_inpainting):
+    script = soft_inpainting.Script()
+    p = _inpaint_full_res_processing(batch_size=2, paste_to=None, init_latent=torch.zeros(2, 4, 8, 8))
+    samples = p.init_latent.clone()
+    samples[1].fill_(0.25)
+    with np.errstate(invalid='raise', divide='raise'):
+        script.post_sample(p, SimpleNamespace(samples=samples), True, 1, 0.5, 4, 0, 0., 2)
+    assert [m.getextrema() for m in script.masks_for_overlay] == [(0, 0), (255, 255)]

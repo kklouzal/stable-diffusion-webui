@@ -87,26 +87,18 @@ def split_grid(image: Image.Image, tile_w: int = 512, tile_h: int = 512, overlap
     non_overlap_width = tile_w - overlap
     non_overlap_height = tile_h - overlap
 
-    cols = math.ceil((w - overlap) / non_overlap_width)
-    rows = math.ceil((h - overlap) / non_overlap_height)
-
-    dx = (w - tile_w) / (cols - 1) if cols > 1 else 0
-    dy = (h - tile_h) / (rows - 1) if rows > 1 else 0
+    cols = 1 + (w - overlap - 1) // non_overlap_width
+    rows = 1 + (h - overlap - 1) // non_overlap_height
 
     grid = Grid([], tile_w, tile_h, w, h, overlap)
     for row in range(rows):
         row_images = []
 
-        y = int(row * dy)
-
-        if y + tile_h >= h:
-            y = h - tile_h
+        # Integer interpolation lands the last tile exactly on the edge. A single oversized tile stays right/bottom aligned.
+        y = row * (h - tile_h) // (rows - 1) if rows > 1 else min(0, h - tile_h)
 
         for col in range(cols):
-            x = int(col * dx)
-
-            if x + tile_w >= w:
-                x = w - tile_w
+            x = col * (w - tile_w) // (cols - 1) if cols > 1 else min(0, w - tile_w)
 
             tile = image.crop((x, y, x + tile_w, y + tile_h))
 

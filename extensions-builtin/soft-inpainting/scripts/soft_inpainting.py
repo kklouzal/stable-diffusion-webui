@@ -91,12 +91,14 @@ def latent_blend(settings, a, b, t):
     b_magnitude = torch.linalg.vector_norm(b, ord=2, dim=1, keepdim=True).to(float64(b)).pow_(settings.inpaint_detail_preservation) * t3
     desired_magnitude = a_magnitude
     desired_magnitude.add_(b_magnitude).pow_(1 / settings.inpaint_detail_preservation)
-    del a_magnitude, b_magnitude, t3, one_minus_t3
+    del a_magnitude, b_magnitude, one_minus_t3
 
     # Change the linearly interpolated image vectors' magnitudes to the value we want.
     # This is the last 64-bit operation.
     image_interp_scaling_factor = desired_magnitude
     image_interp_scaling_factor.div_(current_magnitude)
+    # The regularizer is for mixed vectors. A hard mask must preserve its selected latent exactly.
+    image_interp_scaling_factor.masked_fill_((t3 == 0) | (t3 == 1), 1.)
     image_interp_scaling_factor = image_interp_scaling_factor.to(result_type)
     image_interp_scaled = image_interp
     image_interp_scaled.mul_(image_interp_scaling_factor)
@@ -128,6 +130,34 @@ def get_modified_nmask(settings, nmask, sigma):
     return torch.pow(nmask, (sigma ** settings.mask_blend_power) * settings.mask_blend_scale)
 
 
+def _mask_rows(nmask, count):
+    # Core shares one CHW mask across the batch. Scripts may also supply one BCHW mask per sample.
+    masks = nmask[0][None] if nmask.ndim == 3 else nmask[:, 0]
+    if masks.ndim != 3 or masks.shape[0] not in (1, count):
+        raise ValueError(f"Expected a shared mask or one per overlay, got {tuple(nmask.shape)} for {count} overlays")
+    return masks.float()
+
+
+def _overlay_mask(mask_bytes, width, height):
+    import modules.images as images
+    import modules.processing as proc
+    from PIL import Image, ImageFilter
+
+    mask = images.resize_image(2, Image.fromarray(mask_bytes), width, height)
+    return proc.create_binary_mask(mask, round=False).filter(ImageFilter.GaussianBlur(radius=4))
+
+
+def _apply_overlay_mask(mask, overlay, paste_to):
+    import modules.processing as proc
+    from PIL import Image, ImageOps
+
+    if paste_to is not None:
+        mask = proc.uncrop(mask, overlay.size, paste_to)
+    masked = Image.new('RGBa', overlay.size)
+    masked.paste(overlay.convert("RGBA").convert("RGBa"), mask=ImageOps.invert(mask.convert('L')))
+    return mask, masked.convert("RGBA")
+
+
 def apply_adaptive_masks(
         settings: SoftInpaintingSettings,
         nmask,
@@ -137,15 +167,7 @@ def apply_adaptive_masks(
         width, height,
         paste_to):
     import torch
-    import modules.processing as proc
-    import modules.images as images
-    from PIL import Image, ImageOps, ImageFilter
-
-    # TODO: Bias the blending according to the latent mask, add adjustable parameter for bias control.
-    if len(nmask.shape) == 3:
-        latent_mask = nmask[0].float()
-    else:
-        latent_mask = nmask[:, 0].float()
+    latent_mask = _mask_rows(nmask, len(overlay_images))
     # convert the original mask into a form we use to scale distances for thresholding
     mask_scalar = 1 - (torch.clamp(latent_mask, min=0, max=1) ** (settings.mask_blend_scale / 2))
     mask_scalar = (0.5 * (1 - settings.composite_mask_influence)
@@ -167,41 +189,22 @@ def apply_adaptive_masks(
                                                    percentile_min=0.25, percentile_max=0.75, min_width=1)
 
         # The distance at which opacity of original decreases to 50%
-        if len(mask_scalar.shape) == 3:
-            if mask_scalar.shape[0] > i:
-                half_weighted_distance = settings.composite_difference_threshold * mask_scalar[i]
-            else:
-                half_weighted_distance = settings.composite_difference_threshold * mask_scalar[0]
+        threshold = settings.composite_difference_threshold * mask_scalar[0 if len(mask_scalar) == 1 else i]
+        if settings.composite_difference_threshold > 0 and settings.composite_mask_influence < 1:
+            converted_mask = converted_mask / threshold
         else:
-            half_weighted_distance = settings.composite_difference_threshold * mask_scalar
-
-        converted_mask = converted_mask / half_weighted_distance
+            # At zero threshold an unchanged pixel has zero relative distance, any change has infinite distance.
+            ratio = np.divide(converted_mask, threshold, out=np.full_like(converted_mask, np.inf), where=threshold != 0)
+            ratio[converted_mask == 0] = 0
+            converted_mask = ratio
 
         converted_mask = 1 / (1 + converted_mask ** settings.composite_difference_contrast)
         converted_mask = smootherstep(converted_mask)
         converted_mask = 1 - converted_mask
         converted_mask = 255. * converted_mask
         converted_mask = converted_mask.astype(np.uint8)
-        converted_mask = Image.fromarray(converted_mask)
-        converted_mask = images.resize_image(2, converted_mask, width, height)
-        converted_mask = proc.create_binary_mask(converted_mask, round=False)
-
-        # Remove aliasing artifacts using a gaussian blur.
-        converted_mask = converted_mask.filter(ImageFilter.GaussianBlur(radius=4))
-
-        # Expand the mask to fit the whole image if needed.
-        if paste_to is not None:
-            converted_mask = proc.uncrop(converted_mask,
-                                         (overlay_image.width, overlay_image.height),
-                                         paste_to)
-
-        masks_for_overlay.append(converted_mask)
-
-        image_masked = Image.new('RGBa', (overlay_image.width, overlay_image.height))
-        image_masked.paste(overlay_image.convert("RGBA").convert("RGBa"),
-                           mask=ImageOps.invert(converted_mask.convert('L')))
-
-        overlay_images[i] = image_masked.convert('RGBA')
+        mask, overlay_images[i] = _apply_overlay_mask(_overlay_mask(converted_mask, width, height), overlay_image, paste_to)
+        masks_for_overlay.append(mask)
 
     return masks_for_overlay
 
@@ -213,39 +216,13 @@ def apply_masks(
         width, height,
         paste_to):
     import torch
-    import modules.processing as proc
-    import modules.images as images
-    from PIL import Image, ImageOps, ImageFilter
-
-    converted_mask = nmask[0].float()
-    converted_mask = torch.clamp(converted_mask, min=0, max=1).pow_(settings.mask_blend_scale / 2)
-    converted_mask = 255. * converted_mask
-    converted_mask = converted_mask.cpu().numpy().astype(np.uint8)
-    converted_mask = Image.fromarray(converted_mask)
-    converted_mask = images.resize_image(2, converted_mask, width, height)
-    converted_mask = proc.create_binary_mask(converted_mask, round=False)
-
-    # Remove aliasing artifacts using a gaussian blur.
-    converted_mask = converted_mask.filter(ImageFilter.GaussianBlur(radius=4))
-
+    masks = _mask_rows(nmask, len(overlay_images))
+    mask_bytes = (255. * torch.clamp(masks, min=0, max=1).pow_(settings.mask_blend_scale / 2)).to(torch.uint8).cpu().numpy()
+    converted = [_overlay_mask(row, width, height) for row in mask_bytes]
     masks_for_overlay = []
-
-    for i, overlay_image in enumerate(overlay_images):
-        mask_for_overlay = converted_mask
-        # Expand the mask to fit the whole image if needed. With inpaint full-res the overlay is the uncropped
-        # original, not width x height.
-        if paste_to is not None:
-            mask_for_overlay = proc.uncrop(converted_mask,
-                                           (overlay_image.width, overlay_image.height),
-                                           paste_to)
-
-        masks_for_overlay.append(mask_for_overlay)
-
-        image_masked = Image.new('RGBa', (overlay_image.width, overlay_image.height))
-        image_masked.paste(overlay_image.convert("RGBA").convert("RGBa"),
-                           mask=ImageOps.invert(mask_for_overlay.convert('L')))
-
-        overlay_images[i] = image_masked.convert('RGBA')
+    for i, overlay in enumerate(overlay_images):
+        mask, overlay_images[i] = _apply_overlay_mask(converted[0 if len(converted) == 1 else i], overlay, paste_to)
+        masks_for_overlay.append(mask)
 
     return masks_for_overlay
 
@@ -693,8 +670,13 @@ class Script(scripts.Script):
 
             image = images.flatten(img, opts.img2img_background_color)
 
-            if p.paste_to is None and p.resize_mode != 3:
-                image = images.resize_image(p.resize_mode, image, p.width, p.height)
+            if p.paste_to is None:
+                if p.resize_mode == 3:
+                    # Core stretches the latent. Its pixel overlay must cover the same destination grid.
+                    if image.size != (p.width, p.height):
+                        image = image.resize((p.width, p.height), resample=images.LANCZOS)
+                else:
+                    image = images.resize_image(p.resize_mode, image, p.width, p.height)
 
             self.overlay_images.append(image.convert('RGBA'))
 

@@ -60,6 +60,8 @@ def _random_rgb(w, h, seed=0):
     ((100, 100), 192, 8),
     ((192, 192), 192, 8),
     ((500, 400), 192, 8),
+    ((1083, 64), 64, 8),  # final tile must include the last pixel despite a fractional stride
+    ((64, 1083), 64, 8),
     ((1024, 1024), 192, 8),
     ((64, 64), 16, 48),
     ((200, 200), 192, 0),
