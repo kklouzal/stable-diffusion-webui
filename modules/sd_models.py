@@ -1377,26 +1377,27 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, checkpoint_
     timer.record("hijack")
 
     sd_model.eval()
+    # Initialization hooks need shared.sd_model to refer to this model while they run.
     model_data.set_sd_model(sd_model)
-    model_data.was_loaded_at_least_once = True
+    try:
+        sd_hijack.model_hijack.embedding_db.load_textual_inversion_embeddings(force_reload=True)
+        timer.record("load textual inversion embeddings")
 
-    sd_hijack.model_hijack.embedding_db.load_textual_inversion_embeddings(force_reload=True)  # Reload embeddings after model load as they may or may not fit the model
+        script_callbacks.model_loaded_callback(sd_model)
+        timer.record("scripts callbacks")
 
-    timer.record("load textual inversion embeddings")
-
-    script_callbacks.model_loaded_callback(sd_model)
-
-    timer.record("scripts callbacks")
-
-    with devices.autocast(), torch.no_grad():
-        sd_model.cond_stage_model_empty_prompt = get_empty_cond(sd_model)
-
-    timer.record("calculate empty prompt")
+        with devices.autocast(), torch.no_grad():
+            sd_model.cond_stage_model_empty_prompt = get_empty_cond(sd_model)
+        timer.record("calculate empty prompt")
+    except Exception:
+        _retire_failed_checkpoint_model(sd_model)
+        raise
 
     print(f"Model loaded in {timer.summary()}.")
 
     vae_bytes_changed, vae_object_changed = openclaw_lifecycle_epochs.take_pending_vae_commit(sd_model)
     openclaw_lifecycle_epochs.publish_checkpoint_commit(changed=True, vae_bytes_changed=vae_bytes_changed, vae_object_changed=vae_object_changed)
+    model_data.was_loaded_at_least_once = True
 
     return sd_model
 

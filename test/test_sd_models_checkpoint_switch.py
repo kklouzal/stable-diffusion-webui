@@ -809,3 +809,67 @@ def test_rollback_rejects_a_different_external_vae_revision(monkeypatch, tmp_pat
     assert sd_models.model_data.sd_model is None
     assert model not in sd_models.model_data.loaded_sd_models
     assert "model_loaded_callback" not in recorder.events
+
+
+@pytest.mark.parametrize("was_loaded", [False, True], ids=["initial-load", "after-prior-load"])
+def test_fresh_checkpoint_with_a_changed_embedding_retires_before_commit(monkeypatch, tmp_path, was_loaded):
+    from modules import hashes
+    from modules.textual_inversion import textual_inversion as ti
+
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True)
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    sd_models.model_data.was_loaded_at_least_once = was_loaded
+    info, weights = _checkpoint("checkpoint", 2)
+    path = tmp_path / info.filename
+    save_file(weights, path)
+    info.filename = str(path)
+
+    created = []
+
+    def instantiate(_config, _state_dict):
+        model = TinySD()
+        created.append(model)
+        return model
+
+    monkeypatch.setattr(sd_models.OmegaConf, "load", lambda _path: SimpleNamespace(model=None))
+    monkeypatch.setattr(sd_models, "repair_config", lambda _config, _state_dict: None)
+    monkeypatch.setattr(sd_models, "instantiate_from_config", instantiate)
+    monkeypatch.setattr(ti.EmbeddingDatabase, "get_expected_shape", lambda _db: 2048)
+    database = ti.EmbeddingDatabase()
+    embeddings = tmp_path / "embeddings"
+    embeddings.mkdir()
+    database.add_embedding_dir(str(embeddings))
+    embedding_path = embeddings / "style.safetensors"
+    replacement = tmp_path / "replacement.safetensors"
+    save_file({"emb_params": torch.ones(1, 768)}, embedding_path)
+    save_file({"emb_params": torch.full((1, 768), 7.0)}, replacement)
+    monkeypatch.setattr(sd_models.sd_hijack.model_hijack, "embedding_db", database)
+    hash_file = hashes.sha256
+
+    def replace_during_hash(filename, *args, **kwargs):
+        if os.fspath(filename) == str(embedding_path) and replacement.exists():
+            assert sd_models.model_data.sd_model is created[0]
+            openclaw_lifecycle_epochs.note_vae_commit(created[0], bytes_changed=True, object_changed=True, publish=False)
+            replacement.replace(embedding_path)
+        return hash_file(filename, *args, **kwargs)
+
+    monkeypatch.setattr(hashes, "sha256", replace_during_hash)
+    with pytest.raises(ti.EmbeddingSourceChanged, match="Embedding source changed"):
+        sd_models.reload_model_weights(info=info)
+
+    assert len(created) == 1
+    assert sd_models.model_data.sd_model is None
+    assert not sd_models.model_data.loaded_sd_models
+    assert sd_models.model_data.was_loaded_at_least_once is was_loaded
+    assert created[0].checkpoint_file_key is None and created[0].cond_stage_model_empty_prompt is None
+    assert openclaw_lifecycle_epochs.take_pending_vae_commit(created[0]) == (False, False)
+    assert shared.opts.sd_checkpoint_hash == ""
+    assert not {"model_loaded_callback", "get_empty_cond", "publish_checkpoint_commit"}.intersection(recorder.events)
+
+    model = sd_models.reload_model_weights(info=info)
+    assert model is created[1] and sd_models.model_data.sd_model is model
+    assert sd_models.model_data.loaded_sd_models == [model]
+    assert sd_models.model_data.was_loaded_at_least_once
+    assert torch.equal(database.skipped_embeddings["style"].vec, torch.full((1, 768), 7.0))
+    assert torch.equal(model.cond_stage_model_empty_prompt, empty_prompt_of(model))
+    assert recorder.events.count("publish_checkpoint_commit") == 1
