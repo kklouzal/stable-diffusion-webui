@@ -137,10 +137,13 @@ kernels already loaded. Decoded pixels matched in every pair.
 | Plain 1024² txt2img with fresh CUDA graphs | Tiled BF16 SiLU | 5.392 s | 5.114 s |
 | 1280² img2img with 17 LoRAs and depth ControlNet | Tiled BF16 SiLU | 12.885 s | 12.639 s |
 | 1280² img2img with 17 LoRAs, TeaCache and PAG, with ControlNet disabled | Reuse the same step's encoder output | 11.959 s | 10.280 s |
+| 1280² img2img reapplying 17 LoRAs with depth ControlNet | Fuse FP32 delta scaling and accumulation | 27.016 s | 25.925 s |
 
 The SiLU specialization uses the validated Torch, Triton, CUDA toolkit and GB10 combination. It preserves the
 channels-last output of the existing ATen fold. The TeaCache change shares encoder work within one denoiser step.
 PAG keeps its own TeaCache decision, and GPU allocator peak increased by about 66 MiB in the measured fixture.
+The LoRA trial removed the active stack before each request and kept the parsed adapters and base-weight backups
+resident. The fused update performs both FP32 multiplications and the ordered addition with their original rounding.
 The first-use LoRA backup-copy experiment had mixed request timings and was reverted. The standard launch already
 loads LoRA tensors on the CPU, so the separate staging experiment for GPU-first loads was outside that configuration.
 The paired samples, input hashes and native checks are in `~/audit-artifacts/a1111-goal-20261203/`.
