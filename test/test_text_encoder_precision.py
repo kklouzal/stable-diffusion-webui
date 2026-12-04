@@ -38,8 +38,8 @@ def _clip_g(width=128, heads=4, layers=6):
         clip.token_embedding.weight.normal_(0, 0.5)
     embedder = FrozenOpenCLIPEmbedder2.__new__(FrozenOpenCLIPEmbedder2)
     torch.nn.Module.__init__(embedder)
-    embedder.model = clip.eval()
-    embedder.device = "cpu"
+    embedder.model = clip.eval().to(devices.device)
+    embedder.device = devices.device
     embedder.max_length = 77
     embedder.return_pooled = True
     embedder.layer = "penultimate"
