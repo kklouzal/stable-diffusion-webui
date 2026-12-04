@@ -249,6 +249,7 @@ def test_option_snapshot_covers_exactly_the_controlnet_options(tmp_path):
     from types import SimpleNamespace
 
     import torch
+    from modules import cache
 
     data = {"control_net_unit_count": 3, "sd_model_checkpoint": "x", "controlnet_clip_detector_on_cpu": False,
             "CN_other": 1}
@@ -263,8 +264,8 @@ def test_option_snapshot_covers_exactly_the_controlnet_options(tmp_path):
               "devices": SimpleNamespace(device="cpu", dtype=torch.float32, dtype_unet=torch.float32),
               "runtime_identity": runtime_identity, "callable_identity": callable_identity,
               "controlnet_option_snapshot": cache_contract.controlnet_option_snapshot, "freeze": freeze}
-    script = _exec_definitions("scripts/controlnet.py", ["_model_cache_key"],
-                               {**common, "os": os, "build_model_by_guess": lambda *args: None}, "Script")["Script"]
+    script = _exec_definitions("scripts/controlnet.py", ["_model_source", "_model_cache_key"],
+                               {**common, "cache": cache, "build_model_by_guess": lambda *args: None}, "Script")["Script"]
     model_file = tmp_path / "control.safetensors"
     model_file.write_bytes(b"weights")
     script._resolve_model_path = staticmethod(lambda model: (model, str(model_file)))

@@ -1,12 +1,12 @@
 """ControlLLLite and IP-Adapter hack cleanup restores only the blocks its owner dict still owns, under the module lock;
 IP-Adapter request-state release keeps the weights. UnetHook.restore() calling these is in test_controlnet_hook_lifecycle.py."""
-import ast
-import importlib.util
 import threading
 import types
 from pathlib import Path
 
 import torch
+
+from test.helpers import load_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "extensions/sd-webui-controlnet/scripts"
@@ -14,32 +14,12 @@ SCRIPTS = ROOT / "extensions/sd-webui-controlnet/scripts"
 
 def _load_lllite():
     # controlnet_lllite.py imports only re, threading and torch.
-    spec = importlib.util.spec_from_file_location("controlnet_lllite_under_test", SCRIPTS / "controlnet_lllite.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_source("controlnet_lllite_under_test", SCRIPTS / "controlnet_lllite.py")
 
 
 def _load_ipadapter_hacks():
-    """The real hack registry of plugable_ipadapter.py (its package-relative imports keep it from loading alone)."""
-    path = SCRIPTS / "ipadapter/plugable_ipadapter.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    registry = [node for node in tree.body if isinstance(node, ast.Assign) and any(
-        isinstance(target, ast.Name) and target.id in {"all_hacks", "current_model", "_all_hacks_lock"} for target in node.targets)]
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {"hack_blk", "clear_all_ip_adapter"}]
-    adapter = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PlugableIPAdapter")
-    methods = [node for node in adapter.body if isinstance(node, ast.FunctionDef) and node.name in {"reset", "release_request_state"}]
-    assert len(registry) == 3 and len(functions) == 2 and len(methods) == 2
-    module = ast.Module(body=[*registry, *functions, ast.ClassDef(name="PlugableIPAdapter", bases=[], keywords=[], body=methods, decorator_list=[])],
-                        type_ignores=[])
-    ast.fix_missing_locations(module)
-
-    def attn_forward_hacked(self, x, context=None, **kwargs):
-        return "hacked"
-
-    namespace = {"RLock": threading.RLock, "attn_forward_hacked": attn_forward_hacked}
-    exec(compile(module, str(path), "exec"), namespace)
-    return types.SimpleNamespace(namespace=namespace, **namespace)
+    """Load an isolated registry under its package name so its actual relative imports work."""
+    return load_source("extensions.sd-webui-controlnet.scripts.ipadapter.plugable_ipadapter", SCRIPTS / "ipadapter/plugable_ipadapter.py")
 
 
 def _assert_clear_waits_for_lock(lock, clear):
@@ -93,7 +73,7 @@ def test_lllite_cleanup_restores_only_the_blocks_its_owner_still_owns():
 
 def test_ipadapter_cleanup_restores_only_the_blocks_its_owner_still_owns():
     ipadapter = _load_ipadapter_hacks()
-    registry = ipadapter.namespace
+    ipadapter.attn_forward_hacked = lambda self, x, context=None, **kwargs: "hacked"
 
     class Attn:
         def forward(self, x, context=None):
@@ -103,29 +83,32 @@ def test_ipadapter_cleanup_restores_only_the_blocks_its_owner_still_owns():
     for target in (block, taken):
         ipadapter.hack_blk(target, "patch-1", Attn)
     ipadapter.hack_blk(block, "patch-2", Attn)
-    owner = registry["all_hacks"]
+    owner = ipadapter.all_hacks
     assert block.forward(None) == "hacked" and block.ipadapter_hacks == ["patch-1", "patch-2"]
     assert block._controlnet_ipadapter_owner is owner and owner[block] == Attn.forward.__get__(block)
 
     newer_owner, newer_forward = {}, object()
     taken._controlnet_ipadapter_owner, taken.forward = newer_owner, newer_forward
-    registry["current_model"] = object()
-    _assert_clear_waits_for_lock(registry["_all_hacks_lock"], registry["clear_all_ip_adapter"])
+    ipadapter.current_model = object()
+    _assert_clear_waits_for_lock(ipadapter._all_hacks_lock, ipadapter.clear_all_ip_adapter)
 
     assert block.forward(None) == "baseline" and block.ipadapter_hacks == []
     assert not hasattr(block, "_controlnet_ipadapter_owner")
     assert taken.forward is newer_forward and taken._controlnet_ipadapter_owner is newer_owner
-    assert registry["all_hacks"] == {} and registry["all_hacks"] is not owner
-    assert registry["current_model"] is None
+    assert ipadapter.all_hacks == {} and ipadapter.all_hacks is not owner
+    assert ipadapter.current_model is None
 
 
 def test_ipadapter_request_state_release_drops_derived_state_but_not_model_weights():
-    adapter = _load_ipadapter_hacks().PlugableIPAdapter()
-    weights = object()
-    adapter.__dict__.update(ipadapter=weights, cache={"k": object()}, region_masks={"r": object()}, cond_rows_memo=object(),
-                            image_emb=object(), effective_region_mask=object(), latent_width=64, latent_height=48)
+    ipadapter = _load_ipadapter_hacks()
+    weights = torch.nn.Linear(1, 1)
+    adapter = ipadapter.PlugableIPAdapter(weights)
+    adapter.__dict__.update(cache={"k": object()}, region_masks={"r": object()}, cond_rows_memo=object(),
+                            image_emb=object(), effective_region_mask=object(), latent_width=64, latent_height=48,
+                            hr_option=ipadapter.HiResFixOption.HIGH_RES_ONLY)
     adapter.release_request_state()
     assert adapter.ipadapter is weights
     assert adapter.cache == {} and adapter.region_masks == {} and adapter.cond_rows_memo is None
     assert adapter.image_emb is None and adapter.effective_region_mask is None
+    assert adapter.hr_option is ipadapter.HiResFixOption.BOTH
     assert adapter.latent_width == adapter.latent_height == 0
