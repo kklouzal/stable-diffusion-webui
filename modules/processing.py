@@ -906,9 +906,8 @@ def decode_latent_batch(model, batch):
 
         def retry():
             # Do not capture a new decoder graph before the precision retry has passed.
-            retry_batch = batch.to(autofix_dtype)
-            if getattr(model, "decode_first_stage_takes_float32", False):
-                retry_batch = retry_batch.float()
+            # SDXL scales in float32 before rounding to the VAE dtype, including after promotion.
+            retry_batch = batch.float() if getattr(model, "decode_first_stage_takes_float32", False) else batch.to(autofix_dtype)
             approximation = approximation_indexes.get(shared.opts.sd_vae_decode_method, 0)
             result = sd_samplers_common.samples_to_images_tensor(retry_batch, approximation, model)
             devices.test_for_nans(result, "vae")
@@ -1128,8 +1127,11 @@ def apply_processing_override_settings(p: StableDiffusionProcessing):
         changed = [k for k, v in p.override_settings.items() if opts.set(k, v, is_api=True, run_callbacks=False)]
         for callback in _override_callbacks(changed, reload_checkpoint='sd_model_checkpoint' in p.override_settings, reload_vae='sd_vae' in p.override_settings):
             callback()
-    except BaseException:
-        restore_processing_override_settings(previous)
+    except BaseException as apply_failure:
+        try:
+            restore_processing_override_settings(previous)
+        except BaseException as restore_failure:
+            apply_failure.add_note(f"Restoring settings after this failure also failed: {type(restore_failure).__name__}: {restore_failure}")
         raise
 
 

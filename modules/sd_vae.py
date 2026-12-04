@@ -351,7 +351,9 @@ def retry_vae_precision(model, dtype, retry):
             model.first_stage_model.to(dtype)
             # Legacy first-stage hooks read this global during the protected retry.
             devices.dtype_vae = dtype
-            return retry()
+            result = retry()
+            model.vae_runtime_dtype = dtype
+            return result
         except BaseException as retry_error:
             devices.dtype_vae = previous_dtype
             try:

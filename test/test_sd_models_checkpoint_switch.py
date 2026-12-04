@@ -86,6 +86,8 @@ def _environment(monkeypatch, device, *, unified, limit=1, keep_in_cpu=True):
     monkeypatch.setattr(sd_models.sd_unet, "apply_unet", recorder("apply_unet"))
     monkeypatch.setattr(sd_models.sd_hijack.model_hijack, "undo_hijack", recorder("undo_hijack"))
     monkeypatch.setattr(sd_models.sd_hijack.model_hijack, "hijack", recorder("hijack"))
+    monkeypatch.setattr(sd_models.sd_hijack.model_hijack.embedding_db, "load_textual_inversion_embeddings",
+                        recorder("load_textual_inversion_embeddings"))
     monkeypatch.setattr(sd_models.script_callbacks, "model_loaded_callback", recorder("model_loaded_callback"))
     monkeypatch.setattr(sd_models.openclaw_cuda_graphs, "note_model_loaded", recorder("note_model_loaded"))
     monkeypatch.setattr(sd_models.sd_models_config, "find_checkpoint_config", lambda _state_dict, _info: "tiny.yaml")
@@ -286,6 +288,39 @@ def test_limit_two_keeps_outgoing_model_cached_on_cpu(monkeypatch, tmp_path):
     assert recorder.events[:3] == ["send_model_to_cpu", "boundary:model_to_cpu", "torch_gc"]
     assert "boundary:model_reload_in_place" not in recorder.events
     assert sd_models.model_data.loaded_sd_models == [fresh_model, model]
+
+
+def test_resident_checkpoint_switch_restores_each_vae_precision(monkeypatch, tmp_path):
+    _environment(monkeypatch, torch.device("cpu"), unified=True, limit=2)
+    primary, primary_info = _loaded_model(tmp_path)
+    alternate_info, alternate_weights = _checkpoint("alternate", 2)
+    alternate_path = tmp_path / alternate_info.filename
+    save_file(alternate_weights, alternate_path)
+    alternate_info.filename = str(alternate_path)
+
+    def load_model(info):
+        assert info is alternate_info
+        model = TinySD()
+        sd_models.load_model_weights(model, info, None, sd_models.Timer())
+        sd_models.model_data.set_sd_model(model)
+
+    monkeypatch.setattr(sd_models, "load_model", load_model)
+    alternate = sd_models.reload_model_weights(info=alternate_info)
+    assert alternate is not primary
+    assert sd_models.reload_model_weights(info=primary_info) is primary
+
+    def assert_active_vae_precision(model, expected_dtype):
+        assert sd_models.model_data.sd_model is model
+        assert devices.dtype_vae == expected_dtype
+        assert {param.dtype for param in model.first_stage_model.parameters()} == {expected_dtype}
+
+    sd_vae.retry_vae_precision(primary, torch.float32, lambda: None)
+    assert_active_vae_precision(primary, torch.float32)
+
+    assert sd_models.reload_model_weights(info=alternate_info) is alternate
+    assert_active_vae_precision(alternate, torch.bfloat16)
+    assert sd_models.reload_model_weights(info=primary_info) is primary
+    assert_active_vae_precision(primary, torch.float32)
 
 
 def test_in_place_failure_rolls_back_and_finalizes_like_the_cpu_path(monkeypatch):
@@ -873,3 +908,62 @@ def test_fresh_checkpoint_with_a_changed_embedding_retires_before_commit(monkeyp
     assert torch.equal(database.skipped_embeddings["style"].vec, torch.full((1, 768), 7.0))
     assert torch.equal(model.cond_stage_model_empty_prompt, empty_prompt_of(model))
     assert recorder.events.count("publish_checkpoint_commit") == 1
+
+
+def _cached_checkpoints_with_embeddings(monkeypatch, tmp_path, alternate_width):
+    from modules.textual_inversion import textual_inversion as ti
+
+    _environment(monkeypatch, torch.device("cpu"), unified=True, limit=2)
+    primary, primary_info = _loaded_model(tmp_path)
+    alternate_info, weights = _checkpoint("alternate", 2)
+    alternate_path = tmp_path / alternate_info.filename
+    save_file(weights, alternate_path)
+    alternate_info.filename = str(alternate_path)
+    alternate = TinySD()
+    sd_models.load_model_weights(alternate, alternate_info, None, sd_models.Timer())
+    sd_models.model_data.loaded_sd_models.append(alternate)
+    for model, width, token in ((primary, 16, 6), (alternate, alternate_width, 7)):
+        monkeypatch.setattr(model.cond_stage_model, "encode_embedding_init_text",
+                            lambda _prompt, count, width=width: torch.zeros(count, width), raising=False)
+        monkeypatch.setattr(model.cond_stage_model, "tokenize", lambda _texts, token=token: [[token]], raising=False)
+
+    directory = tmp_path / "embeddings"
+    directory.mkdir()
+    save_file({"emb_params": torch.ones(1, 16)}, directory / "first.safetensors")
+    save_file({"emb_params": torch.ones(1, 32)}, directory / "second.safetensors")
+    database = ti.EmbeddingDatabase()
+    database.add_embedding_dir(str(directory))
+    monkeypatch.setattr(sd_models.sd_hijack.model_hijack, "embedding_db", database)
+    assert database.load_textual_inversion_embeddings(force_reload=True)
+    return primary, primary_info, alternate, alternate_info, database
+
+
+@pytest.mark.parametrize("width, name", [(16, "first"), (32, "second")], ids=["changed-tokenizer", "changed-width"])
+def test_cached_checkpoint_switch_rebinds_unchanged_embedding_files(monkeypatch, tmp_path, width, name):
+    primary, primary_info, alternate, alternate_info, database = _cached_checkpoints_with_embeddings(monkeypatch, tmp_path, width)
+    assert list(database.word_embeddings) == ["first"]
+    assert database.find_embedding_at_position([6], 0)[0].name == "first"
+    assert sd_models.reload_model_weights(info=alternate_info) is alternate
+    assert database.expected_shape == width and list(database.word_embeddings) == [name]
+    assert database.find_embedding_at_position([7], 0)[0].name == name
+    assert database.find_embedding_at_position([6], 0) == (None, None)
+
+    assert sd_models.reload_model_weights(info=primary_info) is primary
+    assert database.expected_shape == 16 and list(database.word_embeddings) == ["first"]
+    assert database.find_embedding_at_position([6], 0)[0].name == "first"
+
+
+def test_failed_cached_checkpoint_embedding_refresh_retires_that_checkpoint(monkeypatch, tmp_path):
+    primary, _primary_info, alternate, alternate_info, database = _cached_checkpoints_with_embeddings(monkeypatch, tmp_path, 32)
+
+    def fail(*_args):
+        raise RuntimeError("cannot determine cached checkpoint embedding width")
+
+    monkeypatch.setattr(alternate.cond_stage_model, "encode_embedding_init_text", fail)
+    with pytest.raises(RuntimeError, match="cannot determine cached checkpoint embedding width"):
+        sd_models.reload_model_weights(info=alternate_info)
+
+    assert sd_models.model_data.sd_model is None
+    assert sd_models.model_data.loaded_sd_models == [primary]
+    assert alternate.checkpoint_file_key is None
+    assert database.expected_shape == 16 and list(database.word_embeddings) == ["first"]

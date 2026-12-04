@@ -263,8 +263,7 @@ class EmbeddingDatabase:
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
                     continue
 
-    @staticmethod
-    def _snapshot_signature(word_embeddings, skipped_embeddings):
+    def _snapshot_signature(self):
         # The file identity matters under --no-hashing, where every hash is '': a file replaced in place by one with
         # the same shape, vector count and step must still publish (and bump textual_inversion_epoch).
         def item(embedding):
@@ -277,8 +276,11 @@ class EmbeddingDatabase:
                 getattr(embedding, "step", None),
             )
         return (
-            tuple(sorted((name, item(embedding)) for name, embedding in word_embeddings.items())),
-            tuple(sorted((name, item(embedding)) for name, embedding in skipped_embeddings.items())),
+            tuple(sorted((name, item(embedding)) for name, embedding in self.word_embeddings.items())),
+            tuple(sorted((name, item(embedding)) for name, embedding in self.skipped_embeddings.items())),
+            # The same files can map to different token sequences after a checkpoint switch.
+            tuple(sorted((token, tuple((tuple(ids), embedding.name) for ids, embedding in entries))
+                         for token, entries in self.ids_lookup.items())),
         )
 
     def load_textual_inversion_embeddings(self, force_reload=False):
@@ -297,13 +299,13 @@ class EmbeddingDatabase:
         for embdir in staged.embedding_dirs.values():
             staged.load_from_dir(embdir)
 
-        new_signature = self._snapshot_signature(staged.word_embeddings, staged.skipped_embeddings)
+        new_signature = staged._snapshot_signature()
 
         # Global order: epoch transaction -> TI publication lock. Conditioning
         # readers hold the same outer transaction, so maps and both epochs are
         # observed as one coherent commit. Staging remains outside the lock.
         with openclaw_cache_epochs.epoch_transaction():
-            old_signature = self._snapshot_signature(self.word_embeddings, self.skipped_embeddings)
+            old_signature = self._snapshot_signature()
             if new_signature == old_signature:
                 with self._publication_lock:
                     # the loaded model can change what fits even when the folder contents produce the same maps

@@ -834,8 +834,9 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
 
     devices.unet_needs_upcast = shared.cmd_opts.upcast_sampling and devices.dtype_unet in (torch.float16, torch.bfloat16)
 
-    devices.dtype_vae = torch.float32 if shared.cmd_opts.no_half_vae else devices.dtype
-    model.first_stage_model.to(devices.dtype_vae)
+    vae_dtype = torch.float32 if shared.cmd_opts.no_half_vae else devices.dtype
+    model.first_stage_model.to(vae_dtype)
+    devices.dtype_vae = model.vae_runtime_dtype = vae_dtype
     timer.record("apply dtype to VAE")
 
     if not SkipWritingToConfig.skip:
@@ -1033,6 +1034,8 @@ class SdModelData:
             sd_vae.base_vae = getattr(v, "base_vae", None)
             sd_vae.loaded_vae_file = getattr(v, "loaded_vae_file", None)
             sd_vae.checkpoint_info = v.sd_checkpoint_info
+            # A resident checkpoint retains its VAE precision, including a successful automatic retry.
+            devices.dtype_vae = getattr(v, "vae_runtime_dtype", devices.dtype_vae)
 
         try:
             self.loaded_sd_models.remove(v)
@@ -1448,6 +1451,16 @@ def reuse_model_from_already_loaded(sd_model, checkpoint_info, timer):
             shared.opts.data["sd_checkpoint_hash"] = already_loaded.sd_checkpoint_info.sha256
 
         print(f"Using already loaded model {already_loaded.sd_checkpoint_info.title}: done in {timer.summary()}")
+        try:
+            # The shared folder index was built for the outgoing checkpoint's tokenizer and embedding width.
+            # Rebind before a VAE reload can call model-loaded hooks or refiner sampling reads embeddings.
+            sd_hijack.model_hijack.embedding_db.load_textual_inversion_embeddings(force_reload=True)
+        except Exception as error:
+            try:
+                _retire_failed_checkpoint_model(already_loaded)
+            except Exception as retirement_error:
+                error.add_note(f"Retiring the cached checkpoint after its TI refresh failed: {retirement_error}")
+            raise
         sd_vae.reload_vae_weights(already_loaded)
         return model_data.sd_model
     elif shared.opts.sd_checkpoints_limit > 1 and len(model_data.loaded_sd_models) < shared.opts.sd_checkpoints_limit:

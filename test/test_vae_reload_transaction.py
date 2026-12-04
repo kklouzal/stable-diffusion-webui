@@ -256,6 +256,7 @@ def test_decode_precision_retry_is_transactional(vae_request, monkeypatch, stage
         assert decoded_attempts == [((), torch.bfloat16), (("unet", "vae"), torch.float32)]
     if stage == "success":
         assert devices.dtype_vae == torch.float32
+        assert model.vae_runtime_dtype == torch.float32
         assert all(parameter.dtype == torch.float32 for parameter in model.first_stage_model.parameters())
         assert sd_models.model_data.sd_model is model
         assert (model.checkpoint_file_key, model.loaded_vae_file_key, model.loaded_vae_hash, _vae_epochs()) == identity

@@ -85,6 +85,33 @@ def test_a_failing_vae_reload_restores_the_vae_option(initialize, monkeypatch):
     assert vae_reloads == ["missing.safetensors", before]  # the restore reloads the previous VAE
 
 
+def test_failed_override_keeps_its_error_when_restore_also_fails(initialize, monkeypatch):
+    from modules import processing, shared, sd_models, sd_vae
+
+    application_error = ValueError("requested VAE does not match the checkpoint")
+    restoration_error = RuntimeError("previous VAE source became unavailable")
+    previous = (shared.opts.sd_vae, shared.opts.CLIP_stop_at_last_layers)
+    reloads = []
+
+    def reload_vae():
+        reloads.append(shared.opts.sd_vae)
+        if len(reloads) == 1:
+            raise application_error
+        raise restoration_error
+
+    monkeypatch.setattr(sd_models, "reload_model_weights", lambda: None)
+    monkeypatch.setattr(sd_vae, "reload_vae_weights", reload_vae)
+    p = _override(monkeypatch, sd_vae="another.safetensors", CLIP_stop_at_last_layers=7)
+
+    with pytest.raises(ValueError, match="requested VAE") as failure:
+        processing.apply_processing_override_settings(p)
+
+    assert failure.value is application_error
+    assert any(str(restoration_error) in note for note in application_error.__notes__)
+    assert reloads == ["another.safetensors", previous[0]]
+    assert (shared.opts.sd_vae, shared.opts.CLIP_stop_at_last_layers) == previous
+
+
 def test_an_override_runs_the_option_onchange_and_the_restore_runs_it_again(initialize, monkeypatch):
     from modules import call_queue, processing, shared, sd_models
 

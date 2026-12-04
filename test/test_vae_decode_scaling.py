@@ -76,6 +76,37 @@ def test_eager_decode_rounds_the_scaled_float32_latent_once(full_decode):
     assert (twice != received).float().mean() > 0.05
 
 
+def test_sdxl_bfloat16_retry_matches_a_repeat_decode(full_decode, monkeypatch):
+    from modules import devices, processing
+
+    monkeypatch.setattr(processing, "decoded_images_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(devices, "dtype_vae", torch.float16)
+    monkeypatch.setattr(shared.state, "interrupted", False)
+    monkeypatch.setattr(shared.cmd_opts, "disable_nan_check", False)
+    monkeypatch.setitem(shared.opts.data, "auto_vae_precision_bfloat16", True)
+    model = sdxl_model(torch.float16)
+    vae = model.first_stage_model
+
+    def decode(z):
+        vae.received.append(z)
+        if z.dtype == torch.float16:
+            return torch.full_like(z[:, :3], float("nan"))
+        return z[:, :3].clone()
+
+    monkeypatch.setattr(vae, "decode", decode)
+    z = torch.full((1, 4, 2, 2), 0.812, dtype=torch.float32)
+    retried = processing.decode_latent_batch(model, z)
+    repeated = processing.decode_latent_batch(model, z)
+
+    first, retry_input, repeat_input = vae.received
+    assert first.dtype == torch.float16
+    expected = (1.0 / SCALE * z).to(torch.bfloat16)
+    assert not torch.equal(expected, (1.0 / SCALE * z.bfloat16().float()).bfloat16())
+    assert torch.equal(retry_input, expected)
+    assert torch.equal(repeat_input, expected)
+    assert torch.equal(torch.stack(retried), torch.stack(repeated))
+
+
 def test_graph_path_executes_the_same_decode():
     model = sdxl_model(torch.bfloat16)
     z = latent(1)
