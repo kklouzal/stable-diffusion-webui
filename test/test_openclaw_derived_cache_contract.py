@@ -146,7 +146,7 @@ def test_multi_sampler_reregistration_drops_cached_sampler_functions():
     assert multi["_sampler_func_for"]("Euler")[0] is replacement
 
 
-def test_upscale_cache_keys_on_pixels_and_scaler_instance_returns_copies_and_evicts_lru():
+def test_upscale_cache_keys_on_pixels_and_pillow_operator_returns_copies_and_evicts_lru():
     import hashlib
     from collections import OrderedDict
 
@@ -197,10 +197,11 @@ def test_upscale_cache_keys_on_pixels_and_scaler_instance_returns_copies_and_evi
     pixel_fingerprint = _definitions("modules/images.py", {"hashlib": hashlib}, "pixel_fingerprint")["pixel_fingerprint"]
     opts = types.SimpleNamespace(upscaling_max_images_in_cache=2)
     namespace = _definitions("scripts/postprocessing_upscale.py", {
-        "os": os, "Image": Image,
+        "Image": Image, "UpscalerLanczos": Scaler, "UpscalerNearest": type("Nearest", (Scaler,), {}), "UpscalerNone": object,
         "images": types.SimpleNamespace(pixel_fingerprint=lambda image: (fingerprints.append(image), pixel_fingerprint(image))[1]),
-        "shared": types.SimpleNamespace(opts=opts), "upscale_cache": cache, "upscale_cache_lock": lock,
-    }, "_upscaler_identity", methods={"ScriptPostprocessingUpscale": {"upscale", "cached_upscale"}})
+        "shared": types.SimpleNamespace(opts=opts, state=types.SimpleNamespace(interrupted=False, skipped=False, stopping_generation=False)),
+        "upscale_cache": cache, "upscale_cache_lock": lock,
+    }, "_cached_result", methods={"ScriptPostprocessingUpscale": {"upscale", "cached_upscale"}})
     script = namespace["ScriptPostprocessingUpscale"]()
     upscaler = types.SimpleNamespace(name="probe", data_path=None, scaler=Scaler())
 
@@ -220,8 +221,8 @@ def test_upscale_cache_keys_on_pixels_and_scaler_instance_returns_copies_and_evi
     upscale(solid((0, 255, 0)))
     assert Scaler.calls == 2
     upscale(solid(red))  # hit: red becomes the most recently used entry
-    # The same model in another scaler instance is another entry; the third entry evicts green, the least recently used.
-    upscale(solid(red), types.SimpleNamespace(name="probe", data_path=None, scaler=Scaler()))
+    # A different Pillow operator is another entry; the third entry evicts green, the least recently used.
+    upscale(solid(red), types.SimpleNamespace(name="nearest", data_path=None, scaler=namespace["UpscalerNearest"]()))
     assert Scaler.calls == 3 and len(cache) == 2
     upscale(solid(red))
     assert Scaler.calls == 3

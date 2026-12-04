@@ -1,4 +1,5 @@
 import logging
+from contextvars import ContextVar
 from typing import Callable
 
 import numpy as np
@@ -77,6 +78,42 @@ def _keeping_alpha(img: Image.Image, upscale_rgb: Callable[[Image.Image], Image.
     return output
 
 
+# Only Extras enables reuse, for the lifetime of its own request. Hires and ordinary model calls
+# continue straight to the operator.
+extras_result_cache = ContextVar("extras_upscale_result_cache", default=None)
+
+
+def _inference_cache_context(model):
+    from modules.openclaw_gb10_triton import torch_dispatch_intercepted
+
+    hooks = torch.nn.modules.module
+    device = model.device
+    if (device.type not in {"cpu", "cuda"} or torch_dispatch_intercepted()
+            or hooks._global_forward_pre_hooks or hooks._global_forward_hooks
+            or torch.is_autocast_enabled(device.type) or torch.are_deterministic_algorithms_enabled()):
+        return None
+
+    backends = torch.backends
+    common = (device, model.dtype, torch.get_default_dtype(), torch.get_float32_matmul_precision(), backends.fp32_precision)
+    if device.type == "cpu":
+        return (*common, torch.get_num_threads(), backends.mkldnn.enabled, backends.mkldnn.fp32_precision,
+                backends.mkldnn.matmul.fp32_precision, backends.mkldnn.conv.fp32_precision)
+    return (*common, backends.cuda.matmul.fp32_precision, backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+            backends.cuda.matmul.allow_bf16_reduced_precision_reduction, backends.cudnn.enabled, backends.cudnn.fp32_precision,
+            backends.cudnn.conv.fp32_precision, backends.cudnn.benchmark, backends.cudnn.benchmark_limit, backends.cudnn.deterministic)
+
+
+def _model_upscale(model, img, settings, upscale_rgb):
+    cache_result = extras_result_cache.get()
+    if cache_result is not None:
+        source = getattr(model, "upscale_result_source", None)
+        if source is not None:
+            context = _inference_cache_context(model)
+            if context is not None:
+                return cache_result(img, (source, context, *settings), lambda: _keeping_alpha(img, upscale_rgb))
+    return _keeping_alpha(img, upscale_rgb)
+
+
 def upscale_with_model(
     model: Callable[[torch.Tensor], torch.Tensor],
     img: Image.Image,
@@ -87,7 +124,7 @@ def upscale_with_model(
 ) -> Image.Image:
     """`img` upscaled by `model` (tiled through `images.Grid` unless `tile_size` <= 0); see `_keeping_alpha` for RGBA
     images. An interrupted upscale returns `img`."""
-    return _keeping_alpha(img, lambda rgb: _upscale_rgb_with_model(model, rgb, tile_size=tile_size, tile_overlap=tile_overlap, desc=desc))
+    return _model_upscale(model, img, ("PIL tiles", tile_size, tile_overlap), lambda rgb: _upscale_rgb_with_model(model, rgb, tile_size=tile_size, tile_overlap=tile_overlap, desc=desc))
 
 
 def _upscale_rgb_with_model(model, img: Image.Image, *, tile_size: int, tile_overlap: int, desc: str) -> Image.Image:
@@ -257,4 +294,4 @@ def upscale_2(
                 return rgb
             return torch_bgr_to_pil_image(output)
 
-    return _keeping_alpha(img, upscale_rgb)
+    return _model_upscale(model, img, ("tensor tiles", tile_size, tile_overlap, scale), upscale_rgb)

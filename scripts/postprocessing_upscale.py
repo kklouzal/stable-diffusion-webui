@@ -1,11 +1,11 @@
-import os
 import threading
 from collections import OrderedDict
 
 from PIL import Image
 
 from modules import images, scripts_postprocessing, shared
-from modules.upscaler import scaled_size
+from modules.upscaler import UpscalerLanczos, UpscalerNearest, UpscalerNone, scaled_size
+from modules.upscaler_utils import extras_result_cache
 from modules import headless_ui as gr
 
 from modules.ui_components import FormRow, InputAccordion
@@ -14,9 +14,24 @@ upscale_cache = OrderedDict()
 upscale_cache_lock = threading.RLock()
 
 
-def _upscaler_identity(upscaler):
-    scaler = upscaler.scaler
-    return (upscaler.name, os.path.realpath(upscaler.data_path) if upscaler.data_path else None, type(scaler).__module__, type(scaler).__qualname__, id(scaler))
+def _cached_result(image, settings, run):
+    state = shared.state
+    if state.interrupted or state.skipped or state.stopping_generation:
+        return run()
+    cache_key = (images.pixel_fingerprint(image), settings)
+    with upscale_cache_lock:
+        cached_image = upscale_cache.get(cache_key)
+        if cached_image is not None:
+            upscale_cache.move_to_end(cache_key)
+            return cached_image.copy()
+
+    result = run()
+    if not (state.interrupted or state.skipped or state.stopping_generation):
+        with upscale_cache_lock:
+            upscale_cache[cache_key] = result.copy()
+            while len(upscale_cache) > max(0, shared.opts.upscaling_max_images_in_cache):
+                upscale_cache.popitem(last=False)
+    return result
 
 
 def limit_size_by_one_dimention(w, h, limit):
@@ -106,28 +121,30 @@ class ScriptPostprocessingUpscale(scripts_postprocessing.ScriptPostprocessing):
 
     @staticmethod
     def cached_upscale(image, upscaler, settings, run_upscaler):
-        """`run_upscaler()`, memoized over the last `upscaling_max_images_in_cache` (pixels of `image`, upscaler,
-        `settings`). Callers own and may change the image they get, so a hit returns a copy and an entry is a copy;
-        with the cache size 0 nothing is hashed or copied."""
-        cache_size = shared.opts.upscaling_max_images_in_cache
-        if cache_size <= 0:
-            with upscale_cache_lock:
-                upscale_cache.clear()  # the size was lowered to 0 at run time
-            return run_upscaler()
-
-        cache_key = (images.pixel_fingerprint(image), _upscaler_identity(upscaler), *settings)
+        """Reuse complete Pillow transforms and eligible model inference, bounded by the Extras image limit."""
+        cache_size = max(0, shared.opts.upscaling_max_images_in_cache)
         with upscale_cache_lock:
-            cached_image = upscale_cache.get(cache_key)
-            if cached_image is not None:
-                upscale_cache.move_to_end(cache_key)
-                return cached_image.copy()
-
-        result = run_upscaler()
-        with upscale_cache_lock:
-            upscale_cache[cache_key] = result.copy()
             while len(upscale_cache) > cache_size:
                 upscale_cache.popitem(last=False)
-        return result
+        if not cache_size:
+            return run_upscaler()
+
+        scaler_type = type(upscaler.scaler)
+        if scaler_type in (UpscalerLanczos, UpscalerNearest, UpscalerNone):
+            # Pillow copies the source info dictionary into the result. A hit must return this
+            # input's metadata, including EXIF and ICC, even when its pixel content was seen before.
+            result = _cached_result(image, (scaler_type, *settings), run_upscaler)
+            if result is not image:
+                result.info = image.info.copy()
+            return result
+
+        # A learned operator declares its actual model revision, precision and tile geometry at
+        # inference. A plug-in whose processing depends on additional state still runs on every call.
+        token = extras_result_cache.set(_cached_result)
+        try:
+            return run_upscaler()
+        finally:
+            extras_result_cache.reset(token)
 
     def process_firstpass(self, pp: scripts_postprocessing.PostprocessedImage, upscale_enabled=True, upscale_mode=1, upscale_by=2.0, max_side_length=0, upscale_to_width=None, upscale_to_height=None, upscale_crop=False, upscaler_1_name=None, upscaler_2_name=None, upscaler_2_visibility=0.0):
         if upscale_mode == 1:

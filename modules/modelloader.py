@@ -225,6 +225,10 @@ def load_cached_spandrel_model(
             model_descriptor.model.compile()
         if cache.file_cache_key(real_path)[1] != key[1]:
             return model_descriptor  # replaced while loading; do not file it under the old identity
+        # These eval-mode architectures have no stochastic inference. The Extras pixel cache may
+        # reuse their inference output only for this confirmed revision and load configuration.
+        if model_descriptor.architecture.id in {"ESRGAN", "Compact", "HAT", "DAT", "SwinIR", "SCUNet"}:
+            model_descriptor.upscale_result_source = key
         # Entries for other load arguments of this file revision stay; other revisions of the file are stale.
         for stale_key in [k for k in _spandrel_model_cache if k[0] == key[0] and k[1] != key[1]]:
             del _spandrel_model_cache[stale_key]

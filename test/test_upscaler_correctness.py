@@ -32,7 +32,7 @@ def _shared():
             font="", n_rows=-1,
         ),
         cmd_opts=SimpleNamespace(no_half=False, upcast_sampling=False, unix_filenames_sanitization=False, filenames_max_length=128),
-        state=SimpleNamespace(interrupted=False, skipped=False),
+        state=SimpleNamespace(interrupted=False, skipped=False, stopping_generation=False),
         device="cpu",
         models_path=str(ROOT / "models"),
         sd_upscalers=[],
