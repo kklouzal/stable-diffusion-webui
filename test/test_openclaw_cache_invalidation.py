@@ -1,11 +1,15 @@
 import os
+import struct
 from collections import OrderedDict
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from PIL import Image, ImageDraw
+from safetensors.torch import save_file
 
 from test.helpers import init_shared
 
@@ -248,8 +252,8 @@ def test_checkpoint_state_dict_cache_invalidates_when_checkpoint_file_changes(tm
     assert calls == [b"first", b"second-content"]
 
 
-@pytest.mark.parametrize("changes_during_read", [False, True])
-def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkeypatch, changes_during_read):
+@pytest.mark.parametrize("source_edit", [None, "read", "hash"])
+def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkeypatch, source_edit):
     vae_file = tmp_path / "model.vae.pt"
     vae_file.write_bytes(b"first")
     model = SimpleNamespace(
@@ -277,11 +281,21 @@ def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkey
     def load_vae_dict(filename, map_location):
         payload = Path(filename).read_bytes()
         reads.append(payload)
-        if changes_during_read and payload == b"newer":
+        if source_edit == "read" and payload == b"newer":
             Path(filename).write_bytes(b"changed during read")
         return {"payload": payload}
 
     monkeypatch.setattr(sd_vae, "load_vae_dict", load_vae_dict)
+    if source_edit == "hash":
+        source_hash = hashes.sha256
+
+        def hash_then_edit(filename, title):
+            digest = source_hash(filename, title)
+            if Path(filename).read_bytes() == b"newer":
+                Path(filename).write_bytes(b"changed during hashing")
+            return digest
+
+        monkeypatch.setattr(hashes, "sha256", hash_then_edit)
 
     sd_vae.load_vae(model, str(vae_file), "test")
     original_key = model.loaded_vae_file_key
@@ -295,7 +309,7 @@ def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkey
     os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     replacement.replace(vae_file)
 
-    if changes_during_read:
+    if source_edit:
         with pytest.raises(RuntimeError, match="VAE source changed while loading weights"):
             sd_vae.reload_vae_weights(model, vae_file=str(vae_file))
         assert model.loaded_vae_file_key == original_key
@@ -308,3 +322,61 @@ def test_vae_checkpoint_cache_invalidates_when_vae_file_changes(tmp_path, monkey
         assert list(sd_vae.checkpoints_loaded) == [model.loaded_vae_file_key]
 
     assert reads == [b"first", b"newer"]
+
+
+@pytest.mark.parametrize("no_hashing", [False, True])
+def test_mapped_vae_edit_during_install_keeps_applied_and_cached_weights_consistent(tmp_path, monkeypatch, no_hashing):
+    vae_file = tmp_path / "model.vae.safetensors"
+    save_file({"weight": torch.ones(2, 2)}, vae_file)
+    original_hash = sha256(vae_file.read_bytes()).hexdigest()[:10]
+    model = SimpleNamespace(
+        sd_checkpoint_info=SimpleNamespace(filename="checkpoint.safetensors"),
+        first_stage_model=torch.nn.Linear(2, 2, bias=False),
+    )
+
+    monkeypatch.setitem(shared.opts.data, "sd_vae_checkpoint_cache", 1)
+    monkeypatch.setitem(shared.opts.data, "disable_mmap_load_safetensors", False)
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    monkeypatch.setattr(shared.cmd_opts, "no_hashing", no_hashing)
+    monkeypatch.setattr(sd_models.model_data, "sd_model", model)
+    monkeypatch.setattr(sd_vae.devices, "dtype_vae", torch.float32)
+    for name in ("loaded_vae_file", "base_vae", "checkpoint_info"):
+        monkeypatch.setattr(sd_vae, name, None)
+    monkeypatch.setattr(sd_vae, "checkpoints_loaded", OrderedDict())
+    monkeypatch.setattr(sd_vae, "vae_dict", {})
+    monkeypatch.setattr(sd_vae.openclaw_cuda_graphs, "note_vae_loaded", lambda _model: None)
+    monkeypatch.setattr(openclaw_lifecycle_epochs, "note_vae_commit", lambda *args, **kwargs: None)
+
+    apply_weights = sd_vae._load_vae_dict
+
+    def edit_after_validation(model, state_dict):
+        with vae_file.open("r+b") as source:
+            header_size = int.from_bytes(source.read(8), "little")
+            source.seek(8 + header_size)
+            source.write(struct.pack("<f", 7.0) * 4)
+        apply_weights(model, state_dict)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sd_vae, "_load_vae_dict", edit_after_validation)
+        sd_vae.load_vae(model, str(vae_file))
+
+    original_key = model.loaded_vae_file_key
+    assert torch.equal(model.first_stage_model.weight, torch.ones(2, 2))
+    assert torch.equal(sd_vae.checkpoints_loaded[original_key]["weight"], torch.ones(2, 2))
+    assert sd_vae.get_loaded_vae_hash() == (None if no_hashing else original_hash)
+    with monkeypatch.context() as patch:
+        def unexpected_hash(*_args):
+            pytest.fail("reporting the loaded VAE hash must not read the source file again")
+
+        patch.setattr(hashes, "sha256", unexpected_hash)
+        assert sd_vae.get_loaded_vae_hash() == (None if no_hashing else original_hash)
+
+    sd_vae.load_vae(model, str(vae_file))
+    assert model.loaded_vae_file_key != original_key
+    assert original_key not in sd_vae.checkpoints_loaded
+    assert torch.equal(model.first_stage_model.weight, torch.full((2, 2), 7.0))
+    replacement_hash = sha256(vae_file.read_bytes()).hexdigest()[:10]
+    assert sd_vae.get_loaded_vae_hash() == (None if no_hashing else replacement_hash)
+
+    sd_vae.clear_loaded_vae()
+    assert sd_vae.get_loaded_vae_hash() is None

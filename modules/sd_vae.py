@@ -29,12 +29,10 @@ def get_loaded_vae_name():
 
 
 def get_loaded_vae_hash():
-    if loaded_vae_file is None:
+    model = sd_models.model_data.sd_model
+    if loaded_vae_file is None or getattr(model, "loaded_vae_file", None) != loaded_vae_file:
         return None
-
-    sha256 = hashes.sha256(loaded_vae_file, 'vae')
-
-    return sha256[0:10] if sha256 else None
+    return getattr(model, "loaded_vae_hash", None)
 
 
 def store_base_vae(model):
@@ -194,8 +192,13 @@ def resolve_vae(checkpoint_file) -> VaeResolution:
 
 def load_vae_dict(filename, map_location):
     vae_ckpt = sd_models.read_state_dict(filename, map_location=map_location)
-    vae_dict_1 = {k: v for k, v in vae_ckpt.items() if k[0:4] != "loss" and k not in vae_ignore_keys}
-    return vae_dict_1
+    mapped_source = os.path.splitext(filename)[1].lower() == ".safetensors" and not shared.opts.disable_mmap_load_safetensors
+    # Freeze file-backed CPU tensors before validation and in-place installation on the live VAE.
+    return {
+        key: value.clone() if mapped_source and value.device.type == "cpu" else value
+        for key, value in vae_ckpt.items()
+        if not key.startswith("loss") and key not in vae_ignore_keys
+    }
 
 
 def validate_vae_selection(vae_file, requires_external_vae, checkpoint_info):
@@ -211,6 +214,7 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
         validate_vae_selection(vae_file, True, model.sd_checkpoint_info)
     cache_enabled = shared.opts.sd_vae_checkpoint_cache > 0
     vae_cache_key = None
+    vae_hash = None
 
     if vae_file:
         vae_cache_key = cache.file_cache_key(vae_file)
@@ -226,7 +230,10 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
             print(f"Loading VAE weights {vae_source}: {vae_file}")
             vae_dict_1 = load_vae_dict(vae_file, map_location=shared.weight_load_location)
 
-        # A replacement during the read must neither reach the live VAE nor be cached under the old revision.
+        # Resolve the legacy digest for the same source as the staged weights.
+        digest = hashes.sha256(vae_file, "vae")
+        if digest:
+            vae_hash = digest[:10]
         if cache.file_cache_key(vae_file) != vae_cache_key:
             raise RuntimeError(f"VAE source changed while loading weights: {vae_file}")
         store_base_vae(model)
@@ -252,6 +259,7 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
     model.base_vae = base_vae
     model.loaded_vae_file = loaded_vae_file
     model.loaded_vae_file_key = vae_cache_key
+    model.loaded_vae_hash = vae_hash
     openclaw_cuda_graphs.note_vae_loaded(model)
     openclaw_lifecycle_epochs.note_vae_commit(model, bytes_changed=vae_file is not None, object_changed=True, publish=False)
 
