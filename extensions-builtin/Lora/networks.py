@@ -22,7 +22,7 @@ import torch
 from concurrent.futures import ThreadPoolExecutor
 from typing import Union
 
-from modules import cache, shared, devices, sd_models, errors, scripts, sd_hijack, torchao_model_cache, torchao_weight_quant, openclaw_cuda_graphs, openclaw_cache_epochs
+from modules import cache, shared, devices, sd_models, errors, scripts, sd_hijack, torchao_model_cache, torchao_weight_quant, openclaw_cuda_graphs, openclaw_cache_epochs, openclaw_lora_factor_transfers
 import modules.textual_inversion.textual_inversion as textual_inversion
 import modules.models.sd3.mmdit
 import open_clip.model
@@ -454,24 +454,29 @@ def current_text_encoder_state_identity():
 def _apply_loaded_state_to_model():
     model = getattr(shared, "sd_model", None)
     projection = getattr(model, "network_lora_clip_g_projection", None)
-    if projection is not None:
-        # Raw pooling reads the Parameter directly, like a packed attention projection.
-        # It follows the merged-weight lifetime even when ordinary LoRA forwards are functional.
-        network_apply_weights(projection)
-    if _application_mode() == "functional":
-        return
-    seen = set()
-    for layer in getattr(model, "network_layer_mapping", {}).values():
-        marker = id(layer)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        # Top-level conditioner wrappers are retained in the mapping for LoRA
-        # name resolution, but cannot have weights applied directly. MHA owns
-        # the combined in-projection weight even though it has no `.weight`.
-        if getattr(layer, "weight", None) is None and not isinstance(layer, torch.nn.MultiheadAttention):
-            continue
-        network_apply_weights(layer)
+    merged = _application_mode() == "merged"
+    transfer_factors = (
+        merged and bool(loaded_networks) and not getattr(model, "lowvram", False)
+        and not (devices.fp8 or devices.mxfp8 or devices.nvfp4)
+    )
+    with openclaw_lora_factor_transfers.eager_factor_transfers(devices.device, enabled=transfer_factors):
+        if projection is not None:
+            # Raw pooling follows the merged-weight lifetime even when ordinary LoRA forwards are functional.
+            network_apply_weights(projection)
+        if not merged:
+            return
+        seen = set()
+        for layer in getattr(model, "network_layer_mapping", {}).values():
+            marker = id(layer)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            # Top-level conditioner wrappers are retained in the mapping for LoRA
+            # name resolution, but cannot have weights applied directly. MHA owns
+            # the combined in-projection weight even though it has no `.weight`.
+            if getattr(layer, "weight", None) is None and not isinstance(layer, torch.nn.MultiheadAttention):
+                continue
+            network_apply_weights(layer)
 
 
 def _bundled_embedding_plan(new_networks, emb_db, previous_bundle_embeddings):

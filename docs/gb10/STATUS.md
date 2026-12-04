@@ -148,6 +148,13 @@ The first-use LoRA backup-copy experiment had mixed request timings and was reve
 loads LoRA tensors on the CPU, so the separate staging experiment for GPU-first loads was outside that configuration.
 The paired samples, input hashes and native checks are in `~/audit-artifacts/a1111-goal-20261203/`.
 
+### Follow-up with the 23-LoRA workflow
+
+Six complete-response pairs replayed the 1280² depth-ControlNet request with the current 23 adapters. Both arms
+kept the parsed adapters and base-weight backups resident and reapplied the stack before generation. The median
+went from 29.775 s to 18.825 s. Adapter publication went from 17.242 s to 6.336 s. Every paired image matched
+pixel for pixel. The transfer window retains each source until its CUDA copy completes and drains before publication.
+
 ## Parked work
 
 - **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the

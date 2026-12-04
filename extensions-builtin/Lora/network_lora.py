@@ -7,7 +7,7 @@ import torch
 import lyco_helpers
 import modules.models.sd3.mmdit
 import network
-from modules import devices, openclaw_gb10_triton
+from modules import devices, openclaw_gb10_triton, openclaw_lora_factor_transfers
 
 
 _POINTWISE_MIN_ELEMENTS = 1280 * 1280
@@ -132,8 +132,20 @@ class NetworkModuleLora(network.NetworkModule):
         return module
 
     def _raw_updown(self, orig_weight):
-        up = self.up_model.weight.to(orig_weight.device, dtype=torch.float32)
-        down = self.down_model.weight.to(orig_weight.device, dtype=torch.float32)
+        window = openclaw_lora_factor_transfers.current_window()
+        transferred = None
+        if (
+            window is not None and type(self) is NetworkModuleLora and type(self.sd_module) is torch.nn.Linear
+            and self.mid_model is None and self.bias is None and self.dora_scale is None and self.network.dyn_dim is None
+            and type(self.up_model) is torch.nn.Linear and type(self.down_model) is torch.nn.Linear
+            and plain_pointwise_dispatch() and not torch.is_grad_enabled() and not torch.is_autocast_enabled("cuda")
+        ):
+            transferred = window.try_copy_pair(self.up_model.weight, self.down_model.weight, orig_weight.device)
+        if transferred is None:
+            up = self.up_model.weight.to(orig_weight.device, dtype=torch.float32)
+            down = self.down_model.weight.to(orig_weight.device, dtype=torch.float32)
+        else:
+            up, down = transferred
 
         output_shape = [up.size(0), down.size(1)]
         if self.mid_model is not None:
