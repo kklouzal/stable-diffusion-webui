@@ -1,4 +1,5 @@
 import logging
+import weakref
 from os import environ
 import functools
 import math
@@ -126,6 +127,7 @@ class SEGExtensionScript(UIWrapper):
         def __init__(self):
                 super().__init__()
                 self._seg_hooked_modules = []
+                self._hooked_unet = None
                 self._hooked_inner_model = None
 
         # Setup menu ui detail
@@ -154,6 +156,7 @@ class SEGExtensionScript(UIWrapper):
                 # generation skips postprocess_batch, and an inactive batch registers nothing new).
                 self.remove_all_hooks()
                 self.remove_callbacks()
+                p.incant_cfg_params['seg_params'] = None
 
                 active = getattr(p, "seg_active", active)
                 if active is False:
@@ -183,6 +186,16 @@ class SEGExtensionScript(UIWrapper):
                 seg_params.seg_start_step = start_step
                 seg_params.seg_end_step = end_step
 
+                def cfg_denoise_callback(callback_params):
+                        return self.on_cfg_denoiser_callback(callback_params, seg_params)
+
+                if seg_params.seg_active:
+                        self.bind_attention(seg_params)
+
+                logger.debug('Hooked callbacks')
+                script_callbacks.on_cfg_denoiser(self.track_callback(cfg_denoise_callback))
+
+        def bind_attention(self, seg_params):
                 # Get all the qv modules
                 self_attn_modules = self.get_cross_attn_modules()
                 if len(self_attn_modules) == 0:
@@ -190,21 +203,14 @@ class SEGExtensionScript(UIWrapper):
                         # without it. (module_hooks.get_modules returns [] for a model without a layer mapping.)
                         raise RuntimeError("SEG: no middle-block self-attention modules found on the loaded model")
                 seg_params.crossattn_modules = self_attn_modules
-
-                def cfg_denoise_callback(callback_params):
-                        return self.on_cfg_denoiser_callback(callback_params, seg_params)
-
-                if seg_params.seg_active:
-                        self.ready_hijack_forward(seg_params, seg_blur_sigma)
-
-                logger.debug('Hooked callbacks')
-                script_callbacks.on_cfg_denoiser(self.track_callback(cfg_denoise_callback))
+                self.ready_hijack_forward(seg_params, seg_params.seg_blur_sigma)
+                self._hooked_unet = weakref.ref(shared.sd_model.model.diffusion_model)
 
         def postprocess_batch(self, p, *args, **kwargs):
                 seg_params = (getattr(p, "incant_cfg_params", None) or {}).get("seg_params")
                 if seg_params is not None:
                         timing.merge_into_processing(p, "Incantations.SEGExtensionScript", seg_params.openclaw_extension_timings)
-                        seg_params.openclaw_extension_timings = {}
+                        p.incant_cfg_params['seg_params'] = None
                 self.remove_all_hooks()
                 self.remove_callbacks()
                 logger.debug('Removed SEG hooks and callbacks')
@@ -216,10 +222,11 @@ class SEGExtensionScript(UIWrapper):
                         module_hooks.modules_remove_field(module.to_q, 'seg_enable')
                         module_hooks.modules_remove_field(module.to_q, 'seg_parent_module')
                 self._seg_hooked_modules = []
+                self._hooked_unet = None
 
         def hook_inner_model(self, inner_model, seg_params: SEGStateParams):
                 """Track the CFG batch rows each call of the denoiser's inner model (the UNet call) evaluates, until remove_all_hooks."""
-                if self._hooked_inner_model is inner_model:
+                if self._hooked_inner_model is not None and self._hooked_inner_model() is inner_model:
                         return
 
                 def enter_call(module, args, kwargs):
@@ -232,7 +239,7 @@ class SEGExtensionScript(UIWrapper):
 
                 self.add_forward_pre_hook(inner_model, enter_call)
                 self.add_forward_hook(inner_model, leave_call)
-                self._hooked_inner_model = inner_model
+                self._hooked_inner_model = weakref.ref(inner_model)
 
         def ready_hijack_forward(self, seg_params: SEGStateParams, seg_blur_sigma):
                 selfattn_modules = seg_params.crossattn_modules
@@ -318,6 +325,9 @@ class SEGExtensionScript(UIWrapper):
                 in_interval = seg_params.seg_start_step <= sampler_step(denoiser) <= seg_params.seg_end_step
                 seg_params.denoiser_params = None
                 if in_interval:
+                        if self._hooked_unet is not None and self._hooked_unet() is not shared.sd_model.model.diffusion_model:
+                                self.remove_all_hooks()
+                                self.bind_attention(seg_params)
                         check_untiled_denoiser(denoiser)
                         n_cond, n_uncond = cfg_row_counts(params.text_cond, params.text_uncond)
                         if n_cond < 1 or n_uncond < 1 or params.x.shape[0] != n_cond + n_uncond:

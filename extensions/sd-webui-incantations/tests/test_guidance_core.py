@@ -742,6 +742,24 @@ class CFGCombinerTests(unittest.TestCase):
         self.assertIs(denoiser.combine_denoised, external_wrapper)
         self.assertIsNone(cfg_dict["denoiser"])
 
+    def test_foreign_wrapper_cannot_reapply_retired_pag_output(self):
+        script = self.cfg_combiner.CFGCombinerScript()
+        denoiser = sys.modules["modules.sd_samplers_cfg_denoiser"].CFGDenoiser()
+        args = (torch.tensor([2., 1.]).reshape(2, 1, 1, 1), [[(0, 1.)]], torch.empty(1, 77, 8), 3.)
+        base = denoiser.combine_denoised(*args)
+        pag = types.SimpleNamespace(pag_active=True, pag_scale=2., pag_sanf=False, pag_start_step=0,
+                                    pag_end_step=5, step=1, pag_x_out=torch.zeros_like(base))
+        cfg_dict = {"pag_params": pag}
+        script.patch_cfg_denoiser(denoiser, cfg_dict, {})
+        captured = denoiser.combine_denoised
+        denoiser.combine_denoised = lambda *a: captured(*a) + 1.
+        script.patch_cfg_denoiser(denoiser, cfg_dict, {})
+        with self.subTest(phase="after replacement"):
+            torch.testing.assert_close(denoiser.combine_denoised(*args), base + 1. + 4.)
+        script.restore_cfg_denoiser(cfg_dict)
+        with self.subTest(phase="after retirement"):
+            torch.testing.assert_close(denoiser.combine_denoised(*args), base + 1.)
+
 
 class StockCombinerStubTests(unittest.TestCase):
     def test_stub_combine_denoised_is_the_core_method(self):
@@ -855,7 +873,7 @@ class PAGBatchingTests(unittest.TestCase):
         shared.opts.pad_cond_uncond = False
         shared.opts.pad_cond_uncond_v0 = False
         shared.sd_model = types.SimpleNamespace(
-            cond_stage_model_empty_prompt=torch.zeros(1, 77, 8))
+            cond_stage_model_empty_prompt=torch.zeros(1, 77, 8), model=types.SimpleNamespace(diffusion_model=torch.nn.Identity()))
 
     def record_main_pass(self, n_cond, chunks, rows=None, row_subset_ok=None):
         """Record main-pass calls the way CFGDenoiser makes them: ordered row slices of one x_in."""
@@ -981,7 +999,7 @@ class PAGBatchingTests(unittest.TestCase):
         attn = types.SimpleNamespace(pag_enable=False)
         to_q = types.SimpleNamespace(seg_enable=True)
         pag_params.crossattn_modules = [attn]
-        pag_params.seg_q_modules = [to_q]
+        pag_params.seg_params = types.SimpleNamespace(crossattn_modules=[types.SimpleNamespace(to_q=to_q)])
 
         class Denoiser(torch.nn.Module):
             def run_inner_model(self, x, sigma, cond):
@@ -1036,7 +1054,6 @@ class PAGBatchingTests(unittest.TestCase):
         pag_params.pag_active, pag_params.pag_scale = True, 3.0
         pag_params.pag_start_step = pag_params.pag_end_step = 1
         pag_params.crossattn_modules = [types.SimpleNamespace(pag_enable=False)]
-        pag_params.seg_q_modules = []
 
         class Denoiser(torch.nn.Module):
             def run_inner_model(self, x, sigma, cond):
@@ -1143,7 +1160,8 @@ class PAGBatchingTests(unittest.TestCase):
             self.assertTrue(torch.equal(attn(x), attn.to_out(attn.to_v(x))))
             attn.pag_enable = False
 
-        script.pag_process_batch(self.processing(), False, 3.0, 0, 150, False, "Constant", 0.0, 100.0, False)
+        script.pag_process_batch(p, False, 3.0, 0, 150, False, "Constant", 0.0, 100.0, False)
+        self.assertIsNone(p.incant_cfg_params["pag_params"])
         self.assertEqual(callbacks, [])
         self.assertEqual(script._callbacks, [])
         self.assertFalse(hasattr(attn, "pag_enable"))
@@ -1192,6 +1210,67 @@ class PAGBatchingTests(unittest.TestCase):
         attn.pag_enable = False
         tiled.remove()
         script.postprocess_batch(p)
+
+    def test_pag_uses_the_active_checkpoints_attention(self):
+        shared = self.pag.shared
+        first, second = self.attention_module(), self.attention_module()
+        first_model, second_model = (types.SimpleNamespace(attention=a, model=types.SimpleNamespace(diffusion_model=a)) for a in (first, second))
+        shared.sd_model = first_model
+        script = self.pag.PAGExtensionScript()
+        script.get_cross_attn_modules = lambda: [shared.sd_model.attention]
+        p = self.processing()
+        seg = types.SimpleNamespace(crossattn_modules=[])
+        p.incant_cfg_params["seg_params"] = seg
+        script.pag_process_batch(p, True, 3., 0, 10, False, "Constant", 0., 100., False)
+        self.addCleanup(script.postprocess_batch, p)
+        pag = p.incant_cfg_params["pag_params"]
+
+        class Denoiser(torch.nn.Module):
+            step, steps, total_steps = 1, 10, 10
+
+            def run_inner_model(self, x, sigma, cond):
+                return shared.sd_model.attention(x)
+
+        d = Denoiser()
+        x = torch.randn(2, 3, 8)
+        c = torch.zeros(2, 77, 8)
+        with torch.no_grad():
+            for index, model in enumerate((first_model, second_model, second_model)):
+                shared.sd_model = model
+                if index == 2:
+                    # SEG's interval begins one step after PAG already ran on the refiner.
+                    second.to_q.seg_enable = True
+                    seg.crossattn_modules = [second]
+                script.on_cfg_denoiser_callback(types.SimpleNamespace(denoiser=d, text_cond=c[:1]), pag)
+                d.run_inner_model(x, torch.ones(2), c)
+
+                def hidden(*args, **kwargs):
+                    self.assertFalse(getattr(shared.sd_model.attention.to_q, "seg_enable", False))
+                    return d.run_inner_model(*args, **kwargs)
+
+                script.on_cfg_denoised_callback(types.SimpleNamespace(inner_model=hidden), pag)
+                expected = model.attention.to_out(model.attention.to_v(x[:1]))
+                torch.testing.assert_close(pag.pag_x_out, expected)
+        self.assertTrue(second.to_q.seg_enable)
+        self.assertFalse(hasattr(first, "pag_enable"))
+        script.postprocess_batch(p)
+        self.assertIsNone(p.incant_cfg_params["pag_params"])
+
+    def test_perturbed_call_without_values_cannot_reuse_main_pass_projection(self):
+        attn = self.attention_module()
+        script = self.pag.PAGExtensionScript()
+        script.get_cross_attn_modules = lambda: [attn]
+        p = self.processing()
+        script.pag_process_batch(p, True, 3., 0, 10, False, "Constant", 0., 100., False)
+        self.addCleanup(script.postprocess_batch, p)
+        x = torch.randn(1, 3, 8)
+        with torch.no_grad():
+            attn(x)
+            # An alternative attention implementation can bypass the module's to_v call.
+            attn.forward = torch.zeros_like
+            attn.pag_enable = True
+            with self.assertRaisesRegex(RuntimeError, "without a to_v output"):
+                attn(x)
 
     def test_pag_fails_when_model_has_no_middle_attention(self):
         # Requested PAG must not silently render without PAG under an infotext that says "PAG Active".
@@ -1530,6 +1609,33 @@ class SEGBlurTests(unittest.TestCase):
         attn = denoiser.inner_model.attn
         plain = torch.nn.functional.linear(denoiser.inner_model.tokens[:rows], attn.to_q.weight)
         return self.seg._blur_seg_uncond_queries(plain.clone(), n_cond, heads=2, head_dim=3, downscale_h=6, downscale_w=5, kernel_size=49, sigma=8.0, is_inf_blur=False), plain
+
+    def test_seg_blurs_the_new_checkpoints_uncond_rows(self):
+        script, _, first, denoiser = self._hooked_seg()
+        script.remove_all_hooks()
+        second = type(first)()
+        old_inner = denoiser.inner_model
+        new_inner = type(old_inner)(second, old_inner.tokens)
+        shared = self.seg.shared
+        shared.sd_model = types.SimpleNamespace(attention=first, model=types.SimpleNamespace(diffusion_model=first))
+        script.get_cross_attn_modules = lambda: [shared.sd_model.attention]
+        p = types.SimpleNamespace(incant_cfg_params={}, extra_generation_params={})
+        script.seg_process_batch(p, True, 3., 0, 10)
+        self.addCleanup(script.postprocess_batch, p)
+        seg = p.incant_cfg_params["seg_params"]
+        with torch.no_grad():
+            for inner in (old_inner, new_inner):
+                if inner is new_inner:
+                    shared.sd_model = types.SimpleNamespace(attention=second, model=types.SimpleNamespace(diffusion_model=second))
+                denoiser.inner_model = inner
+                x = self._step(script, seg, denoiser, 1, 1)
+                predicted = inner(x, None)
+                expected, plain = self._blur_oracle(denoiser, 1, 2)
+                self.assertFalse(torch.equal(expected[1], plain[1]))
+                torch.testing.assert_close(predicted, expected)
+        self.assertFalse(hasattr(first.to_q, "seg_enable"))
+        script.postprocess_batch(p)
+        self.assertIsNone(p.incant_cfg_params["seg_params"])
 
     def test_seg_blurs_exactly_the_uncond_rows_in_every_cfg_call_layout(self):
         script, params, attn, denoiser = self._hooked_seg()

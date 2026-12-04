@@ -1,6 +1,5 @@
 import logging
 import weakref
-from contextlib import suppress
 from os import environ
 from modules import headless_ui as gr
 from modules.sd_sampler_step import sampler_step
@@ -56,7 +55,7 @@ class PAGStateParams:
                 self.crossattn_modules = [] # the hooked middle-block self-attention modules
                 self.pag_x_out = None
                 self.openclaw_extension_timings = {}
-                self.seg_q_modules = None
+                self.seg_params = None
 
 
 def cond_batch_size(cond):
@@ -64,46 +63,6 @@ def cond_batch_size(cond):
         if tensor is None:
                 raise RuntimeError("PAG conditioning is missing a cross-attention tensor")
         return tensor.shape[0]
-
-
-def _seg_to_q_modules():
-        """Return SEG-managed to_q modules currently installed on the shared model.
-
-        PAG runs an internal denoising pass to compute perturbed-attention output.
-        That pass evaluates cond rows only; SEG must not leak into it because SEG
-        treats any even-sized attention batch as a paired cond/uncond CFG batch.
-        """
-        try:
-                mapping = getattr(shared.sd_model, 'network_layer_mapping', {}) or {}
-        except Exception:
-                return []
-
-        modules = []
-        seen = set()
-        for parent in mapping.values():
-                to_q = getattr(parent, 'to_q', None)
-                if to_q is None or not hasattr(to_q, 'seg_enable'):
-                        continue
-                ident = id(to_q)
-                if ident in seen:
-                        continue
-                seen.add(ident)
-                modules.append(to_q)
-        return modules
-
-
-def _suspend_seg_for_pag_hidden_pass(seg_q_modules):
-        saved = []
-        for to_q in seg_q_modules:
-                saved.append((to_q, getattr(to_q, 'seg_enable', False)))
-                to_q.seg_enable = False
-        return saved
-
-
-def _restore_seg_after_pag_hidden_pass(saved):
-        for to_q, enabled in saved:
-                with suppress(Exception):
-                        to_q.seg_enable = enabled
 
 
 def pag_cond_rows_x_out(inner_model, memo, preserve_call_sequence, whole_calls=False):
@@ -148,6 +107,7 @@ class PAGExtensionScript(UIWrapper):
         def __init__(self):
                 super().__init__()
                 self._pag_hooked_modules = []
+                self._hooked_unet = None
                 self._recorded_denoiser = None
 
         # Setup menu ui detail
@@ -189,6 +149,7 @@ class PAGExtensionScript(UIWrapper):
                 self.remove_all_hooks()
                 self.remove_callbacks()
                 self.remove_main_pass_recorder()
+                p.incant_cfg_params['pag_params'] = None
 
                 # cfg_schedule, cfg_interval_low and cfg_interval_high are the removed CFG Scheduler's placeholder slots.
                 if cfg_interval_enable:
@@ -202,12 +163,7 @@ class PAGExtensionScript(UIWrapper):
                 start_step = getattr(p, "pag_start_step", start_step)
                 end_step = getattr(p, "pag_end_step", end_step)
 
-                crossattn_modules = self.get_cross_attn_modules()
-                if not crossattn_modules:
-                        # Requested PAG must never render without PAG, under an infotext that says "PAG Active".
-                        # (module_hooks.get_modules returns [] for a model without a layer mapping.)
-                        raise RuntimeError("PAG: no middle-block self-attention modules found on the loaded model")
-
+                self.create_hook(p, active, pag_scale, start_step, end_step, pag_sanf)
                 p.extra_generation_params.update({
                         "PAG Active": active,
                         "PAG SANF": pag_sanf,
@@ -215,11 +171,12 @@ class PAGExtensionScript(UIWrapper):
                         "PAG Start Step": start_step,
                         "PAG End Step": end_step,
                 })
-                self.create_hook(p, active, pag_scale, start_step, end_step, pag_sanf, crossattn_modules)
 
-        def create_hook(self, p: StableDiffusionProcessing, active, pag_scale, start_step, end_step, pag_sanf, crossattn_modules):
+        def create_hook(self, p: StableDiffusionProcessing, active, pag_scale, start_step, end_step, pag_sanf):
                 pag_params = PAGStateParams()
+                self.bind_attention(pag_params)
                 p.incant_cfg_params['pag_params'] = pag_params
+                pag_params.seg_params = p.incant_cfg_params.get('seg_params')
 
                 # A zero-time entry: the API's openclaw_extension_timings has always listed this hook.
                 timing.record(pag_params.openclaw_extension_timings, "create_hook_setup", 0.0)
@@ -229,8 +186,6 @@ class PAGExtensionScript(UIWrapper):
                 pag_params.pag_scale = pag_scale
                 pag_params.pag_start_step = start_step
                 pag_params.pag_end_step = end_step
-                pag_params.crossattn_modules = crossattn_modules
-                self.ready_hijack_forward(crossattn_modules)
 
                 def cfg_denoise_callback(callback_params):
                         return self.on_cfg_denoiser_callback(callback_params, pag_params)
@@ -242,11 +197,21 @@ class PAGExtensionScript(UIWrapper):
                 script_callbacks.on_cfg_denoised(self.track_callback(cfg_denoised_callback))
                 logger.debug('Hooked PAG callbacks')
 
+        def bind_attention(self, pag_params):
+                crossattn_modules = self.get_cross_attn_modules()
+                if not crossattn_modules:
+                        # Requested PAG must never render without PAG, under an infotext that says "PAG Active".
+                        # (module_hooks.get_modules returns [] for a model without a layer mapping.)
+                        raise RuntimeError("PAG: no middle-block self-attention modules found on the loaded model")
+                self.ready_hijack_forward(crossattn_modules)
+                pag_params.crossattn_modules = crossattn_modules
+                self._hooked_unet = weakref.ref(shared.sd_model.model.diffusion_model)
+
         def postprocess_batch(self, p, *args, **kwargs):
                 pag_params = (getattr(p, "incant_cfg_params", None) or {}).get("pag_params")
                 if pag_params is not None:
                         timing.merge_into_processing(p, "Incantations.PAGExtensionScript", pag_params.openclaw_extension_timings)
-                        pag_params.openclaw_extension_timings = {}
+                        p.incant_cfg_params['pag_params'] = None
                 self.remove_all_hooks()
                 self.remove_callbacks()
                 self.remove_main_pass_recorder()
@@ -280,6 +245,7 @@ class PAGExtensionScript(UIWrapper):
                         if to_v is not None:
                                 module_hooks.modules_remove_field(to_v, 'pag_parent_module')
                 self._pag_hooked_modules = []
+                self._hooked_unet = None
 
         def ready_hijack_forward(self, crossattn_modules):
                 """ Create hooks in the forward pass of the cross attention modules
@@ -300,13 +266,16 @@ class PAGExtensionScript(UIWrapper):
                 # The fields above are added before these hooks are installed and removed only after their handles.
                 def to_v_forward_hook(module, input, kwargs, output):
                         """ Copy the output of the to_v module to the parent module """
-                        module.pag_parent_module[0].pag_last_to_v = output.detach()
+                        parent = module.pag_parent_module[0]
+                        if parent.pag_enable:
+                                parent.pag_last_to_v = output.detach()
 
                 def pag_forward_hook(module, input, kwargs, output):
                         if not module.pag_enable:
                                 return
 
                         last_to_v = module.pag_last_to_v
+                        module.pag_last_to_v = None
                         if last_to_v is None:
                                 raise RuntimeError("PAG: the perturbed attention call ran without a to_v output")
                         batch, seq_len, _ = output.shape
@@ -357,6 +326,11 @@ class PAGExtensionScript(UIWrapper):
                         self._drop_main_pass_memo()
                         return
 
+                # Refiner and hires switches can replace the whole UNet between callbacks.
+                if self._hooked_unet is not None and self._hooked_unet() is not shared.sd_model.model.diffusion_model:
+                        self.remove_all_hooks()
+                        self.bind_attention(pag_params)
+
                 # Record this step's main-pass UNet calls; the PAG pass replays their cond rows.
                 if self.recorded_denoiser() is not denoiser:
                         self.remove_main_pass_recorder()
@@ -388,14 +362,17 @@ class PAGExtensionScript(UIWrapper):
                 unet = getattr(getattr(shared.sd_model, 'model', None), 'diffusion_model', None)
                 whole_calls = bool(getattr(unet, '_teacache_patched', False))
 
-                # set pag_enable to True for the hooked cross attention modules
-                for module in pag_params.crossattn_modules:
-                        module.pag_enable = True
-
-                if pag_params.seg_q_modules is None:
-                        pag_params.seg_q_modules = _seg_to_q_modules()
-                seg_saved_state = _suspend_seg_for_pag_hidden_pass(pag_params.seg_q_modules)
+                seg_saved_state = []
                 try:
+                        for module in pag_params.crossattn_modules:
+                                module.pag_enable = True
+                        # SEG can enter its active interval after PAG has already run on a new checkpoint.
+                        # Suspend the modules owned by SEG for this step.
+                        if pag_params.seg_params is not None:
+                                for parent in pag_params.seg_params.crossattn_modules:
+                                        to_q = parent.to_q
+                                        seg_saved_state.append((to_q, to_q.seg_enable))
+                                        to_q.seg_enable = False
                         with timing.timed(pag_params.openclaw_extension_timings.setdefault("details", {}), "pag_hidden_denoise"):
                                 pag_params.pag_x_out = pag_cond_rows_x_out(
                                         params.inner_model,
@@ -405,10 +382,11 @@ class PAGExtensionScript(UIWrapper):
                                 )
                 finally:
                         memo.clear()
-                        _restore_seg_after_pag_hidden_pass(seg_saved_state)
-                        # set pag_enable to False even if the hidden PAG pass raises
                         for module in pag_params.crossattn_modules:
                                 module.pag_enable = False
+                                module.pag_last_to_v = None
+                        for to_q, enabled in seg_saved_state:
+                                to_q.seg_enable = enabled
 
         def get_xyz_axis_options(self, xyz_grid) -> list:
                 return [

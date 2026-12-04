@@ -135,6 +135,9 @@ class CFGCombinerScript(UIWrapper):
             original_func = denoiser.combine_denoised
 
             def gb10_combine_denoised(x_out, conds_list, uncond, cond_scale):
+                    # A later wrapper can retain this callable after reinstallation or teardown.
+                    if cfg_dict.get('wrapped_combine_denoised') is not gb10_combine_denoised:
+                            return original_func(x_out, conds_list, uncond, cond_scale)
                     return combine_denoised_pass_conds_list(
                             x_out,
                             conds_list,
