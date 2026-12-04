@@ -223,6 +223,12 @@ class Script(scripts.Script):
         def sample_extra(conditioning, unconditional_conditioning, seeds, subseeds, subseed_strength, prompts):
             nonlocal noise_cache
             model = p.sd_model
+            sampler = None
+            if p.denoising_strength == 0:
+                sampler = sd_samplers.create_sampler(p.sampler_name, model)
+                skip = getattr(sampler, "skip_img2img_denoising", None)
+                if skip is not None:
+                    return skip(p.init_latent)
             # As processing builds them: SD-XL embeds the image size and zeroes an empty negative prompt.
             positive = prompt_parser.SdConditioning([original_prompt] * p.batch_size, width=p.width, height=p.height)
             negative = prompt_parser.SdConditioning([original_negative_prompt] * p.batch_size, width=p.width, height=p.height, is_negative_prompt=True)
@@ -252,7 +258,8 @@ class Script(scripts.Script):
 
             combined_noise = ((1 - randomness) * rec_noise + randomness * rand_noise) / ((randomness**2 + (1-randomness)**2) ** 0.5)
 
-            sampler = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
+            if sampler is None:
+                sampler = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
 
             sigmas = sampler.model_wrap.get_sigmas(p.steps)
 

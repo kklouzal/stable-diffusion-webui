@@ -113,6 +113,9 @@ class CompVisSampler(sd_samplers_common.Sampler):
         )
 
     def sample_img2img(self, p, x, noise, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
+        if p.denoising_strength == 0:
+            return self.skip_img2img_denoising(x)
+
         self.refresh_model_wrap()
         steps, t_enc = sd_samplers_common.setup_img2img_steps(p, steps)
 

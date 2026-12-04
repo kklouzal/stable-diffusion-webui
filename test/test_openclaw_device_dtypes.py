@@ -291,7 +291,7 @@ class OpenClawDeviceDtypeTests(unittest.TestCase):
         module.openclaw_generation_profile = types.SimpleNamespace(cached_tensor=lambda *key, params: key[-1]())
         module.opts.img2img_extra_noise = 0
         x = torch.zeros((1, 1, 2, 2), dtype=torch.float64)
-        processing = types.SimpleNamespace(extra_generation_params={})
+        processing = types.SimpleNamespace(extra_generation_params={}, denoising_strength=0.75)
         for func in (impl.ddim, impl.ddim_cfgpp, impl.plms, impl.unipc):
             for steps in (15, 20, 1001):
                 sampler = Sampler(func)

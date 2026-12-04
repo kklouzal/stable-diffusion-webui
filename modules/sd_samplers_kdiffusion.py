@@ -232,6 +232,9 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         return xi
 
     def sample_img2img(self, p, x, noise, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
+        if p.denoising_strength == 0:
+            return self.skip_img2img_denoising(x)
+
         steps, t_enc = sd_samplers_common.setup_img2img_steps(p, steps)
 
         sigmas = self.get_sigmas(p, steps)

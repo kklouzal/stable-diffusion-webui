@@ -32,6 +32,7 @@ def make_sampler(monkeypatch):
     model = SimpleNamespace(
         model=SimpleNamespace(conditioning_key="crossattn"), sd_checkpoint_info=None,
         alphas_cumprod=alphas, alphas_cumprod_original=alphas,
+        parameterization="eps", is_sdxl=True,
     )
     model.create_denoiser = lambda: Wrapper(model.alphas_cumprod)
     model_data = sd_models.SdModelData()
@@ -151,3 +152,36 @@ def test_sampling_stage_rebinds_to_base_after_refiner_consumed_the_cfg_wrapper(m
     assert torch.equal(sampler.get_sigmas(p, 12), expected)
     assert sampler.model_wrap is cfg.inner_model
     assert sampler.model_wrap is not refiner_wrapper
+
+
+@pytest.mark.parametrize("label", ["Euler a", "DPM fast", "DDIM"])
+@pytest.mark.parametrize("hires_steps,fix_steps", [(None, False), (None, True), (5, False)])
+def test_zero_strength_does_not_build_a_schedule_or_add_noise(make_sampler, monkeypatch, label, hires_steps, fix_steps):
+    if label == "DDIM":
+        sampler = sd_samplers.create_sampler(label, shared.sd_model)
+        schedule_method = "get_timesteps"
+    else:
+        sampler = make_sampler(label)
+        schedule_method = "get_sigmas"
+    schedule = getattr(sampler, schedule_method)
+
+    def unexpected_schedule(p, steps):
+        if steps == 0:
+            return schedule(p, steps)  # The real scheduler rejects this invalid request.
+        pytest.fail("Zero denoising strength must not build a nonzero-step schedule")
+
+    monkeypatch.setattr(sampler, schedule_method, unexpected_schedule)
+    monkeypatch.setitem(shared.opts.data, "img2img_fix_steps", fix_steps)
+    monkeypatch.setitem(shared.opts.data, "img2img_extra_noise", 0.25)
+    monkeypatch.setattr(shared.state, "sampling_step", 3)
+    monkeypatch.setattr(shared.state, "sampling_steps", 20)
+    monkeypatch.setattr(shared.state, "current_latent", None)
+    p = processing(denoising_strength=0.0, steps=5, scheduler="Align Your Steps",
+                   hr_scheduler="Align Your Steps", is_hr_pass=hires_steps is not None)
+    latent = torch.ones(1, 4, 8, 8)
+    result = sampler.sample_img2img(p, latent, torch.full_like(latent, 5), None, None, steps=hires_steps)
+
+    assert result is latent and sampler.last_latent is latent
+    assert shared.state.current_latent is latent
+    assert shared.state.sampling_step == shared.state.sampling_steps == 0
+    assert not p.extra_generation_params

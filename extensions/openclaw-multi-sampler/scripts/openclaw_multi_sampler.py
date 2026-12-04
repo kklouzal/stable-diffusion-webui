@@ -600,6 +600,9 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
 
     def sample_img2img(self, p, x, noise, conditioning, unconditional_conditioning, steps=None, image_conditioning=None):
         self._bind_request_chain(p)
+        if p.denoising_strength == 0:
+            return self.skip_img2img_denoising(x)
+
         steps, t_enc = sd_samplers_common.setup_img2img_steps(p, steps)
         sigmas = self._base_sigmas(p, steps)
         ramp_sigmas_for_img2img = _load_denoise_ramp_func()

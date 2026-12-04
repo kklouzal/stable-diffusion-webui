@@ -371,6 +371,13 @@ class Sampler:
         state.sampling_step = step
         shared.total_tqdm.update()
 
+    def skip_img2img_denoising(self, latent):
+        """Keep the encoded or upscaled latent when the request disables denoising."""
+        self.last_latent = latent
+        state.sampling_step = state.sampling_steps = 0
+        state.current_latent = latent
+        return latent
+
     def launch_sampling(self, steps, func):
         self.model_wrap_cfg.steps = steps
         self.model_wrap_cfg.total_steps = self.config.total_steps(steps)

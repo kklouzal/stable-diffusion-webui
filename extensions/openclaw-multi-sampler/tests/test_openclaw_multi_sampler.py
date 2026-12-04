@@ -186,6 +186,19 @@ def test_normalize_definition_preserves_arbitrary_length_scheduler_chain(multi):
     assert definition["scheduler_3"] == "Normal"
 
 
+def test_img2img_zero_strength_skips_every_chain_stage(multi):
+    sampler = object.__new__(multi.MultiKDiffusionSampler)
+    bound = []
+    sampler._bind_request_chain = bound.append
+    sampler.skip_img2img_denoising = lambda latent: latent
+    sampler._base_sigmas = lambda *_args: pytest.fail("Zero strength must skip the schedule")
+    p = types.SimpleNamespace(denoising_strength=0.0, steps=12)
+    latent = torch.ones(1, 4, 8, 8)
+
+    assert sampler.sample_img2img(p, latent, torch.zeros_like(latent), None, None, steps=8) is latent
+    assert bound == [p]
+
+
 def test_img2img_sigma_tail_transition_count_keeps_terminal_sigma(multi):
     sigma_sched = [6, 5, 4, 3, 2, 1, 0]
     sampling_steps = multi._sigma_transition_count(sigma_sched)

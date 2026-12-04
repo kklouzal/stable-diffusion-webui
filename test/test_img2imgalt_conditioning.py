@@ -58,7 +58,7 @@ def processing_p(model, batch_size=2):
     latent = torch.randn(batch_size, 4, 8, 8, generator=torch.Generator().manual_seed(0))
     return SimpleNamespace(
         init_latent=latent, image_conditioning=torch.zeros(batch_size, 5, 1, 1), sd_model=model,
-        batch_size=batch_size, width=832, height=1216,
+        batch_size=batch_size, width=832, height=1216, denoising_strength=0.75,
     )
 
 
@@ -196,3 +196,20 @@ def test_img2imgalt_restores_original_sample_on_generation_failure(monkeypatch, 
     with pytest.raises(RuntimeError, match="generation failed"):
         img2imgalt.Script().run(p, None, False, False, "prompt", "", False, 4, False, 1.0, 0.0, False)
     assert p.sample is previous_sample
+
+
+def test_img2imgalt_zero_strength_skips_noise_inversion(monkeypatch, img2imgalt):
+    model = StubModel(sdxl=True)
+    monkeypatch.setattr(shared, "sd_model", model, raising=False)
+    p = processing_p(model, batch_size=1)
+    p.extra_generation_params = {}
+    p.sampler_name, p.denoising_strength = "Euler", 0.0
+    sampler = SimpleNamespace(skip_img2img_denoising=lambda latent: latent)
+    monkeypatch.setattr(img2imgalt, "sd_samplers", SimpleNamespace(create_sampler=lambda name, model: sampler))
+    monkeypatch.setattr(img2imgalt, "processing", SimpleNamespace(
+        process_images=lambda p: p.sample(None, None, [1], [0], 0.0, ["prompt"]),
+    ))
+
+    result = img2imgalt.Script().run(p, None, False, False, "prompt", "", False, 4, False, 1.0, 0.0, False)
+    assert result is p.init_latent
+    assert not model.prompts
