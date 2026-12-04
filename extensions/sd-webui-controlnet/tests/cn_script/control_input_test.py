@@ -80,7 +80,7 @@ class TestSecondaryHijackRegistry(unittest.TestCase):
 
         owner = UnetHook()
         owner.hook(unet, sd_ldm, [reference_only_param()], process)
-        self.assertEqual(set(unet._controlnet_secondary_hijacks), set(attn + gn))
+        self.assertEqual(set(unet._controlnet_secondary_hijacks), {(m, "_forward") for m in attn} | {(m, "forward") for m in gn})
         for m in attn:
             self.assertNotEqual(m._forward, originals[m][0])
         for m in gn:
@@ -94,11 +94,50 @@ class TestSecondaryHijackRegistry(unittest.TestCase):
             plain.hook(unet, sd_ldm, [], process)  # a request without reference units
             plain.restore()
         walk.assert_not_called()
-        self.assertEqual(unet._controlnet_secondary_hijacks, [])
+        self.assertFalse(unet._controlnet_secondary_hijacks)
         for m in attn:
             self.assertEqual(m._forward, originals[m][0])
         for m in gn:
             self.assertEqual(m.forward, originals[m][1])
+
+    def test_interrupted_reference_preserves_idle_forward_and_releases_activations(self):
+        unet = FakeSDXLUNet()
+        block = unet.output_blocks[0]
+        unet.forward = lambda x, **kwargs: block(x)
+        sd = types.SimpleNamespace(is_sdxl=True)
+        owner = UnetHook()
+        reference = torch.arange(16, dtype=torch.float32).reshape(1, 1, 4, 4)
+        later = reference + 100
+
+        def interrupted():
+            owner.gn_auto_machine = hook.AutoMachine.Write
+            block(reference)
+            owner.gn_auto_machine = hook.AutoMachine.Read
+            raise RuntimeError("interrupted before the reference statistics were consumed")
+
+        process = types.SimpleNamespace(sample=interrupted)
+        owner.hook(unet, sd, [reference_only_param()], process)
+        self.addCleanup(owner.restore)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            process.sample()
+        self.assertTrue(block.mean_bank)
+        with self.subTest(check="idle"):
+            torch.testing.assert_close(unet(later), later)
+        # A different owner can wrap an installed block before cleanup.
+        installed = block.forward
+        foreign = lambda x: installed(x) + 1
+        block.forward = foreign
+        owner.restore()
+        with self.subTest(check="foreign owner"):
+            self.assertIs(block.forward, foreign)
+            torch.testing.assert_close(block(later), later + 1)
+        self.assertFalse(block.mean_bank)
+        self.assertFalse(block.var_bank)
+        self.assertFalse(block.style_cfgs)
+        # The next request captures today's baseline, including the foreign wrapper.
+        owner.hook(unet, sd, [reference_only_param()], types.SimpleNamespace(sample=lambda: None))
+        owner.restore()
+        self.assertIs(block.forward, foreign)
 
 
 if __name__ == "__main__":

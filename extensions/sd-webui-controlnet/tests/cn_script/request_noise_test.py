@@ -10,7 +10,7 @@ import torch
 utils = importlib.import_module("extensions.sd-webui-controlnet.tests.utils", "utils")
 
 from modules import rng  # noqa: E402
-from scripts.controlnet import Script  # noqa: E402
+from scripts.controlnet import ControlModelType, ControlNetUnit, Script  # noqa: E402
 from scripts.hook import AbstractLowScaleModel, UnetHook  # noqa: E402
 
 hook_leak_test = importlib.import_module("extensions.sd-webui-controlnet.tests.cn_script.hook_leak_test")
@@ -76,8 +76,8 @@ class TestRequestNoise(unittest.TestCase):
         hints = [torch.full((1, *SHAPE[1:]), 2.0), torch.full((1, *SHAPE[1:]), -4.0), None]
         setup_hints = iter(hints)
 
-        def setup_control(_p):
-            script.noise_modifier = next(setup_hints)
+        def setup_control(process):
+            process.controlnet_noise_modifier = next(setup_hints)
 
         with mock.patch.object(script, "controlnet_hack", side_effect=setup_control) as setup:
             script.process(p)
@@ -90,7 +90,36 @@ class TestRequestNoise(unittest.TestCase):
                     script.before_process_batch(p)
                     expected = noise if hint is None else 0.5 * hint + 0.25 * noise
                     torch.testing.assert_close(p.rng.next(), expected)
-                    self.assertIsNone(script.noise_modifier)
+                    torch.testing.assert_close(p.rng.next(), noise)
+
+    def test_nonrefiner_uses_lama_only_for_initial_draw_in_each_batch(self):
+        script = Script()
+        hint = torch.full((1, *SHAPE[1:]), 2.0)
+        p = hook_leak_test.fake_processing(FakeUNet(), lambda: None)
+        p.sd_model.sqrt_alphas_cumprod = torch.full((1000,), 0.5)
+        p.sd_model.sqrt_one_minus_alphas_cumprod = torch.full((1000,), 0.25)
+        unit = ControlNetUnit(module="inpaint_only+lama")
+        model = mock.Mock()
+        model.control_model.global_average_pooling = False
+        with (
+            mock.patch.object(Script, "get_enabled_units", return_value=[unit]),
+            mock.patch.object(Script, "check_sd_version_compatible"),
+            mock.patch.object(Script, "load_control_model", return_value=(model, ControlModelType.ControlNet)),
+            mock.patch("scripts.controlnet.get_control", return_value=([hint], [None], [])),
+            mock.patch.object(UnetHook, "call_vae_using_process", return_value=hint) as encode,
+        ):
+            script.process(p)
+            self.addCleanup(script.latest_network.restore)
+            for batch in range(3):
+                noise = torch.full(SHAPE, 8.0 + batch)
+                p.rng = types.SimpleNamespace(next=lambda noise=noise: noise)
+                script.before_process_batch(p)
+                with self.subTest(batch=batch, draw="initial"):
+                    torch.testing.assert_close(p.rng.next(), 0.5 * hint + 0.25 * noise)
+                # Ancestral samplers draw additional noise of the same shape through the same RNG.
+                with self.subTest(batch=batch, draw="ancestral"):
+                    torch.testing.assert_close(p.rng.next(), noise)
+            encode.assert_called_once_with(p, hint)
 
 
 if __name__ == "__main__":

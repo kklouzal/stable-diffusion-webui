@@ -107,6 +107,9 @@ class HackedImageRNG:
     def next(self):
         result = self.rng.next()
         x0 = self.noise_modifier
+        self.noise_modifier = None
+        if x0 is None:
+            return result
         if result.shape[2] != x0.shape[2] or result.shape[3] != x0.shape[3]:
             return result
         x0 = x0.to(result.dtype).to(result.device)
@@ -237,14 +240,11 @@ def restore_secondary_hijacks(model):
     """Undo the attention/GroupNorm hijacks (reference-only/AdaIN) that
     UnetHook.hook installed on `model`'s submodules. They are registered on the
     model, so this needs no walk over all UNet modules."""
-    for module in getattr(model, '_controlnet_secondary_hijacks', ()):
-        _original_inner_forward_cn_hijack = getattr(module, '_original_inner_forward_cn_hijack', None)
-        original_forward_cn_hijack = getattr(module, 'original_forward_cn_hijack', None)
-        if _original_inner_forward_cn_hijack is not None:
-            module._forward = _original_inner_forward_cn_hijack
-        if original_forward_cn_hijack is not None:
-            module.forward = original_forward_cn_hijack
-    model._controlnet_secondary_hijacks = []
+    registered = getattr(model, '_controlnet_secondary_hijacks', None)
+    if registered:
+        for restore in registered.values():
+            restore()
+        registered.clear()
 
 
 class AbstractLowScaleModel(LdmAbstractLowScaleModel):
@@ -395,6 +395,7 @@ class UnetHook(nn.Module):
         # wrapper carrying this opaque token. Never restore another owner.
         self._forward_hook_owner_token = object()
         self._forward_hook_wrapper = None
+        self._restore_process_sample = None
         # True only while this hook's process.sample() runs. Every ControlNet
         # UNet call happens inside it; outside it the wrapper is a pass-through,
         # so a hook leaked by a failed generation can never touch a later one.
@@ -540,6 +541,8 @@ class UnetHook(nn.Module):
                 self.model.current_sampling_percent = current_sampling_percent
 
     def hook(self, model, sd_ldm, control_params: List[ControlParams], process):
+        if self._restore_process_sample is not None and (self.model is not model or self.process is not process):
+            raise RuntimeError("ControlNet must restore its current sampler before changing processing objects or models")
         self.model = model
         self.sd_ldm = sd_ldm
         self.control_params = control_params
@@ -550,6 +553,9 @@ class UnetHook(nn.Module):
         outer = self
 
         def process_sample(*args, **kwargs):
+            # Another extension may still hold this wrapper after our request has ended.
+            if retired:
+                return original_sample(*args, **kwargs)
             # Mark cond/uncond (see mark_prompt_context). Marked copies only: the originals are persistent cond cache entries.
             for key, positive in (('conditioning', True), ('unconditional_conditioning', False)):
                 if key in kwargs:
@@ -1240,7 +1246,7 @@ class UnetHook(nn.Module):
                 if outer.lowvram:
                     move_all_control_model_to_cpu()
 
-        def hacked_basic_transformer_inner_forward(self, x, context=None):
+        def hacked_basic_transformer_inner_forward(self, _baseline, x, context=None):
             x_norm1 = self.norm1(x)
             self_attn1 = None
             if self.disable_self_attn:
@@ -1273,9 +1279,9 @@ class UnetHook(nn.Module):
             x = self.ff(self.norm3(x)) + x
             return x
 
-        def hacked_group_norm_forward(self, *args, **kwargs):
+        def hacked_group_norm_forward(self, baseline, *args, **kwargs):
             eps = 1e-6
-            x = self.original_forward_cn_hijack(*args, **kwargs)
+            x = baseline(*args, **kwargs)
             y = None
             if outer.gn_auto_machine == AutoMachine.Write:
                 if outer.gn_auto_machine_weight > self.gn_weight:
@@ -1303,10 +1309,6 @@ class UnetHook(nn.Module):
                 y = x
             return y.to(x.dtype)
 
-        if getattr(process, 'sample_before_CN_hack', None) is None:
-            process.sample_before_CN_hack = process.sample
-        process.sample = process_sample
-
         active_owner = getattr(model, "_controlnet_forward_hook_owner", None)
         active_wrapper = getattr(model, "_controlnet_forward_hook_wrapper", None)
         if active_owner is outer._forward_hook_owner_token:
@@ -1331,6 +1333,33 @@ class UnetHook(nn.Module):
             outer._forward_hook_wrapper = wrapper
             model.forward = wrapper
 
+        if self._restore_process_sample is None:
+            retired = False
+            original_sample = process.sample
+            missing = object()
+            original_override = vars(process).get('sample', missing)
+            original_alias = vars(process).get('sample_before_CN_hack', missing)
+            install_alias = getattr(process, 'sample_before_CN_hack', None) is None
+
+            def restore_sample():
+                nonlocal retired
+                retired = True
+                if vars(process).get('sample') is process_sample:
+                    if original_override is missing:
+                        del process.sample
+                    else:
+                        process.sample = original_override
+                if install_alias and vars(process).get('sample_before_CN_hack') is original_sample:
+                    if original_alias is missing:
+                        del process.sample_before_CN_hack
+                    else:
+                        process.sample_before_CN_hack = original_alias
+
+            self._restore_process_sample = restore_sample
+            if install_alias:
+                process.sample_before_CN_hack = original_sample
+            process.sample = process_sample
+
         if model_is_sdxl:
             register_schedule(sd_ldm)
             outer.revision_q_sampler = AbstractLowScaleModel()
@@ -1338,16 +1367,45 @@ class UnetHook(nn.Module):
         need_attention_hijack = any(
             param.control_model_type == ControlModelType.AttentionInjection for param in outer.control_params)
 
+        restore_secondary_hijacks(model)
         if need_attention_hijack:
+            registered = model._controlnet_secondary_hijacks = {}
+
+            def bind_reference(module, method, replacement, bank_fields):
+                key = (module, method)
+                if key in registered:
+                    return
+                baseline = getattr(module, method)
+                had_override = method in vars(module)
+                owner = outer
+
+                def forward(*args, **kwargs):
+                    # An idle UNet or a foreign wrapper retaining this callable must take the ordinary block path.
+                    if owner is None or not owner.sampling_active:
+                        return baseline(*args, **kwargs)
+                    return replacement(module, baseline, *args, **kwargs)
+
+                def restore():
+                    nonlocal owner, replacement
+                    owner = replacement = None
+                    if vars(module).get(method) is forward:
+                        if had_override:
+                            setattr(module, method, baseline)
+                        else:
+                            delattr(module, method)
+                    for field in bank_fields:
+                        getattr(module, field).clear()
+
+                registered[key] = restore
+                setattr(module, method, forward)
+
             attn_modules = [module for module in torch_dfs(model) if isinstance(module, BasicTransformerBlock) or isinstance(module, BasicTransformerBlockSGM)]
             attn_modules = sorted(attn_modules, key=lambda x: - x.norm1.normalized_shape[0])
 
             for i, module in enumerate(attn_modules):
-                if getattr(module, '_original_inner_forward_cn_hijack', None) is None:
-                    module._original_inner_forward_cn_hijack = module._forward
-                module._forward = hacked_basic_transformer_inner_forward.__get__(module, BasicTransformerBlock)
                 module.bank = []
                 module.style_cfgs = []
+                bind_reference(module, '_forward', hacked_basic_transformer_inner_forward, ('bank', 'style_cfgs'))
                 module.attn_weight = float(i) / float(len(attn_modules))
 
             gn_modules = [model.middle_block]
@@ -1371,26 +1429,24 @@ class UnetHook(nn.Module):
                 gn_modules.append(module)
 
             for i, module in enumerate(gn_modules):
-                if getattr(module, 'original_forward_cn_hijack', None) is None:
-                    module.original_forward_cn_hijack = module.forward
-                module.forward = hacked_group_norm_forward.__get__(module, torch.nn.Module)
                 module.mean_bank = []
                 module.var_bank = []
                 module.style_cfgs = []
+                bind_reference(module, 'forward', hacked_group_norm_forward, ('mean_bank', 'var_bank', 'style_cfgs'))
                 module.gn_weight *= 2
 
-            registered = getattr(model, '_controlnet_secondary_hijacks', [])
-            model._controlnet_secondary_hijacks = list(dict.fromkeys([*registered, *attn_modules, *gn_modules]))
             outer.attn_module_list = attn_modules
             outer.gn_module_list = gn_modules
         else:
-            restore_secondary_hijacks(model)
             outer.attn_module_list = []
             outer.gn_module_list = []
 
         scripts.script_callbacks.on_cfg_denoiser(self.guidance_schedule_handler)
 
     def restore(self):
+        if self._restore_process_sample is not None:
+            self._restore_process_sample()
+            self._restore_process_sample = None
         scripts.script_callbacks.remove_callbacks_for_function(self.guidance_schedule_handler)
         clear_all_lllite()
         clear_all_ip_adapter()

@@ -233,7 +233,6 @@ class Script(scripts.Script, metaclass=(
         self.enabled_units: List[ControlNetUnit] = []
         self.detected_map = []
         self.post_processors = []
-        self.noise_modifier = None
 
     def title(self):
         return "ControlNet"
@@ -781,7 +780,7 @@ class Script(scripts.Script, metaclass=(
         self.detected_map = []
         sd_ldm = p.sd_model
         unet = sd_ldm.model.diffusion_model
-        self.noise_modifier = None
+        p.controlnet_noise_modifier = None
 
         setattr(p, 'controlnet_control_loras', [])
 
@@ -937,7 +936,7 @@ class Script(scripts.Script, metaclass=(
 
             if '+lama' in unit.module:
                 forward_param.used_hint_cond_latent = hook.UnetHook.call_vae_using_process(p, control)
-                self.noise_modifier = forward_param.used_hint_cond_latent
+                p.controlnet_noise_modifier = forward_param.used_hint_cond_latent
 
             del model_net
 
@@ -1025,8 +1024,8 @@ class Script(scripts.Script, metaclass=(
         if Script.process_has_sdxl_refiner(p):
             self.controlnet_hack(p)
 
-        noise_modifier = self.noise_modifier
-        self.noise_modifier = None
+        # Core installs a fresh RNG per batch. The non-refiner path prepares its hint once per request.
+        noise_modifier = getattr(p, 'controlnet_noise_modifier', None)
         if noise_modifier is not None:
             p.rng = HackedImageRNG(rng=p.rng,
                                    noise_modifier=noise_modifier,
@@ -1052,7 +1051,7 @@ class Script(scripts.Script, metaclass=(
         detected_maps = self.detected_map or ()
         self.detected_map = []
         self.post_processors = []
-        self.noise_modifier = None
+        p.controlnet_noise_modifier = None
         self.enabled_units.clear()
         p.controlnet_vae_cache = None
 

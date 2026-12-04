@@ -46,15 +46,58 @@ def test_controlnet_rehook_same_owner_is_idempotent_but_rejects_stale_owner(tmp_
     first = hook.UnetHook()
     first.hook(model, sd, [], process)
     wrapper = model.forward
+    sample_wrapper = process.sample
     first.hook(model, sd, [], process)
     assert _same_callable(model.forward, wrapper)
     second = hook.UnetHook()
     with pytest.raises(RuntimeError, match="another live hook"):
         second.hook(model, sd, [], process)
+    assert process.sample is sample_wrapper
     first.restore()
     second.hook(model, sd, [], process)
     second.restore()
     assert model.forward is baseline
+
+
+def test_sampler_teardown_preserves_reused_process_conditioning_and_new_sampler(tmp_path):
+    hook = load_hook(tmp_path)
+    model = _FakeUNet(lambda x, **kwargs: x)
+    cond, _ = _conds(hook.stubs["modules.prompt_parser"], 22)
+
+    class Processing:
+        def sample(self, *, conditioning):
+            return conditioning.batch[0][0].schedules[0].cond.shape[0]
+
+    p = Processing()
+    owner = hook.UnetHook()
+    owner.hook(model, _SD, [], p)
+    assert p.sample(conditioning=cond) == 78
+    owner.restore()
+    assert p.sample(conditioning=cond) == 77
+    assert 'sample' not in vars(p) and 'sample_before_CN_hack' not in vars(p)
+
+    replacement = lambda **_kwargs: 'second sampler'
+    p.sample = replacement
+    p.sample_before_CN_hack = None
+    owner.hook(model, _SD, [], p)
+    assert p.sample(conditioning=cond) == 'second sampler'
+    owner.restore()
+    assert p.sample is replacement and p.sample_before_CN_hack is None
+
+
+def test_retired_sample_under_a_foreign_wrapper_passes_through(tmp_path):
+    hook = load_hook(tmp_path)
+    model = _FakeUNet(lambda x, **kwargs: x)
+    cond, _ = _conds(hook.stubs["modules.prompt_parser"], 23)
+    p = types.SimpleNamespace(sample=lambda *, conditioning: conditioning)
+    owner = hook.UnetHook()
+    owner.hook(model, _SD, [], p)
+    installed = p.sample
+    foreign = lambda **kwargs: installed(**kwargs)
+    p.sample = foreign
+    owner.restore()
+    assert p.sample is foreign
+    assert p.sample(conditioning=cond) is cond
 
 
 def test_restore_never_clobbers_foreign_forward_or_owner_metadata(tmp_path):

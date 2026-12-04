@@ -97,6 +97,14 @@ class TestHookLeakAfterFailedGeneration(unittest.TestCase):
         self.assert_unet_healed()
 
 
+def reference_processing():
+    fixture = importlib.import_module("extensions.sd-webui-controlnet.tests.cn_script.control_input_test")
+    unet = fixture.FakeSDXLUNet()
+    p = fake_processing(unet, lambda: None)
+    p.sd_model.is_sdxl = True
+    return unet, p, fixture.reference_only_param()
+
+
 class TestPostprocessRelease(unittest.TestCase):
     def test_postprocess_restores_without_forcing_gc_or_cache_release(self):
         unet = FakeUNet()
@@ -114,19 +122,14 @@ class TestPostprocessRelease(unittest.TestCase):
         self.assertEqual(unet.forward, baseline)
 
     def test_retired_model_cleanup_releases_the_owned_hook_and_output_state(self):
-        unet = FakeUNet()
+        unet, p, param = reference_processing()
         baseline = unet.forward
+        secondary = unet.output_blocks[0]
+        secondary_baseline = secondary.forward
         script = Script()
-        p = fake_processing(unet, lambda: None)
         network = UnetHook()
         script.latest_network = network
-        network.hook(model=unet, sd_ldm=p.sd_model, control_params=[control_param()], process=p)
-
-        def secondary_baseline():
-            return "ordinary"
-
-        secondary = types.SimpleNamespace(original_forward_cn_hijack=secondary_baseline, forward=lambda: "hijacked")
-        unet._controlnet_secondary_hijacks = [secondary]
+        network.hook(model=unet, sd_ldm=p.sd_model, control_params=[param], process=p)
         script.detected_map = [(object(), "inpaint_only")]
         script.post_processors = [lambda image, _i: image + " + previous control map"]
         p.controlnet_vae_cache = object()
@@ -142,7 +145,7 @@ class TestPostprocessRelease(unittest.TestCase):
             self.assertFalse(processed.images)
             self.assertIsNone(p.controlnet_vae_cache)
             self.assertEqual(unet.forward, baseline)
-            self.assertIs(secondary.forward, secondary_baseline)
+            self.assertEqual(secondary.forward, secondary_baseline)
             self.assertFalse(denoiser_callback_registered(network.guidance_schedule_handler))
         finally:
             UnetHook.restore_leaked(unet)
@@ -160,19 +163,18 @@ class TestPostprocessRelease(unittest.TestCase):
         self.assertFalse(script.detected_map)
 
     def test_cleanup_restores_owned_secondary_hook_after_a_checkpoint_switch(self):
-        unet = FakeUNet()
+        unet, p, param = reference_processing()
+        secondary = unet.output_blocks[0]
+        baseline = secondary.forward
         script = Script()
-        p = fake_processing(unet, lambda: None)
         network = UnetHook()
         script.latest_network = network
-        network.hook(model=unet, sd_ldm=p.sd_model, control_params=[control_param()], process=p)
-        secondary = types.SimpleNamespace(original_forward_cn_hijack=unet, forward=network)
-        unet._controlnet_secondary_hijacks = [secondary]
+        network.hook(model=unet, sd_ldm=p.sd_model, control_params=[param], process=p)
         p.sd_model = fake_processing(FakeUNet(), lambda: None).sd_model
 
         try:
             script.postprocess(p, types.SimpleNamespace(images=[], extra_generation_params={}))
-            self.assertIs(secondary.forward, unet)
+            self.assertEqual(secondary.forward, baseline)
             self.assertFalse(unet._controlnet_secondary_hijacks)
         finally:
             UnetHook.restore_leaked(unet)
