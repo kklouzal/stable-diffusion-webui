@@ -121,7 +121,7 @@ def test_face_restoration_reloads_changed_restorer_and_detection_sources(fr_util
 
     def load_spandrel_model(path, **kwargs):
         restorer_loads.append(path.read_bytes())
-        return SimpleNamespace(model=torch.nn.Identity())
+        return SimpleNamespace(model=torch.nn.Identity(), architecture=SimpleNamespace(id="Test", name="Test"))
 
     def load_helper(device, root):
         assert root == tmp_path
@@ -150,3 +150,18 @@ def test_face_restoration_reloads_changed_restorer_and_detection_sources(fr_util
 
     assert restorer_loads == [b"first", b"second"]
     assert helper_loads == [(b"first", b"first"), (b"first", b"updated")]
+
+
+@pytest.mark.parametrize(("expected", "actual"), [("GFPGAN", "CodeFormer"), ("CodeFormer", "GFPGAN")])
+def test_wrong_face_architecture_is_rejected_before_publication(fr_utils, tmp_path, monkeypatch, expected, actual):
+    # An arbitrary or misleading local filename is allowed; only the loaded descriptor identifies its architecture.
+    path = tmp_path / f"{expected}-custom.pth"
+    path.touch()
+    restorer = fr_utils.CommonFaceRestoration(str(tmp_path))
+    monkeypatch.setattr(restorer, "get_device", lambda: torch.device("cpu"))
+    descriptor = SimpleNamespace(model=torch.nn.Identity(), architecture=SimpleNamespace(id=actual, name=actual))
+    loader = module("modules.modelloader", load_spandrel_model=lambda *args, **kwargs: descriptor)
+    stubs = {"modules": module("modules", package=True, modelloader=loader), "modules.modelloader": loader}
+    with stub_modules(stubs), pytest.raises(ValueError, match=f"requires {expected}, got {actual}"):
+        restorer.load_spandrel_net(path, expected)
+    assert restorer._net_key is None

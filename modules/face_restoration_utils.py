@@ -186,11 +186,13 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
         from modules import modelloader
 
         key = cache.file_cache_key(path)
-        model = modelloader.load_spandrel_model(path, device=self.get_device(), expected_architecture=architecture).model
+        descriptor = modelloader.load_spandrel_model(path, device=self.get_device(), expected_architecture=architecture)
+        if descriptor.architecture.id != architecture:
+            raise ValueError(f"Face restoration checkpoint {path!s} requires {architecture}, got {descriptor.architecture.id}")
         if key[1] is None or cache.file_cache_key(path) != key:
             raise RuntimeError(f"Face restoration checkpoint changed while loading: {path}")
         self._net_key = key
-        return model
+        return descriptor.model
 
     def get_device(self):
         raise NotImplementedError("get_device must be implemented by subclasses")
