@@ -1,4 +1,4 @@
-import torchvision # Fix issue Unknown builtin op: torchvision::nms
+import torchvision  # noqa: F401  # Register torchvision::nms for the TorchScript model.
 import cv2
 import numpy as np
 import torch
@@ -21,17 +21,21 @@ model_dir = os.path.join(models_path, "densepose")
 
 def apply_densepose(input_image, cmap="viridis"):
     global torchscript_model
+    device = devices.get_device_for("controlnet")
     if torchscript_model is None:
         model_path = os.path.join(model_dir, "densepose_r50_fpn_dl.torchscript")
         if not os.path.exists(model_path):
             from scripts.utils import load_file_from_url
             load_file_from_url(remote_torchscript_path, model_dir=model_dir)
-        torchscript_model = torch.jit.load(model_path, map_location="cpu").to(devices.get_device_for("controlnet")).eval()
+        torchscript_model = torch.jit.load(model_path, map_location="cpu").to(device).eval()
+    else:
+        # The detect API can offload the cached model between calls.
+        torchscript_model.to(device)
     H, W  = input_image.shape[:2]
 
     hint_image_canvas = np.zeros([H, W], dtype=np.uint8)
     hint_image_canvas = np.tile(hint_image_canvas[:, :, np.newaxis], [1, 1, 3])
-    input_image = rearrange(torch.from_numpy(input_image).to(devices.get_device_for("controlnet")), 'h w c -> c h w')
+    input_image = rearrange(torch.from_numpy(input_image).to(device), 'h w c -> c h w')
     pred_boxes, corase_segm, fine_segm, u, v = torchscript_model(input_image)
 
     extractor = densepose_chart_predictor_output_to_result_with_confidences
