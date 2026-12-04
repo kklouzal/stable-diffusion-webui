@@ -402,31 +402,28 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
     ) -> list[tuple[str, str | None, torch.Tensor, int, int]]:
         samplers, boundaries = _chain_boundaries(self.definition, steps)
         scheduler_names = _chain_scheduler_names(self.definition, samplers)
-        if not scheduler_names:
-            stages = []
-            for index, sampler_name in enumerate(samplers):
-                start, end = boundaries[index], boundaries[index + 1]
-                stage_sigmas = sigmas[start : end + 1]
-                _validate_stage_sigmas(stage_sigmas, start, end, sampler_name, None)
-                stages.append((sampler_name, None, stage_sigmas, start, end))
-            return stages
-
         source_steps = scheduler_steps if scheduler_steps is not None else steps
         stages: list[tuple[str, str | None, torch.Tensor, int, int]] = []
-        previous_final_sigma = None
-        for index, (sampler_name, scheduler_name) in enumerate(zip(samplers, scheduler_names)):
-            stage_source = self._sigmas_for_scheduler(p, source_steps, sampler_name, scheduler_name)
-            if sigma_transform is not None:
-                stage_source = sigma_transform(stage_source)
-            stage_source = stage_source[scheduler_slice_start:].to(device=sigmas.device, dtype=sigmas.dtype)
+        for index, sampler_name in enumerate(samplers):
+            scheduler_name = scheduler_names[index] if scheduler_names else None
+            # The caller already used this first schedule to scale or noise x, including any img2img ramp/slice.
+            stage_source = sigmas
+            if index and scheduler_names:
+                stage_source = self._sigmas_for_scheduler(p, source_steps, sampler_name, scheduler_name)
+                if sigma_transform is not None:
+                    stage_source = sigma_transform(stage_source)
+                stage_source = stage_source[scheduler_slice_start:].to(device=sigmas.device, dtype=sigmas.dtype)
             start, end = boundaries[index], boundaries[index + 1]
-            stage_sigmas = stage_source[start : end + 1].clone()
-            if previous_final_sigma is not None and len(stage_sigmas):
-                handoff = previous_final_sigma.to(device=stage_sigmas.device, dtype=stage_sigmas.dtype)
-                stage_sigmas = _splice_handoff_sigma(stage_sigmas, handoff)
+            if index == len(samplers) - 1 and len(stage_source) and stage_source[-1] == 0:
+                # Table-stride schedulers (DDIM) can return a different count from the slider.
+                # Switches are absolute indices; the final stage consumes its own remaining transitions.
+                end = len(stage_source) - 1
+                if end <= start:
+                    raise ValueError(f"Sampler stage {index + 1} has no sampling steps; adjust switch points")
+            stage_sigmas = stage_source[start : end + 1]
+            if scheduler_names and len(stage_sigmas):
+                stage_sigmas = _splice_handoff_sigma(stage_sigmas, stages[-1][2][-1]) if index else stage_sigmas.clone()
             _validate_stage_sigmas(stage_sigmas, start, end, sampler_name, scheduler_name)
-            if len(stage_sigmas):
-                previous_final_sigma = stage_sigmas[-1].detach()
             stages.append((sampler_name, scheduler_name, stage_sigmas, start, end))
         return stages
 
@@ -532,7 +529,6 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
         sigmas: torch.Tensor,
         steps: int,
         *,
-        launch_steps: int | None = None,
         image_conditioning=None,
         scheduler_steps: int | None = None,
         scheduler_slice_start: int = 0,
@@ -550,10 +546,10 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
             scheduler_slice_start=scheduler_slice_start,
             sigma_transform=sigma_transform,
         )
-        launch_steps = steps if launch_steps is None else launch_steps
-        self.model_wrap_cfg.steps = launch_steps
+        steps = stages[-1][4]
+        self.model_wrap_cfg.steps = steps
         self.model_wrap_cfg.total_steps = sum(self._stage_total_steps(name, max(0, end - start)) for name, _scheduler_name, _stage_sigmas, start, end in stages)
-        state.sampling_steps = launch_steps
+        state.sampling_steps = steps
         state.sampling_step = 0
         self.last_latent = x
         self.set_sampler_extra_args(p, conditioning, unconditional_conditioning, image_conditioning)
@@ -626,7 +622,6 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
             unconditional_conditioning,
             sigma_sched,
             sampling_steps,
-            launch_steps=t_enc + 1,
             image_conditioning=image_conditioning,
             scheduler_steps=steps,
             scheduler_slice_start=sigma_sched_start,

@@ -10,13 +10,17 @@ def _terminal_step_denoises(sampler):
 
     k-diffusion's DPM++ 2M SDE and 3M SDE assign `h` only on steps that do not end at sigma 0 but read it after every
     step, so such a schedule (one-step txt2img, img2img or hires fix with t_enc 0) raises UnboundLocalError. Longer
-    schedules run the original sampler unchanged."""
+    schedules run the original sampler unchanged. The range-based DPM solvers likewise need an explicit terminal
+    update when a single positive sigma leaves no integration interval."""
 
     @functools.wraps(sampler)
     @torch.no_grad()
     def sample(model, x, sigmas, extra_args=None, callback=None, disable=None, **kwargs):
         if len(sigmas) != 2 or sigmas[1] != 0:
             return sampler(model, x, sigmas, extra_args=extra_args, callback=callback, disable=disable, **kwargs)
+
+        if not torch.isfinite(sigmas[0]) or sigmas[0] <= 0:
+            raise ValueError("Terminal denoising requires a positive finite starting sigma")
 
         denoised = model(x, sigmas[0] * x.new_ones([x.shape[0]]), **({} if extra_args is None else extra_args))
         if callback is not None:
@@ -30,6 +34,26 @@ def _terminal_step_denoises(sampler):
 for _name in ('sample_dpmpp_2m_sde', 'sample_dpmpp_3m_sde'):
     if not getattr(getattr(k_diffusion.sampling, _name), 'openclaw_terminal_step_denoises', False):
         setattr(k_diffusion.sampling, _name, _terminal_step_denoises(getattr(k_diffusion.sampling, _name)))
+
+
+def _dpm_interval(sigmas):
+    # The solver integrates in log(sigma), through the last positive schedule value.
+    # A nonterminal stage in a chain ends at its handoff to the next stage.
+    return float(sigmas[-2] if sigmas[-1] == 0 else sigmas[-1]), float(sigmas[0])
+
+
+@_terminal_step_denoises
+def sample_dpm_fast(model, x, sigmas, extra_args=None, callback=None, disable=None, *, n, eta=0., s_noise=1.):
+    sigma_min, sigma_max = _dpm_interval(sigmas)
+    return k_diffusion.sampling.sample_dpm_fast(model, x, sigma_min, sigma_max, n, extra_args=extra_args,
+                                                callback=callback, disable=disable, eta=eta, s_noise=s_noise)
+
+
+@_terminal_step_denoises
+def sample_dpm_adaptive(model, x, sigmas, extra_args=None, callback=None, disable=None, eta=0., s_noise=1.):
+    sigma_min, sigma_max = _dpm_interval(sigmas)
+    return k_diffusion.sampling.sample_dpm_adaptive(model, x, sigma_min, sigma_max, extra_args=extra_args,
+                                                    callback=callback, disable=disable, eta=eta, s_noise=s_noise)
 
 
 @torch.no_grad()

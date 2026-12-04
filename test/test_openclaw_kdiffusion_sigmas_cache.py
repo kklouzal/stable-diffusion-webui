@@ -96,7 +96,7 @@ def load_kdiffusion_module():
         "modules.sd_models": module("modules.sd_models", SkipWritingToConfig=lambda: torch.no_grad(), reload_model_weights=lambda *args, **kwargs: None),
         "modules.sd_samplers": module("modules.sd_samplers", find_sampler_config=lambda name: None),
         "modules.shared": shared,
-        "modules.sd_samplers_extra": module("modules.sd_samplers_extra", restart_sampler=lambda *args, **kwargs: None),
+        "modules.sd_samplers_extra": module("modules.sd_samplers_extra", restart_sampler=lambda *args, **kwargs: None, sample_dpm_fast=lambda: None, sample_dpm_adaptive=lambda: None),
         "modules.sd_samplers_cfg_denoiser": module(
             "modules.sd_samplers_cfg_denoiser",
             CFGDenoiser=CFGDenoiser,

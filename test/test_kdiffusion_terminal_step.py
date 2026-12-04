@@ -74,3 +74,22 @@ def test_patch_keeps_the_signature_and_is_applied_once(sampling, name):
 
     load_source("sd_samplers_extra_reloaded", "modules/sd_samplers_extra.py")
     assert getattr(sampling, name) is patched
+
+
+@pytest.mark.parametrize("name", ["sample_dpm_fast", "sample_dpm_adaptive"])
+def test_dpm_range_stage_reaches_its_positive_handoff(sampling, name):
+    from modules import sd_samplers_extra
+
+    x = torch.randn(2, 4, 3, 3, generator=torch.Generator().manual_seed(700))
+    options = {"n": 2} if name == "sample_dpm_fast" else {}
+    actual = getattr(sd_samplers_extra, name)(toy_model, x, torch.tensor([2., 1., 0.5]), disable=True, **options)
+    expected = getattr(sampling, name)(toy_model, x, 0.5, 2., disable=True, **options)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("start", [0., -1., float("inf"), float("nan")])
+def test_invalid_terminal_range_is_rejected_before_denoising(sampling, start):
+    from modules import sd_samplers_extra
+
+    with pytest.raises(ValueError, match="positive finite"):
+        sd_samplers_extra.sample_dpm_fast(toy_model, torch.ones(1, 4, 2, 2), torch.tensor([start, 0.]), n=1)

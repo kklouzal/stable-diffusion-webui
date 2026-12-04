@@ -185,3 +185,44 @@ def test_zero_strength_does_not_build_a_schedule_or_add_noise(make_sampler, monk
     assert shared.state.current_latent is latent
     assert shared.state.sampling_step == shared.state.sampling_steps == 0
     assert not p.extra_generation_params
+
+
+@pytest.mark.parametrize("label", ["DPM fast", "DPM adaptive"])
+@pytest.mark.parametrize("img2img", [False, True])
+def test_dpm_range_solver_uses_the_selected_schedule(make_sampler, monkeypatch, label, img2img):
+    import k_diffusion.sampling as k_sampling
+
+    sampler = make_sampler(label)
+    sigmas = torch.tensor([2., 1., 0.5, 0.25, 0.])
+    monkeypatch.setattr(sampler, "get_sigmas", lambda *_: sigmas)
+    monkeypatch.setattr(sampler, "initialize", lambda p: {"eta": 0.})
+    monkeypatch.setattr(sampler, "add_infotext", lambda p: None)
+    monkeypatch.setattr(sampler, "callback_state", lambda d: None)
+    monkeypatch.setattr(k_sampling, "torch", torch)
+    monkeypatch.setitem(shared.opts.data, "sgm_noise_multiplier", False)
+    monkeypatch.setitem(shared.opts.data, "img2img_fix_steps", False)
+    monkeypatch.setitem(shared.opts.data, "img2img_extra_noise", 0.)
+    calls = []
+
+    class Denoiser:
+        def __call__(self, x, sigma, **kwargs):
+            calls.append(sigma.clone())
+            return x / (1 + sigma[:, None, None, None] ** 2)
+
+    sampler.model_wrap_cfg = Denoiser()
+    sampler.s_min_uncond = 0.
+    p = processing(steps=4, denoising_strength=0.1, cfg_scale=1.)
+    x = torch.ones(1, 4, 3, 3)
+    if img2img:
+        # The only selected transition is 0.25 -> 0. It must actually denoise at 0.25.
+        noise = torch.full_like(x, 2.)
+        result = sampler.sample_img2img(p, x, noise, None, None)
+        assert len(calls) == 1 and torch.equal(calls[0], sigmas[-2].reshape(1))
+        expected = (x + sigmas[-2] * noise) / (1 + sigmas[-2] ** 2)
+    else:
+        result = sampler.sample(p, x, None, None)
+        assert torch.equal(calls[0], sigmas[:1])
+        native = k_sampling.sample_dpm_fast if label == "DPM fast" else k_sampling.sample_dpm_adaptive
+        kwargs = {"n": p.steps} if label == "DPM fast" else {}
+        expected = native(Denoiser(), x * 2., 0.25, 2., disable=True, eta=0., **kwargs)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)

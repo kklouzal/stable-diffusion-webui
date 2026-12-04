@@ -234,7 +234,7 @@ def test_scheduler_stage_split_preserves_continuous_boundary_sigma(multi):
         "Exponential": torch.tensor([100.0, 90.0, 80.0, 70.0, 0.0]),
     })
 
-    stages = sampler._build_stages(types.SimpleNamespace(), torch.zeros(5), steps=4)
+    stages = sampler._build_stages(types.SimpleNamespace(), torch.tensor([10.0, 9.0, 8.0, 7.0, 0.0]), steps=4)
 
     torch.testing.assert_close(stages[0][2], torch.tensor([10.0, 9.0, 8.0]))
     # The handoff sigma (8) is below the later stage's last positive sigma (70), so the stage is scaled down whole
@@ -248,7 +248,7 @@ def test_scheduler_stage_split_keeps_non_rising_splice_bit_identical(multi):
         "Exponential": torch.tensor([12.0, 9.5, 8.5, 3.0, 0.0]),
     })
 
-    stages = sampler._build_stages(types.SimpleNamespace(), torch.zeros(5), steps=4)
+    stages = sampler._build_stages(types.SimpleNamespace(), torch.tensor([10.0, 9.0, 8.0, 7.0, 0.0]), steps=4)
 
     assert torch.equal(stages[1][2], torch.tensor([8.0, 3.0, 0.0]))
 
@@ -260,7 +260,7 @@ def test_scheduler_stage_split_rebases_rising_handoff_in_log_sigma(multi):
         "Karras": torch.tensor([0.5, 0.234, 0.1626, 0.113, 0.0572, 0.029, 0.0]),
     })
 
-    stage = sampler._build_stages(types.SimpleNamespace(), torch.zeros(7), steps=6)[1][2]
+    stage = sampler._build_stages(types.SimpleNamespace(), torch.tensor([0.2, 0.1011, 0.09, 0.05, 0.02, 0.01, 0.0]), steps=6)[1][2]
 
     assert float(stage[0]) == float(torch.tensor(0.1011))
     assert float(stage[-2]) == pytest.approx(0.029, abs=5e-7)
@@ -728,3 +728,44 @@ def test_a_hires_chain_after_a_plain_first_pass_is_recorded_under_hires_keys(mul
     p = types.SimpleNamespace(is_hr_pass=True, extra_generation_params={"Sampler": "Euler"})
     multi._record_chain_infotext(p, {"Sampler chain": "Heun@0-3 -> Euler@3-6"})
     assert p.extra_generation_params == {"Sampler": "Euler", "Hires sampler chain": "Heun@0-3 -> Euler@3-6"}
+
+
+@pytest.mark.parametrize("last_count", [15, 16, 17])
+def test_mixed_scheduler_chain_consumes_final_schedulers_actual_terminal(multi, last_count):
+    first = torch.linspace(16., 0., 17)
+    last = torch.linspace(12., 0., last_count + 1)
+    sampler = _scheduler_chain_sampler(multi, [4], {"Karras": first, "Exponential": last})
+    requested = []
+
+    def schedule(_p, steps, sampler_name, scheduler_name):
+        requested.append((steps, sampler_name, scheduler_name))
+        return last
+
+    sampler._sigmas_for_scheduler = schedule
+    stages = sampler._build_stages(None, first, 16)
+    assert requested == [(16, "Heun", "Exponential")]
+    assert torch.equal(stages[0][2], first[:5])
+    assert stages[-1][2][-1] == 0
+    assert stages[-1][3:] == (4, last_count)
+    assert len(stages[-1][2]) == last_count - 4 + 1
+
+
+def test_shared_ddim_schedule_counts_its_terminal_transition_and_progress(multi, monkeypatch):
+    # DDIM indexes [1, 63, ..., 993] for a 1000-row table and 16 requested steps.
+    table = torch.linspace(0.01, 10., 1000)
+    sigmas = torch.cat((table[1::1000 // 16].flip(0), torch.zeros(1)))
+    assert len(sigmas) == 18
+    sampler = multi.MultiKDiffusionSampler(None, {"name": "Multi: test", "samplers": ["Euler", "Heun"], "switch_ats": [3]})
+    terminal = []
+
+    def sample(_model, x, sigmas, **kwargs):
+        terminal.append(sigmas[-1].item())
+        return x
+
+    monkeypatch.setattr(multi.k_diffusion.sampling, "sample_euler", sample)
+    monkeypatch.setattr(multi.k_diffusion.sampling, "sample_heun", sample)
+    p = types.SimpleNamespace(extra_generation_params={})
+    sampler._run_chain(p, torch.zeros(1), None, None, sigmas, 16)
+    assert terminal == [sigmas[3].item(), 0.0]
+    assert sampler.model_wrap_cfg.steps == multi.state.sampling_steps == 17
+    assert p.extra_generation_params["Sampler chain"] == "Euler@0-3 -> Heun@3-17"
