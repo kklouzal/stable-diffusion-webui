@@ -1072,6 +1072,42 @@ def test_rollback_failure_publishes_explicit_empty_fail_closed_state(lora_networ
     assert graphs == ["lora_changed"]
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_lora_recovery_preserves_application_and_retirement_errors(lora_networks, monkeypatch, cleanup_fails):
+    networks = lora_networks
+    adapter = _applied_network(networks, "new")
+    application_error = RuntimeError("factor transfer failed")
+    retirement_error = RuntimeError("transfer stream could not retire")
+    rollback_error = RuntimeError("cannot restore previous weights")
+    cleanup_error = RuntimeError("cannot reset to base weights")
+    attempts = 0
+
+    def apply():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise application_error from retirement_error
+        if attempts == 2:
+            raise rollback_error
+        if cleanup_fails:
+            raise cleanup_error
+
+    monkeypatch.setattr(networks, "_apply_loaded_state_to_model", apply)
+    message = "rollback and fail-closed cleanup failed" if cleanup_fails else "rollback failed closed"
+
+    with pytest.raises(RuntimeError, match=message) as captured:
+        networks._publish_applied_state([adapter])
+
+    failure = captured.value
+    assert attempts == 3
+    assert failure.__cause__ is application_error
+    assert application_error.__cause__ is retirement_error
+    assert retirement_error.__cause__ is None
+    assert "cannot restore previous weights" in failure.__notes__[0]
+    if cleanup_fails:
+        assert "cannot reset to base weights" in failure.__notes__[1]
+
+
 def test_current_text_encoder_state_identity_reuses_semantically_identical_lifecycle(lora_networks, monkeypatch):
     networks = lora_networks
     base, module, _payload = _base_network(networks)

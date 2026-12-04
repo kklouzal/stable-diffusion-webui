@@ -574,7 +574,10 @@ def _publish_applied_state(new_networks, emb_db=None):
                         _replace_bundled_embeddings(emb_db, previous_bundles, {})
                         _apply_loaded_state_to_model()
                     except Exception as fail_closed_error:
-                        raise RuntimeError("LoRA application rollback and fail-closed cleanup failed") from fail_closed_error
+                        failure = RuntimeError("LoRA application rollback and fail-closed cleanup failed")
+                        failure.add_note(f"LoRA rollback raised {type(rollback_error).__name__} ({rollback_error})")
+                        failure.add_note(f"Fail-closed cleanup raised {type(fail_closed_error).__name__} ({fail_closed_error})")
+                        raise failure from application_error
                     loaded_bundle_embeddings = {}
                     for embedding in touched_embeddings:
                         embedding.loaded = False
