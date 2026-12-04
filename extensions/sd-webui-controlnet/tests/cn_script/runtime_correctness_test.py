@@ -1,18 +1,22 @@
 import importlib
+import json
 import os
+import struct
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import torch
+from safetensors.torch import save_file
 
 utils = importlib.import_module("extensions.sd-webui-controlnet.tests.utils", "utils")
 
 from modules import devices  # noqa: E402
 from modules.processing import StableDiffusionProcessingTxt2Img  # noqa: E402
-from scripts.cldm import PlugableControlModel  # noqa: E402
+from scripts.cldm import ControlNet, PlugableControlModel  # noqa: E402
 import scripts.controlnet as controlnet_script  # noqa: E402
 from internal_controlnet.cache_contract import AtomicLRU  # noqa: E402
 from scripts.controlnet import Script  # noqa: E402
@@ -270,7 +274,7 @@ class TestModelCacheCheckpointDependence(unittest.TestCase):
             models = []
             with mock.patch.object(Script, "_resolve_model_path", staticmethod(lambda model: (model, cn_path))), \
                     mock.patch.object(Script, "model_load_cache", AtomicLRU(2, "test-controlnet-model")), \
-                    mock.patch.object(controlnet_script, "load_state_dict", lambda path: dict(state_dict)), \
+                    mock.patch.object(controlnet_script, "load_state_dict", lambda path, **kwargs: dict(state_dict)), \
                     mock.patch.object(controlnet_script, "build_model_by_guess", build_model_by_guess):
                 for name in checkpoints:
                     info = types.SimpleNamespace(filename=paths[name], sha256=None)
@@ -324,6 +328,76 @@ class TestModelCacheCheckpointDependence(unittest.TestCase):
                     return Script._model_cache_key(p, unet, "control")
 
             self.assertEqual(key("a.safetensors", "aa"), key("b.safetensors", "bb"))
+
+
+class TestModelCacheSourceOwnership(unittest.TestCase):
+    weight_key = "input_hint_block.0.weight"
+    config = dict(TINY_SDXL_CONTROLNET, use_fp16=False)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "control.safetensors"
+        with torch.device("meta"):
+            shaped = ControlNet(**self.config).state_dict()
+        self.weights = {key: torch.ones(value.shape, dtype=value.dtype) for key, value in shaped.items()}
+        self.request = types.SimpleNamespace(sd_model=types.SimpleNamespace(dtype=torch.float32))
+        self.unet = torch.nn.Identity()
+        for patch in (
+            mock.patch.object(Script, "_resolve_model_path", return_value=("control", str(self.path))),
+            mock.patch.object(Script, "model_load_cache", AtomicLRU(2, "test-source-ownership")),
+            mock.patch.dict(controlnet_script.shared.opts.data, {"control_net_model_cache_size": 2}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def replace_weight_in_place(self):
+        with self.path.open("r+b") as source:
+            header_size = int.from_bytes(source.read(8), "little")
+            start, end = json.loads(source.read(header_size))[self.weight_key]["data_offsets"]
+            source.seek(8 + header_size + start)
+            source.write(struct.pack("<f", 7.0) * ((end - start) // 4))
+
+    def build(self, weights, _unet, _model_path):
+        return ControlModel(PlugableControlModel(self.config, weights, dtype=torch.float32), ControlModelType.ControlNet)
+
+    def load(self):
+        return Script.load_control_model(self.request, self.unet, "control").model.control_model
+
+    def test_published_cpu_weights_stay_fixed_after_same_inode_edit(self):
+        backends = [False] + ([True] if controlnet_script.utils._supports_pread else [])
+        for supports_pread in backends:
+            with self.subTest(pread=supports_pread), \
+                    mock.patch.object(controlnet_script.utils, "_supports_pread", supports_pread), \
+                    mock.patch.object(controlnet_script, "build_model_by_guess", self.build):
+                save_file(self.weights, self.path)
+                inode = self.path.stat().st_ino
+                original = self.load()
+                self.assertIs(self.load(), original)
+                self.replace_weight_in_place()
+                self.assertEqual(self.path.stat().st_ino, inode)
+                self.assertTrue(torch.equal(original.state_dict()[self.weight_key], self.weights[self.weight_key]))
+                replacement = self.load()
+                self.assertIsNot(replacement, original)
+                self.assertTrue(torch.equal(replacement.state_dict()[self.weight_key], torch.full_like(self.weights[self.weight_key], 7)))
+
+    def test_edit_during_model_build_does_not_publish_a_stale_cache_entry(self):
+        save_file(self.weights, self.path)
+
+        def build_then_edit(*args):
+            model = self.build(*args)
+            self.replace_weight_in_place()
+            return model
+
+        with mock.patch.object(controlnet_script, "build_model_by_guess", build_then_edit):
+            with self.assertRaisesRegex(RuntimeError, "ControlNet source changed while building model"):
+                self.load()
+        self.assertEqual(Script.model_load_cache.info()["size"], 0)
+
+        with mock.patch.object(controlnet_script, "build_model_by_guess", self.build):
+            loaded = self.load()
+        self.assertTrue(torch.equal(loaded.state_dict()[self.weight_key], torch.full_like(self.weights[self.weight_key], 7)))
+        self.assertEqual(Script.model_load_cache.info()["size"], 1)
 
 
 def a1111_hires_size(width, height, hr_scale, hr_resize_x, hr_resize_y):

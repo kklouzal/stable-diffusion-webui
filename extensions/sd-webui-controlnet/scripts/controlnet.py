@@ -7,7 +7,7 @@ from copy import copy
 from typing import Any, List, NamedTuple, Optional, Tuple
 import modules.scripts as scripts
 from internal_controlnet.cache_contract import AtomicLRU, callable_identity, controlnet_option_snapshot, runtime_identity
-from modules import shared, devices, script_callbacks, processing, masking, images, openclaw_cache_epochs
+from modules import shared, devices, script_callbacks, processing, masking, images, openclaw_cache_epochs, cache
 import gradio as gr
 import time
 
@@ -261,13 +261,18 @@ class Script(scripts.Script, metaclass=(
         return resolved_model, os.path.realpath(model_path)
 
     @staticmethod
-    def _model_cache_key(p, unet, model):
+    def _model_source(model):
+        if model is None or model == 'None':
+            raise RuntimeError("You have not selected any ControlNet Model.")
         resolved_model, model_path = Script._resolve_model_path(model)
-        stat = os.stat(model_path)
-        source_revision = (
-            model_path, stat.st_dev, stat.st_ino, stat.st_size,
-            stat.st_mtime_ns, stat.st_ctime_ns,
-        )
+        source_revision = cache.file_cache_key(model_path)
+        if source_revision[1] is None:
+            raise FileNotFoundError(f"Could not read ControlNet model: {model_path}")
+        return resolved_model, source_revision
+
+    @staticmethod
+    def _model_cache_key(p, unet, model, *, source=None):
+        resolved_model, source_revision = source or Script._model_source(model)
         sd_model = p.sd_model
         # The loaded checkpoint is not part of the key: only 'difference' models depend on it, and
         # load_control_model rebuilds those when it changes (see _checkpoint_revision).
@@ -305,11 +310,12 @@ class Script(scripts.Script, metaclass=(
     def load_control_model(p, unet, model) -> ControlModel:
         max_size = shared.opts.data.get("control_net_model_cache_size", 2)
         Script.model_load_cache.set_max_size(max_size)
-        key = Script._model_cache_key(p, unet, model)
+        source = Script._model_source(model)
+        key = Script._model_cache_key(p, unet, model, source=source)
         checkpoint_revision = Script._checkpoint_revision(p.sd_model)
 
         def build():
-            return Script.build_control_model(p, unet, model, checkpoint_revision)
+            return Script.build_control_model(p, unet, model, checkpoint_revision, source=source)
 
         built = Script.model_load_cache.get_or_compute(key, build)
         if built.base_revision is not None and built.base_revision != checkpoint_revision:
@@ -326,18 +332,19 @@ class Script(scripts.Script, metaclass=(
         return cached
 
     @staticmethod
-    def build_control_model(p, unet, model, checkpoint_revision=None) -> "BuiltControlModel":
-        if model is None or model == 'None':
-            raise RuntimeError("You have not selected any ControlNet Model.")
-
-        model, model_path = Script._resolve_model_path(model)
+    def build_control_model(p, unet, model, checkpoint_revision=None, *, source=None) -> "BuiltControlModel":
+        model, source_revision = source or Script._model_source(model)
+        model_path = source_revision[0]
 
         logger.info(f"Loading model: {model}")
-        state_dict = load_state_dict(model_path)
+        # Some builders assign source tensors as parameters instead of copying them.
+        state_dict = load_state_dict(model_path, owned_safetensors=True)
         # build_model_by_guess reconstructs a 'difference' model against the UNet's base weights.
         depends_on_checkpoint = 'difference' in state_dict and unet is not None
         control_model = build_model_by_guess(state_dict, unet, model_path)
         control_model.model.to('cpu', dtype=p.sd_model.dtype)
+        if cache.file_cache_key(model_path) != source_revision:
+            raise RuntimeError(f"ControlNet source changed while building model: {model_path}")
         logger.info(f"ControlNet model {model}({control_model.type}) loaded.")
         return BuiltControlModel(control_model, checkpoint_revision if depends_on_checkpoint else None)
 

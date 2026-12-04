@@ -6,16 +6,29 @@ import numpy as np
 import safetensors.torch
 import cv2
 import logging
+import sys
+from inspect import signature
 
 from modules.safe import unsafe_torch_load
 from modules.modelloader import load_file_from_url  # noqa: F401
 from scripts.logging import logger
 
 
-def load_state_dict(ckpt_path, location="cpu"):
+_supports_pread = sys.platform == "linux" and "backend" in signature(safetensors.torch.load_file).parameters
+
+
+def load_state_dict(ckpt_path, location="cpu", *, owned_safetensors=False):
     _, extension = os.path.splitext(ckpt_path)
     if extension.lower() == ".safetensors":
-        state_dict = safetensors.torch.load_file(ckpt_path, device=location)
+        own_cpu_weights = (
+            owned_safetensors and isinstance(location, (str, torch.device)) and torch.device(location).type == "cpu"
+        )
+        if own_cpu_weights and _supports_pread:
+            state_dict = safetensors.torch.load_file(ckpt_path, device=location, backend="pread")
+        else:
+            state_dict = safetensors.torch.load_file(ckpt_path, device=location)
+            if own_cpu_weights:
+                state_dict = {key: value.clone() for key, value in state_dict.items()}
     else:
         # Model files hold tensors only; explicit so TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD cannot make a pickled
         # .pth/.ckpt run code.
