@@ -1471,6 +1471,19 @@ def reuse_model_from_already_loaded(sd_model, checkpoint_info, timer):
         return None
 
 
+def _retire_failed_checkpoint_model(model):
+    """Remove an uncertified model from generation and checkpoint reuse while the model lock is held."""
+    model.checkpoint_file_key = None
+    model.cond_stage_model_empty_prompt = None
+    openclaw_lifecycle_epochs.discard_pending_vae_commit(model)
+    model_data.loaded_sd_models = [loaded for loaded in model_data.loaded_sd_models if loaded is not model]
+    if model_data.sd_model is model:
+        model_data.sd_model = None
+        shared.opts.data["sd_checkpoint_hash"] = ""
+        sd_vae.delete_base_vae()
+        sd_vae.clear_loaded_vae()
+
+
 def reload_model_weights(sd_model=None, info=None, forced_reload=False):
     """Load `info` (default: the selected checkpoint) into the model, reusing or replacing it; returns the model.
 
@@ -1490,10 +1503,7 @@ def _reload_model_weights(sd_model, info, forced_reload):
         sd_model = model_data.sd_model
 
     torchao_quant_mode_changed = False
-    if sd_model is None:  # previous model load failed
-        current_checkpoint_info = None
-    else:
-        current_checkpoint_info = sd_model.sd_checkpoint_info
+    if sd_model is not None:
         if check_fp8(sd_model) != devices.fp8:
             # load from state dict again to prevent extra numerical errors
             forced_reload = True
@@ -1597,6 +1607,9 @@ def _reload_model_weights(sd_model, info, forced_reload):
         openclaw_cuda_graphs.note_model_loaded(model_data.sd_model)
         return model_data.sd_model
 
+    previous_checkpoint = sd_model.sd_checkpoint_info
+    previous_file_key = getattr(sd_model, "checkpoint_file_key", None)
+    previous_vae_key = getattr(sd_model, "loaded_vae_file_key", None)
     reload_exc_info = None
     try:
         load_model_weights(sd_model, checkpoint_info, state_dict, timer)
@@ -1604,33 +1617,41 @@ def _reload_model_weights(sd_model, info, forced_reload):
         reload_exc_info = sys.exc_info()
         print("Failed to load checkpoint, restoring previous")
         try:
-            load_model_weights(sd_model, current_checkpoint_info, None, timer)
+            if previous_file_key is not None and cache.file_cache_key(previous_checkpoint.filename) != previous_file_key:
+                raise RuntimeError(f"Previous checkpoint source changed before restoring weights: {previous_checkpoint.filename}")
+            load_model_weights(sd_model, previous_checkpoint, None, timer)
+            # Reopening the same path can load a successor revision. Its conditioning state needs a fresh commit.
+            if getattr(sd_model, "checkpoint_file_key", None) != previous_file_key:
+                raise RuntimeError(f"Previous checkpoint revision could not be restored: {previous_checkpoint.filename}")
+            if getattr(sd_model, "loaded_vae_file_key", None) != previous_vae_key:
+                raise RuntimeError(f"Previous VAE revision could not be restored for checkpoint: {previous_checkpoint.filename}")
         except Exception as rollback_exception:
+            _retire_failed_checkpoint_model(sd_model)
             print(f"Failed to restore previous checkpoint after reload failure; preserving original exception: {rollback_exception}", flush=True)
             raise reload_exc_info[1].with_traceback(reload_exc_info[2]) from rollback_exception
+
+    try:
+        sd_hijack.model_hijack.hijack(sd_model)
+        timer.record("hijack")
+
+        if not sd_model.lowvram:
+            send_model_to_device(sd_model)
+            timer.record("move model to device")
+
+        script_callbacks.model_loaded_callback(sd_model)
+        timer.record("script callbacks")
+    except Exception as finalization_exception:
+        _retire_failed_checkpoint_model(sd_model)
+        if reload_exc_info is not None:
+            print(f"Failed to finalize model after checkpoint reload failure; preserving original exception: {finalization_exception}", flush=True)
+            raise reload_exc_info[1].with_traceback(reload_exc_info[2]) from finalization_exception
         raise
-    finally:
-        try:
-            sd_hijack.model_hijack.hijack(sd_model)
-            timer.record("hijack")
 
-            if not sd_model.lowvram:
-                send_model_to_device(sd_model)
-                timer.record("move model to device")
-
-            script_callbacks.model_loaded_callback(sd_model)
-            timer.record("script callbacks")
-        except Exception as finalization_exception:
-            if reload_exc_info is not None:
-                print(f"Failed to finalize model after checkpoint reload failure; preserving original exception: {finalization_exception}", flush=True)
-                raise reload_exc_info[1].with_traceback(reload_exc_info[2]) from finalization_exception
-            raise
-
+    model_data.set_sd_model(sd_model)
     if reload_exc_info is not None:
         openclaw_lifecycle_epochs.discard_pending_vae_commit(sd_model)
         raise reload_exc_info[1].with_traceback(reload_exc_info[2])
 
-    model_data.set_sd_model(sd_model)
     # The previous text encoder's empty prompt is stale from here: until the recompute below succeeds, padding has
     # none to use (pad_cond_uncond fails) instead of the previous checkpoint's.
     sd_model.cond_stage_model_empty_prompt = None

@@ -692,3 +692,120 @@ def test_cached_checkpoint_edit_in_after_load_hook_rolls_back_reload(monkeypatch
     assert alternate_cache_key not in sd_models.checkpoints_loaded
     assert list(sd_models.checkpoints_loaded) == [(*base_key, base_info.sha256)]
     assert "publish_checkpoint_commit" not in recorder.events
+
+
+
+def test_failed_reload_and_restore_retire_only_the_poisoned_model(monkeypatch, tmp_path):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True, limit=2)
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    model, previous = _loaded_model(tmp_path)
+    model.cond_stage_model_empty_prompt = empty_prompt_of(model)
+    other_info, other_weights = _checkpoint("other", 3)
+    other_path = tmp_path / other_info.filename
+    save_file(other_weights, other_path)
+    other_info.filename = str(other_path)
+    other = TinySD()
+    sd_models.load_model_weights(other, other_info, None, sd_models.Timer())
+    sd_models.model_data.set_sd_model(other)
+    next_info, next_weights = _checkpoint("alternate", 2)
+    next_path = tmp_path / next_info.filename
+    save_file(next_weights, next_path)
+    next_info.filename = str(next_path)
+
+    def invalidate_during_load(_state_dict):
+        os.unlink(previous.filename)
+        _edit_mapped_fp32_tensor(next_path, "model.diffusion_model.2.weight", 7.0)
+        openclaw_lifecycle_epochs.note_vae_commit(model, bytes_changed=True, object_changed=True, publish=False)
+
+    model.after_load_weights = invalidate_during_load
+    recorder.events.clear()
+    with pytest.raises(RuntimeError, match="Checkpoint source changed while applying weights") as failure:
+        sd_models.reload_model_weights(info=next_info)
+
+    assert next_info.filename in str(failure.value)
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert str(failure.value.__cause__) == f"Previous checkpoint source changed before restoring weights: {previous.filename}"
+    assert sd_models.model_data.sd_model is None
+    assert sd_models.model_data.loaded_sd_models == [other]
+    assert model.checkpoint_file_key is None and model.cond_stage_model_empty_prompt is None
+    assert openclaw_lifecycle_epochs.take_pending_vae_commit(model) == (False, False)
+    assert sd_vae.base_vae is None and sd_vae.loaded_vae_file is None
+    assert shared.opts.sd_checkpoint_hash == ""
+    assert not {"hijack", "model_loaded_callback", "publish_checkpoint_commit"}.intersection(recorder.events)
+
+    assert sd_models.reload_model_weights(info=other_info) is other
+    assert sd_models.model_data.get_sd_model() is other
+    expected = other_weights["model.diffusion_model.0.weight"].to(other.model.diffusion_model[0].weight.dtype)
+    assert torch.equal(other.model.diffusion_model[0].weight, expected)
+
+
+@pytest.mark.parametrize("replace_during_restore", [False, True], ids=["before-restore", "during-restore-read"])
+def test_same_path_restore_cannot_publish_a_successor_revision(monkeypatch, tmp_path, replace_during_restore):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True)
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    model, info = _loaded_model(tmp_path)
+    original = model.checkpoint_file_key
+    model.cond_stage_model_empty_prompt = empty_prompt_of(model)
+    replacement = tmp_path / "replacement.safetensors"
+    save_file(_checkpoint("replacement", 42)[1], replacement)
+
+    def edit_after_load(state_dict):
+        if state_dict.source_file_key == original:
+            if replace_during_restore:
+                raise RuntimeError("Injected checkpoint apply failure")
+            replacement.replace(info.filename)
+
+    model.after_load_weights = edit_after_load
+    if replace_during_restore:
+        get_state_dict = sd_models.get_checkpoint_state_dict
+        reads = []
+
+        def replace_before_restore_read(info, timer):
+            if reads:
+                replacement.replace(info.filename)
+            reads.append(info.filename)
+            return get_state_dict(info, timer)
+
+        monkeypatch.setattr(sd_models, "get_checkpoint_state_dict", replace_before_restore_read)
+
+    recorder.events.clear()
+    message = "Injected checkpoint apply failure" if replace_during_restore else "Checkpoint source changed while applying weights"
+    with pytest.raises(RuntimeError, match=message) as failure:
+        sd_models.reload_model_weights(model, info, forced_reload=True)
+
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    expected = "Previous checkpoint revision could not be restored" if replace_during_restore else "Previous checkpoint source changed before restoring weights"
+    assert expected in str(failure.value.__cause__)
+    assert sd_models.model_data.sd_model is None
+    assert model not in sd_models.model_data.loaded_sd_models
+    assert model.checkpoint_file_key is None and model.cond_stage_model_empty_prompt is None
+    assert not {"hijack", "model_loaded_callback", "publish_checkpoint_commit"}.intersection(recorder.events)
+
+
+def test_rollback_rejects_a_different_external_vae_revision(monkeypatch, tmp_path):
+    recorder = _environment(monkeypatch, torch.device("cpu"), unified=True)
+    model, previous = _loaded_model(tmp_path)
+    model.loaded_vae_file_key = ("vae.safetensors", (1,))
+    alternate, alternate_weights = _checkpoint("alternate", 2)
+    path = tmp_path / alternate.filename
+    save_file(alternate_weights, path)
+    alternate.filename = str(path)
+
+    def fail_alternate(state_dict):
+        if state_dict.source_file_key[0] == str(path):
+            raise RuntimeError("Injected checkpoint apply failure")
+
+    def load_new_vae(model, *_args):
+        model.loaded_vae_file_key = ("vae.safetensors", (2,))
+
+    model.after_load_weights = fail_alternate
+    monkeypatch.setattr(sd_vae, "load_vae", load_new_vae)
+    recorder.events.clear()
+    with pytest.raises(RuntimeError, match="Injected checkpoint apply failure") as failure:
+        sd_models.reload_model_weights(model, alternate)
+
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert str(failure.value.__cause__) == f"Previous VAE revision could not be restored for checkpoint: {previous.filename}"
+    assert sd_models.model_data.sd_model is None
+    assert model not in sd_models.model_data.loaded_sd_models
+    assert "model_loaded_callback" not in recorder.events
