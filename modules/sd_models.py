@@ -1172,42 +1172,40 @@ def restore_torchao_quantized_linears_for_reload(model, *, target_device=None, t
 
     target_device = target_device or devices.device
     target_dtype = target_dtype or devices.dtype
-    restored = 0
+    backups = []
     missing_backup = []
-    with torch.no_grad():
-        for fqn, module in model.named_modules():
-            if not isinstance(module, torch.nn.Linear) or not is_torchao_quant_tensor(getattr(module, "weight", None)):
-                continue
+    for fqn, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear) or not is_torchao_quant_tensor(getattr(module, "weight", None)):
+            continue
 
-            base_weight = base_bias = None
-            for backend in torchao_weight_quant.BACKENDS.values():
-                base_weight = getattr(module, f"network_{backend.name}_base_weight", None)
-                if base_weight is not None:
-                    base_bias = getattr(module, f"network_{backend.name}_base_bias", None)
-                    break
-
-            if base_weight is None:
-                missing_backup.append(fqn)
-                continue
-
-            module._parameters["weight"] = torch.nn.Parameter(base_weight.to(device=target_device, dtype=target_dtype), requires_grad=False)
-            if base_bias is not None:
-                module._parameters["bias"] = torch.nn.Parameter(base_bias.to(device=target_device, dtype=target_dtype), requires_grad=False)
-            elif module.bias is not None:
-                module._parameters["bias"] = None
-            restored += 1
+        for backend in torchao_weight_quant.BACKENDS.values():
+            base_weight = getattr(module, f"network_{backend.name}_base_weight", None)
+            if base_weight is not None:
+                base_bias = getattr(module, f"network_{backend.name}_base_bias", None)
+                backups.append((module, base_weight, base_bias))
+                break
+        else:
+            missing_backup.append(fqn)
 
     if missing_backup:
         raise RuntimeError(f"Cannot safely reload TorchAO-quantized model; missing BF16 backup weights for {len(missing_backup)} Linear modules, first={missing_backup[:5]}")
-    if restored:
-        # The restored BF16 masters carry neither the quantization nor the merged LoRA deltas. Drop the Lora
-        # extension's prepared-config markers, as apply_weight_quantization does, so the next activation rebuilds the
-        # quantized+LoRA weights from the masters; otherwise a model moved back to the device after a VAE reload
-        # keeps running the plain masters (no LoRA, no quantization) while its markers say it is prepared.
-        for backend in torchao_weight_quant.BACKENDS.values():
-            backend.clear_prepared_markers(model)
-        print(f"Restored {restored} TorchAO-quantized Linear modules to BF16 before reload or move", flush=True)
-    return restored
+    if not backups:
+        return 0
+
+    # A conversion can fail after earlier layers were restored. Invalidate prepared state before any writes.
+    for backend in torchao_weight_quant.BACKENDS.values():
+        backend.clear_prepared_markers(model)
+
+    with torch.no_grad():
+        for module, base_weight, base_bias in backups:
+            weight = torch.nn.Parameter(base_weight.to(device=target_device, dtype=target_dtype), requires_grad=False)
+            bias = None if base_bias is None else torch.nn.Parameter(base_bias.to(device=target_device, dtype=target_dtype), requires_grad=False)
+            module._parameters["weight"] = weight
+            if bias is not None or module.bias is not None:
+                module._parameters["bias"] = bias
+
+    print(f"Restored {len(backups)} TorchAO-quantized Linear modules to BF16 before reload or move", flush=True)
+    return len(backups)
 
 
 def send_torchao_quant_model_to_device(m, *, target=None):

@@ -449,6 +449,39 @@ def test_restore_without_quantized_linears_keeps_the_prepared_markers(monkeypatc
     assert model.network_mxfp8_active_config_ready is True
 
 
+def test_missing_quantized_master_is_rejected_before_any_parameter_write(monkeypatch):
+    model, _, _ = _quantized_lora_model(monkeypatch)
+    original_weight, original_bias = model.linear.weight, model.linear.bias
+    model.later = torch.nn.Linear(2, 2)
+    model.later._parameters["weight"] = FakeQuantWeight(torch.zeros(2, 2), requires_grad=False)
+
+    with pytest.raises(RuntimeError, match="missing BF16 backup weights.*later"):
+        sd_models.restore_torchao_quantized_linears_for_reload(model, target_device=torch.device("cpu"), target_dtype=torch.float32)
+
+    assert model.linear.weight is original_weight and model.linear.bias is original_bias
+
+
+def test_failed_quantized_master_conversion_leaves_prepared_state_invalidated(monkeypatch):
+    model, _, _ = _quantized_lora_model(monkeypatch)
+    model.later = torch.nn.Linear(2, 2)
+    old_weight = FakeQuantWeight(torch.zeros(2, 2), requires_grad=False)
+    model.later._parameters["weight"] = old_weight
+    model.later.network_mxfp8_base_weight = torch.ones(2, 2)
+    broken_bias = torch.ones(2)
+
+    def fail_conversion(*args, **kwargs):
+        raise RuntimeError("injected bias conversion failure")
+
+    monkeypatch.setattr(broken_bias, "to", fail_conversion)
+    model.later.network_mxfp8_base_bias = broken_bias
+
+    with pytest.raises(RuntimeError, match="injected bias conversion failure"):
+        sd_models.restore_torchao_quantized_linears_for_reload(model, target_device=torch.device("cpu"), target_dtype=torch.float32)
+
+    assert model.later.weight is old_weight
+    assert not getattr(model, "network_mxfp8_active_config_ready", False)
+
+
 class _ResidentParam:
     """A parameter already on cuda:0 as tensors report it; moving or re-wrapping it is the regression."""
 
