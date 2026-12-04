@@ -31,6 +31,8 @@ import sgm.modules.encoders.modules
 
 LORA_SOURCE_SCHEMA_REVISION = "lora-source-v4"
 LORA_APPLIED_IMPLEMENTATION_REVISION = "lora-applied-v4"
+# Diagnostic output can serialize this marker. Real applied states contain tuples of adapter signatures.
+_PARTIAL_WEIGHT_UPDATE = ("incomplete LoRA weight update",)
 _network_application_lock = threading.RLock()
 _lora_steady_state_lock = threading.Lock()
 _lora_steady_state_telemetry = {
@@ -1015,6 +1017,7 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
     # layer backs up None ("no bias"); a bias that a network created on it later must not be taken for a
     # missing backup on the next change of the network set.
     take_backups = weights_backup is None and wanted_names != ()
+    bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
     if take_backups:
         if current_names != () and not allowed_layer_without_weight(self):
             raise RuntimeError(f"{network_layer_name} - no backup weights found and current weights are not unchanged")
@@ -1024,10 +1027,6 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         else:
             weights_backup = store_weights_backup(self.weight)
 
-        self.network_weights_backup = weights_backup
-
-    bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
-    if take_backups:
         bias_backup = store_weights_backup(getattr(self, bias_field, None))
 
         # Unlike weight which always has value, some modules don't have bias.
@@ -1035,6 +1034,7 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         if bias_backup is not None and current_names != ():
             raise RuntimeError("no backup bias found and current bias are not unchanged")
 
+        self.network_weights_backup = weights_backup
         self.network_bias_backup = bias_backup
 
     if current_names != wanted_names:
@@ -1045,8 +1045,10 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         # previous networks), so a replaced bias drops the graphs itself.
         bias_parameter = getattr(self, bias_field, None)
         try:
+            # Restoration can fail between fields. Rollback must retry even if it wants the previous signature.
+            self.network_current_names = _PARTIAL_WEIGHT_UPDATE
             network_restore_weights_from_backup(self)
-            # The layer holds its base weights until the merge below completes; a merge that raises leaves it so.
+            # The delta calculation is pure. A failure there leaves the layer at its restored base.
             self.network_current_names = ()
 
             target = self.in_proj_weight if isinstance(self, torch.nn.MultiheadAttention) else self.weight
@@ -1057,6 +1059,8 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
             with torch.no_grad(), torch.autocast(target.device.type, enabled=False), devices.ieee_matmul_precision():
                 merged_weight, merged_bias = network_merge_loaded_deltas(self, network_layer_name)
                 if merged_weight is not None:
+                    # Bias is only produced with a weight. Mark both writes as incomplete until they succeed.
+                    self.network_current_names = _PARTIAL_WEIGHT_UPDATE
                     target.copy_(merged_weight)
                 if merged_bias is not None:
                     bias = getattr(self, bias_field)

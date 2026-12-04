@@ -940,6 +940,110 @@ def test_weight_failure_restores_bundles_weights_and_no_publication(lora_network
     assert _epochs(networks) == before
 
 
+def _full_weight_adapter(networks, layer, name, delta):
+    import torch
+
+    adapter = _applied_network(networks, name)
+    key = layer.network_layer_name
+    factors = {"diff": torch.full_like(layer.weight, delta), "diff_b": torch.full((layer.out_features,), delta)}
+    weights = networks.network.NetworkWeights(key, key, factors, layer)
+    adapter.modules = {key: networks.network_full.NetworkModuleFull(adapter, weights)}
+    return adapter
+
+
+def test_bias_install_failure_rolls_back_applied_weight(lora_networks, monkeypatch):
+    import torch
+
+    networks = lora_networks
+    layer = torch.nn.Linear(2, 2, bias=False)
+    layer.network_layer_name = "layer"
+    networks.shared.sd_model.network_layer_mapping = {"layer": layer}
+    base = layer.weight.detach().clone()
+    adapter = _full_weight_adapter(networks, layer, "adapter", 1.0)
+    networks._publish_applied_state([])
+    before = _epochs(networks)
+    original_setattr = torch.nn.Linear.__setattr__
+
+    def fail_bias_install(module, name, value):
+        if module is layer and name == "bias" and value is not None:
+            assert torch.equal(layer.weight, base + 1)
+            raise RuntimeError("injected bias install failure")
+        original_setattr(module, name, value)
+
+    monkeypatch.setattr(torch.nn.Linear, "__setattr__", fail_bias_install)
+    with pytest.raises(RuntimeError, match="bias install failure"):
+        networks._publish_applied_state([adapter])
+
+    assert networks.loaded_networks == []
+    assert _epochs(networks) == before
+    assert layer.network_current_names == ()
+    assert layer.bias is None
+    assert torch.equal(layer.weight, base)
+
+
+def test_partial_base_restore_failure_reapplies_previous_adapter(lora_networks, monkeypatch):
+    import torch
+
+    networks = lora_networks
+    layer = torch.nn.Linear(2, 2)
+    layer.network_layer_name = "layer"
+    networks.shared.sd_model.network_layer_mapping = {"layer": layer}
+    base = layer.weight.detach().clone()
+    previous = _full_weight_adapter(networks, layer, "previous", 1.0)
+    replacement = _full_weight_adapter(networks, layer, "replacement", 2.0)
+    networks._publish_applied_state([previous])
+    applied_weight, applied_bias = layer.weight.detach().clone(), layer.bias.detach().clone()
+    applied_names = layer.network_current_names
+    before = _epochs(networks)
+    restore = networks.restore_weights_backup
+
+    def fail_first_bias_restore(module, field, backup):
+        if module is layer and field == "bias" and networks.loaded_networks == [replacement]:
+            assert torch.equal(layer.weight, base)
+            raise RuntimeError("injected bias restore failure")
+        restore(module, field, backup)
+
+    monkeypatch.setattr(networks, "restore_weights_backup", fail_first_bias_restore)
+    with pytest.raises(RuntimeError, match="bias restore failure"):
+        networks._publish_applied_state([replacement])
+
+    assert networks.loaded_networks == [previous]
+    assert _epochs(networks) == before
+    assert layer.network_current_names == applied_names
+    assert torch.equal(layer.weight, applied_weight)
+    assert torch.equal(layer.bias, applied_bias)
+
+
+def test_failed_bias_backup_does_not_publish_weight_backup(lora_networks, monkeypatch):
+    import torch
+
+    networks = lora_networks
+    layer = torch.nn.Linear(2, 2)
+    layer.network_layer_name = "layer"
+    networks.shared.sd_model.network_layer_mapping = {"layer": layer}
+    base_weight, base_bias = layer.weight.detach().clone(), layer.bias.detach().clone()
+    adapter = _full_weight_adapter(networks, layer, "adapter", 1.0)
+    store_backup = networks.store_weights_backup
+
+    def fail_bias_backup(weight):
+        if weight is layer.bias:
+            raise RuntimeError("injected bias backup failure")
+        return store_backup(weight)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(networks, "store_weights_backup", fail_bias_backup)
+        with pytest.raises(RuntimeError, match="bias backup failure"):
+            networks._publish_applied_state([adapter])
+
+    assert getattr(layer, "network_weights_backup", None) is None
+    assert networks.loaded_networks == []
+    assert networks._publish_applied_state([adapter])
+    assert torch.equal(layer.bias, base_bias + 1)
+    assert networks._publish_applied_state([])
+    assert torch.equal(layer.weight, base_weight)
+    assert torch.equal(layer.bias, base_bias)
+
+
 def test_rollback_failure_publishes_explicit_empty_fail_closed_state(lora_networks, monkeypatch):
     networks = lora_networks
     db = networks.sd_hijack.model_hijack.embedding_db
