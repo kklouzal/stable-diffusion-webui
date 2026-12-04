@@ -27,15 +27,12 @@ include it.
 from __future__ import annotations
 
 from functools import cache
-import hashlib
-from importlib import metadata
-import os
 
 import sgm.modules.diffusionmodules.model as sgm_vae
 import torch
 import torch.nn.functional as F
 
-from modules import openclaw_env, openclaw_nhwc_groupnorm as nhwc_group_norm, shared
+from modules import openclaw_env, openclaw_gb10_triton, openclaw_nhwc_groupnorm as nhwc_group_norm, shared
 from modules.sd_hijack_utils import CondFunc
 
 ENV_NAME = "OPENCLAW_LAYOUT_FOLDS"
@@ -43,9 +40,6 @@ ENABLED = openclaw_env.env_bool(ENV_NAME, True)
 
 _CL = torch.channels_last
 _TORCH_SILU_FORWARD = torch.nn.SiLU.forward
-_SILU_TORCH_BUILD = "2.15.0a0+fd23299d96.nv26.11"
-_SILU_TRITON_BUILD = "3.9.0+git20469696.nv26.11"
-_SILU_LIBDEVICE_DIGEST = "7e46db290976f7d8988b85c8820a135595ede636faa1ca7de63e67f8c775456f"
 _SILU_BLOCK_C = 64
 _SILU_BLOCK_HW = 128
 _SILU_MIN_ELEMENTS = 2 * 320 * 128 * 128  # Smallest measured profitable shape.
@@ -53,38 +47,21 @@ _SILU_MIN_PIXELS = 64 * 64  # Smallest spatial extent exercised by the integrate
 
 
 @cache
-def _silu_device_supported(device_index: int) -> bool:
-    # CUDA device capabilities are stable for the lifetime of the process.
-    return torch.cuda.get_device_capability(device_index) == (12, 1)
-
-
-@cache
 def _silu_kernel_config():
     """The validated Triton kernel and toolkit, fixed for this process by the runtime image."""
-    try:
-        if metadata.version("triton") != _SILU_TRITON_BUILD:
-            return None
-    except metadata.PackageNotFoundError:
-        return None
-
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
-    libdevice = os.path.join(cuda_home, "nvvm", "libdevice", "libdevice.10.bc")
-    try:
-        with open(libdevice, "rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != _SILU_LIBDEVICE_DIGEST:
-                return None
-    except OSError:
+    extern_libs = openclaw_gb10_triton.toolkit_libraries()
+    if extern_libs is None:
         return None
 
     from modules.openclaw_layout_folds_kernel import nchw_to_channels_last_silu
 
-    return nchw_to_channels_last_silu, (("libdevice", libdevice),)
+    return nchw_to_channels_last_silu, extern_libs
 
 
 def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
     """Try the validated CUDA specialization on the layout fold's 4D input."""
     if (
-        torch.__version__ != _SILU_TORCH_BUILD or torch.version.cuda != "13.5"
+        not openclaw_gb10_triton.torch_build_supported()
         or type(x) is not torch.Tensor or x.layout != torch.strided or not x.is_cuda or x.dtype != torch.bfloat16
         or torch.is_grad_enabled() or x.is_neg()
     ):
@@ -106,7 +83,7 @@ def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
     # A raw pointer launch bypasses the dispatcher. Leave intercepted ATen calls to PyTorch.
     if torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode():
         return None
-    if x.device.index != torch.cuda.current_device() or not _silu_device_supported(x.device.index):
+    if x.device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(x.device.index):
         return None
     config = _silu_kernel_config()
     if config is None:

@@ -1098,6 +1098,8 @@ def network_merge_loaded_deltas(self, network_layer_name):
     """
     merged_weight = None
     merged_bias = None
+    pointwise_layer = False
+    owned_weight = False
     is_mha = isinstance(self, torch.nn.MultiheadAttention)
     is_packed = is_mha or isinstance(self, modules.models.sd3.mmdit.QkvLinear)
     weight_field = 'in_proj_weight' if is_mha else 'weight'
@@ -1113,13 +1115,35 @@ def network_merge_loaded_deltas(self, network_layer_name):
         if module is not None and any(projections):
             raise RuntimeError(f"LoRA {net.name}: both packed and split q/k/v weights target {network_layer_name}")
 
-        weight = merged_weight if merged_weight is not None else network_merge_base(self, weight_field)
+        weight = merged_weight
+        if weight is None:
+            pointwise_layer = (
+                type(self) is torch.nn.Linear and network_lora.plain_pointwise_dispatch()
+                and type(self.weight) is torch.nn.Parameter and self.weight.is_cuda
+                and self.weight.numel() >= network_lora._POINTWISE_MIN_ELEMENTS and getattr(self, "fp16_weight", None) is None
+            )
+            owned_weight = pointwise_layer
+            weight = network_merge_base(self, weight_field)
         if weight is None:
             raise RuntimeError(f"LoRA {net.name}: layer {network_layer_name} has no weight for this adapter")
+        if owned_weight and type(module) is network_lora.NetworkModuleLora:
+            try:
+                updated = network_lora.merge_into_owned_scratch(self, module, weight)
+            except Exception as e:
+                raise RuntimeError(f"LoRA {net.name} cannot be applied to layer {network_layer_name}: {e}") from e
+            if updated is not None:
+                merged_weight = updated
+                continue
         if module is not None:
             delta, bias_delta = network_layer_delta(net, network_layer_name, module, weight)
         else:
             delta, bias_delta = network_qkv_delta(net, network_layer_name, projections, weight)
+        # An overridden addition can return a plain tensor referencing storage its caller still holds.
+        # Only an ordinary ATen sum of plain operands proves the result is private again.
+        owned_weight = (
+            pointwise_layer and type(weight) is torch.Tensor and type(delta) is torch.Tensor
+            and network_lora.plain_pointwise_dispatch()
+        )
         merged_weight = weight + delta
         if bias_delta is not None:
             bias = merged_bias if merged_bias is not None else network_merge_base(self, bias_field)

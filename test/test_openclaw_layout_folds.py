@@ -304,7 +304,7 @@ def _cuda_input(shape, seed=0, memory_format=CL):
 @needs_cuda
 def test_cuda_tiled_silu_matches_aten_bits_through_graph_replay(default_runtime, monkeypatch):
     if (
-        torch.__version__ != folds._SILU_TORCH_BUILD or torch.version.cuda != "13.5"
+        not folds.openclaw_gb10_triton.torch_build_supported()
         or torch.cuda.get_device_capability() != (12, 1) or folds._silu_kernel_config() is None
     ):
         pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")

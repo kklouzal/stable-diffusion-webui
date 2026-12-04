@@ -1,0 +1,44 @@
+"""Runtime qualification shared by bit-exact Triton specializations on GB10."""
+
+from functools import cache
+import hashlib
+from importlib import metadata
+import os
+
+import torch
+
+
+_TORCH_BUILD = "2.15.0a0+fd23299d96.nv26.11"
+_TRITON_BUILD = "3.9.0+git20469696.nv26.11"
+_LIBDEVICE_DIGEST = "7e46db290976f7d8988b85c8820a135595ede636faa1ca7de63e67f8c775456f"
+
+
+def torch_build_supported():
+    return torch.__version__ == _TORCH_BUILD and torch.version.cuda == "13.5"
+
+
+@cache
+def device_supported(device_index):
+    # CUDA device capabilities are stable for the lifetime of the process.
+    return torch.cuda.get_device_capability(device_index) == (12, 1)
+
+
+@cache
+def toolkit_libraries():
+    """Resolve the validated Triton/toolkit pair once for this immutable runtime image."""
+    try:
+        if metadata.version("triton") != _TRITON_BUILD:
+            return None
+    except metadata.PackageNotFoundError:
+        return None
+
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
+    libdevice = os.path.join(cuda_home, "nvvm", "libdevice", "libdevice.10.bc")
+    try:
+        with open(libdevice, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != _LIBDEVICE_DIGEST:
+                return None
+    except OSError:
+        return None
+
+    return (("libdevice", libdevice),)
