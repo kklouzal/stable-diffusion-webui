@@ -5,7 +5,7 @@ import numpy as np
 import torch.nn as nn
 from copy import copy
 from functools import partial
-from typing import Optional, Any, List
+from typing import Optional, Any, List, NamedTuple
 
 from scripts.logging import logger
 from scripts.controlnet_lllite import clear_all_lllite
@@ -140,6 +140,7 @@ class ControlParams:
         self.control_model = control_model
         self.preprocessor = preprocessor
         self._hint_cond = hint_cond
+        self._hint_cond_revision = 0
         self.weight = weight
         self.guidance_stopped = guidance_stopped
         self.start_guidance_percent = start_guidance_percent
@@ -169,6 +170,7 @@ class ControlParams:
     @hint_cond.setter
     def hint_cond(self, new_hint_cond):
         self._hint_cond = new_hint_cond
+        self._hint_cond_revision += 1
         self.used_hint_cond = None
         self.used_hint_cond_latent = None
         self.used_hint_inpaint_hijack = None
@@ -334,6 +336,13 @@ def controlnet_vae_cache(p):
         cached = TorchCache(model, vae, generation)
         p.controlnet_vae_cache = cached
     return cached
+
+
+class _RevisionHint(NamedTuple):
+    hint_revision: int
+    threshold: float
+    timestep: int
+    embedding: torch.Tensor
 
 
 class UnetHook(nn.Module):
@@ -601,11 +610,24 @@ class UnetHook(nn.Module):
                         continue
                     if outer.revision_hints is None:
                         outer.revision_hints = {}
-                    revision_emb = outer.revision_hints.get(param)
-                    if revision_emb is None:
-                        k = torch.Tensor([int(param.preprocessor['threshold_a'] * 1000)]).to(param.hint_cond).long().clip(0, 999)
-                        revision_emb = outer.revision_q_sampler.q_sample(param.hint_cond, k, outer.noise_like(param.hint_cond))
-                        outer.revision_hints[param] = revision_emb
+                    cached = outer.revision_hints.get(param)
+                    hint_revision = param._hint_cond_revision
+                    threshold = param.preprocessor['threshold_a']
+                    same_hint = cached is not None and cached.hint_revision == hint_revision
+                    if same_hint and cached.threshold == threshold:
+                        revision_emb = cached.embedding
+                    else:
+                        hint = param.hint_cond
+                        # Preserve the float-to-hint-dtype rounding before the integer clamp on a CPU scalar.
+                        # Cache hits never copy the timestep back from the sampling device.
+                        noise_step = torch.tensor([int(threshold * 1000)], device='cpu', dtype=torch.get_default_dtype())
+                        timestep = noise_step.to(hint.dtype).long().clamp(0, 999).item()
+                        if same_hint and cached.timestep == timestep:
+                            revision_emb = cached.embedding
+                        else:
+                            k = torch.tensor([timestep], device=hint.device)
+                            revision_emb = outer.revision_q_sampler.q_sample(hint, k, outer.noise_like(hint))
+                        outer.revision_hints[param] = _RevisionHint(hint_revision, threshold, timestep, revision_emb)
                     if isinstance(revision_emb, torch.Tensor):
                         revision_y1280 += revision_emb * param.weight
                         ignore_prompt = ignore_prompt or 'ignore_prompt' in param.preprocessor['name']

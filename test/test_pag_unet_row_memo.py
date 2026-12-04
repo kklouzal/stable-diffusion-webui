@@ -1220,6 +1220,93 @@ def test_revision_noise_follows_each_sample_seed_and_is_reused_across_its_passes
     torch.testing.assert_close(outputs[0], outputs[2], rtol=0, atol=0)
 
 
+def test_revision_noise_cache_observes_hint_publication_and_effective_timestep():
+    harness = Harness(mode="base")
+    harness.install_controlnet()
+    revision = harness.control_param
+    revision.control_model_type = harness.enums.ControlModelType.ReVision
+    revision.control_model = None
+    revision.hint_cond = torch.zeros(1, 1280, dtype=torch.bfloat16)
+    revision.preprocessor = {"name": "revision_clipvision", "threshold_a": 0.996}
+    revision.weight = 1.0
+    harness.process.prompt = "a regular prompt"
+    harness.unet.label_emb.register_forward_pre_hook(lambda _module, args: (args[0][:, :12],))
+    x, timesteps, context, _ = unet_inputs()
+    draws = []
+
+    def revision_sample(hint, timestep, _noise):
+        draws.append(timestep.item())
+        return hint.float() + timestep.item()
+
+    def forward():
+        vector = torch.zeros(2, 1280)
+        harness.unet(x, timesteps=timesteps, context=context, y=vector)
+        return vector[0, 0].item()
+
+    def sample_with_hint_changes():
+        assert forward() == 996
+        revision.preprocessor["threshold_a"] = 0.997  # This also rounds to BF16 996.
+        assert forward() == 996
+        revision.preprocessor["threshold_a"] = 1.0
+        assert forward() == 999
+        revision.preprocessor["threshold_a"] = 0.999  # BF16 rounds to 1000 before clamping to 999.
+        assert forward() == 999
+        revision.hint_cond = torch.full_like(revision.hint_cond, 2.0)
+        assert forward() == 1001
+        hint = revision.hint_cond
+        hint.fill_(4.0)
+        revision.hint_cond = hint  # Notify even though the published tensor identity did not change.
+        assert forward() == 1003
+        assert forward() == 1003
+
+    harness.unet_hook.revision_q_sampler.q_sample = revision_sample
+    with torch.inference_mode():
+        harness.sample(sample_with_hint_changes)
+    assert draws == [996, 999, 999, 999]
+
+
+def test_failed_nested_revision_sample_leaves_outer_noise_hint_intact():
+    harness = Harness(mode="base")
+    harness.install_controlnet(seed=123)
+    revision = harness.control_param
+    revision.control_model_type = harness.enums.ControlModelType.ReVision
+    revision.control_model = None
+    revision.hint_cond = torch.zeros(1, 1280)
+    revision.weight = 1.0
+    harness.process.prompt = "a regular prompt"
+    harness.unet.label_emb.register_forward_pre_hook(lambda _module, args: (args[0][:, :12],))
+    x, timesteps, context, _ = unet_inputs()
+    draws = []
+
+    def revision_sample(_hint, _timestep, noise):
+        draws.append(noise)
+        return noise
+
+    def forward():
+        vector = torch.zeros(2, 1280)
+        harness.unet(x, timesteps=timesteps, context=context, y=vector)
+        return vector[0]
+
+    def sample():
+        if harness.process.seeds[0] == 124:
+            forward()
+            raise RuntimeError("nested sample failed")
+        outer_vector = forward()
+        harness.process.seeds = [124]
+        try:
+            with pytest.raises(RuntimeError, match="nested sample failed"):
+                harness.process.sample()
+        finally:
+            harness.process.seeds = [123]
+        torch.testing.assert_close(forward(), outer_vector, rtol=0, atol=0)
+
+    harness.unet_hook.revision_q_sampler.q_sample = revision_sample
+    with torch.inference_mode():
+        harness.sample(sample)
+    assert len(draws) == 2
+    assert not torch.equal(draws[0], draws[1])
+
+
 @pytest.mark.parametrize("count", [9, 10, 13])
 def test_controlnet_advanced_weighting_needs_one_weight_per_sdxl_residual(count):
     """SDXL ControlNets return 10 residuals; zip() used to drop residuals past a short list (the middle block
