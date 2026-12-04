@@ -41,8 +41,11 @@ class ModelDataStub:
         self.sd_model = model
 
 
-def _patch_torchao_reload_path(monkeypatch, model, *, target_device=torch.device("cpu"), callback=None, fresh_checkpoint_reload=False):
+def _patch_torchao_reload_path(monkeypatch, model, *, target_device="cpu", callback=None, fresh_checkpoint_reload=False):
+    target_device = torch.device(target_device)
     checkpoint_config = model.used_config
+    # This fixture starts with a loaded checkpoint; load_model_weights publishes its VAE precision.
+    model.vae_runtime_dtype = sd_models.devices.dtype_vae
     model_data = ModelDataStub(model)
 
     monkeypatch.setattr(sd_models, "model_data", model_data)
