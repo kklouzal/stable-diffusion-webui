@@ -15,8 +15,8 @@ class NetworkModuleNorm(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.w_norm = weights.w.get("w_norm")
-        self.b_norm = weights.w.get("b_norm")
+        self.w_norm = net.retain_tensor(weights.w.get("w_norm"))
+        self.b_norm = net.retain_tensor(weights.w.get("b_norm"))
 
     def calc_updown(self, orig_weight):
         output_shape = self.w_norm.shape

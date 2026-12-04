@@ -25,15 +25,15 @@ class NetworkModuleLokr(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.w1 = weights.w.get("lokr_w1")
-        self.w1a = weights.w.get("lokr_w1_a")
-        self.w1b = weights.w.get("lokr_w1_b")
+        self.w1 = net.retain_tensor(weights.w.get("lokr_w1"))
+        self.w1a = net.retain_tensor(weights.w.get("lokr_w1_a"))
+        self.w1b = net.retain_tensor(weights.w.get("lokr_w1_b"))
         self.dim = self.w1b.shape[0] if self.w1b is not None else self.dim
-        self.w2 = weights.w.get("lokr_w2")
-        self.w2a = weights.w.get("lokr_w2_a")
-        self.w2b = weights.w.get("lokr_w2_b")
+        self.w2 = net.retain_tensor(weights.w.get("lokr_w2"))
+        self.w2a = net.retain_tensor(weights.w.get("lokr_w2_a"))
+        self.w2b = net.retain_tensor(weights.w.get("lokr_w2_b"))
         self.dim = self.w2b.shape[0] if self.w2b is not None else self.dim
-        self.t2 = weights.w.get("lokr_t2")
+        self.t2 = net.retain_tensor(weights.w.get("lokr_t2"))
 
     def calc_updown(self, orig_weight):
         if self.w1 is not None:

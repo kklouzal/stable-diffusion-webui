@@ -16,14 +16,14 @@ class NetworkModuleHada(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.w1a = weights.w["hada_w1_a"]
-        self.w1b = weights.w["hada_w1_b"]
+        self.w1a = net.retain_tensor(weights.w["hada_w1_a"])
+        self.w1b = net.retain_tensor(weights.w["hada_w1_b"])
         self.dim = self.w1b.shape[0]
-        self.w2a = weights.w["hada_w2_a"]
-        self.w2b = weights.w["hada_w2_b"]
+        self.w2a = net.retain_tensor(weights.w["hada_w2_a"])
+        self.w2b = net.retain_tensor(weights.w["hada_w2_b"])
 
-        self.t1 = weights.w.get("hada_t1")
-        self.t2 = weights.w.get("hada_t2")
+        self.t1 = net.retain_tensor(weights.w.get("hada_t1"))
+        self.t2 = net.retain_tensor(weights.w.get("hada_t2"))
 
     def calc_updown(self, orig_weight):
         w1a = self.w1a.to(orig_weight.device, dtype=torch.float32)

@@ -15,8 +15,8 @@ class NetworkModuleFull(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.weight = weights.w.get("diff")
-        self.ex_bias = weights.w.get("diff_b")
+        self.weight = net.retain_tensor(weights.w.get("diff"))
+        self.ex_bias = net.retain_tensor(weights.w.get("diff_b"))
 
     def calc_updown(self, orig_weight):
         output_shape = self.weight.shape

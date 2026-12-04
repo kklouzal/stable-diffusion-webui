@@ -650,16 +650,18 @@ def uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, lay
 def load_network(name, network_on_disk):
     filename = os.path.realpath(network_on_disk.filename)
     before = os.stat(filename)
+    revision = cache.file_revision(before)
+    safetensors_source = filename.lower().endswith(".safetensors")
+    mmap_safetensors = safetensors_source and not shared.opts.disable_mmap_load_safetensors
     net = network.Network(name, network_on_disk)
     net.mtime = before.st_mtime
+    net.may_borrow_cpu_weights = mmap_safetensors
     net.source_signature = network_file_signature(filename)
     if net.source_signature is None:
         raise RuntimeError(f"LoRA {name}: unable to verify the source revision")
     net.source_key = network_source_key(network_on_disk, net.source_signature, filename)
 
     sd = sd_models.read_state_dict(filename)
-    if cache.file_revision(os.stat(filename)) != cache.file_revision(before):
-        raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
 
     # this should not be needed but is here as an emergency fix for an unknown error people are experiencing in 1.2.0
     if not hasattr(shared.sd_model, 'network_layer_mapping'):
@@ -694,6 +696,11 @@ def load_network(name, network_on_disk):
 
         if key_network_without_network_parts == "bundle_emb":
             emb_name, vec_name = network_part.split(".", 1)
+            # Metadata is retained directly. Vectors are copied at creation only if their device or dtype changes.
+            if vec_name in ("step", "sd_checkpoint", "sd_checkpoint_name") or (
+                weight.dtype == torch.float32 and (devices.device is None or torch.device(devices.device).type == "cpu")
+            ):
+                weight = net.retain_tensor(weight)
             emb_dict = bundle_embeddings.get(emb_name, {})
             if vec_name.split('.')[0] == 'string_to_param':
                 _, k2 = vec_name.split('.', 1)
@@ -757,12 +764,12 @@ def load_network(name, network_on_disk):
         parts[network_part] = weight
 
     offsets = None
-    if aliases_by_layer and shared.opts.disable_mmap_load_safetensors and filename.lower().endswith(".safetensors"):
+    if aliases_by_layer and safetensors_source and not mmap_safetensors:
         from safetensors import safe_open
 
         with safe_open(filename, framework="pt", device="cpu", backend="pread") as adapter:
             offsets = {key: index for index, key in enumerate(adapter.offset_keys())}
-        if cache.file_revision(os.stat(filename)) != cache.file_revision(before):
+        if cache.file_revision(os.stat(filename)) != revision:
             raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensor order")
 
     legacy_target_count = 0
@@ -811,6 +818,10 @@ def load_network(name, network_on_disk):
         embedding.loaded = None
         embedding.shorthash = BundledTIHash(name)
         embeddings[emb_name] = embedding
+
+    # CPU-mapped tensors can change until the last factor or embedding is copied.
+    if cache.file_revision(os.stat(filename)) != revision:
+        raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
 
     if not net.modules and not embeddings:
         raise ValueError(f"LoRA {name}: no weights or bundled embeddings apply to the active model")

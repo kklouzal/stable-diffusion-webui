@@ -23,20 +23,20 @@ class NetworkModuleOFT(network.NetworkModule):
 
         # kohya-ss/New LyCORIS OFT/BOFT
         if "oft_blocks" in weights.w.keys():
-            self.oft_blocks = weights.w["oft_blocks"] # (num_blocks, block_size, block_size)
-            self.alpha = weights.w.get("alpha", None) # alpha is constraint
+            self.oft_blocks = net.retain_tensor(weights.w["oft_blocks"]) # (num_blocks, block_size, block_size)
+            self.alpha = net.retain_tensor(weights.w.get("alpha", None)) # alpha is constraint
             self.dim = self.oft_blocks.shape[0] # lora dim
         # Old LyCORIS OFT
         elif "oft_diag" in weights.w.keys():
             self.is_R = True
-            self.oft_blocks = weights.w["oft_diag"]
+            self.oft_blocks = net.retain_tensor(weights.w["oft_diag"])
             # self.alpha is unused
             self.dim = self.oft_blocks.shape[1] # (num_blocks, block_size, block_size)
 
         self.out_dim = self.shape[0]
         if self.oft_blocks.dim() == 4:
             self.is_boft = True
-        self.rescale = weights.w.get('rescale')
+        self.rescale = net.retain_tensor(weights.w.get('rescale'))
         if self.rescale is not None:
             self.rescale = self.rescale.reshape(-1, *[1] * (len(self.shape) - 1))
 

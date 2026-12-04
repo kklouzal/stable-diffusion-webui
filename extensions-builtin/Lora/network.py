@@ -121,12 +121,19 @@ class Network:  # LoraModule
         self.modules = {}
         self.bundle_embeddings = {}
         self.mtime = None
+        self.may_borrow_cpu_weights = False
 
         self.mentioned_name = None
         """the text that was used to add the network to prompt - can be either name or an alias"""
 
         self.unmatched_keys = ()
         """state dict keys of the file that name no layer of the model it was loaded for (networks.load_network)"""
+
+    def retain_tensor(self, tensor):
+        """Keep adapter state independent of a CPU Safetensors file mapping."""
+        if tensor is not None and self.may_borrow_cpu_weights and tensor.device.type == 'cpu':
+            return tensor.clone()
+        return tensor
 
 
 class ModuleType:
@@ -179,14 +186,14 @@ class NetworkModule:
             }
 
         self.dim = None
-        self.bias = weights.w.get("bias")
+        self.bias = net.retain_tensor(weights.w.get("bias"))
         self.alpha = weights.w["alpha"].item() if "alpha" in weights.w else None
         self.scale = weights.w["scale"].item() if "scale" in weights.w else None
         for name, value in (("alpha", self.alpha), ("scale", self.scale)):
             if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value)):
                 raise ValueError(f"LoRA layer {self.network_key} has a non-finite or non-real {name}")
 
-        self.dora_scale = weights.w.get("dora_scale", None)
+        self.dora_scale = net.retain_tensor(weights.w.get("dora_scale"))
         self.dora_norm_dims = len(self.shape) - 1
 
     def multiplier(self):

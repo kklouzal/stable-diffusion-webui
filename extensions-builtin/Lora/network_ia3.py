@@ -15,7 +15,7 @@ class NetworkModuleIa3(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.w = weights.w["weight"]
+        self.w = net.retain_tensor(weights.w["weight"])
         self.on_input = weights.w["on_input"].item()
 
     def calc_updown(self, orig_weight):

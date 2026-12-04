@@ -15,10 +15,10 @@ class NetworkModuleGLora(network.NetworkModule):
     def __init__(self,  net: network.Network, weights: network.NetworkWeights):
         super().__init__(net, weights)
 
-        self.w1a = weights.w["a1.weight"]
-        self.w1b = weights.w["b1.weight"]
-        self.w2a = weights.w["a2.weight"]
-        self.w2b = weights.w["b2.weight"]
+        self.w1a = net.retain_tensor(weights.w["a1.weight"])
+        self.w1b = net.retain_tensor(weights.w["b1.weight"])
+        self.w2a = net.retain_tensor(weights.w["a2.weight"])
+        self.w2b = net.retain_tensor(weights.w["b2.weight"])
 
         # Old LyCORIS layout: a1 [r, in], a2 [in, r], b1 [r, in], b2 [out, r]; dW = b2 b1 + W a2 a1.
         # Current layout (LyCORIS 2024-05+): a1 [in, r], a2 [r, in], b1 [out, r], b2 [r, in*k*k]; dW = W a1 a2 + b1 b2.
