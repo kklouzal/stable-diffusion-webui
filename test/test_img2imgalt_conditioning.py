@@ -27,18 +27,23 @@ def img2imgalt(monkeypatch):
     return script
 
 
-class StubModel:
+class StubModel(torch.nn.Module):
     parameterization = "eps"
 
     def __init__(self, sdxl):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.diffusion_model = torch.nn.Identity()
+        self.eval()
         self.sdxl = sdxl
+        self.condition_offset = 0
         self.alphas_cumprod = torch.linspace(0.9991, 0.0047, 1000)
         self.conds = []
         self.prompts = []
 
     def get_learned_conditioning(self, prompts):
         self.prompts.append(prompts)
-        rows = torch.stack([torch.full((77, 8), float(len(text) + 1)) for text in prompts])
+        rows = torch.stack([torch.full((77, 8), float(len(text) + 1 + self.condition_offset)) for text in prompts])
         if self.sdxl:
             return {"crossattn": rows, "vector": rows[:, 0, :6] * 2}
         return rows
@@ -51,7 +56,10 @@ class StubModel:
 
 def processing_p(model, batch_size=2):
     latent = torch.randn(batch_size, 4, 8, 8, generator=torch.Generator().manual_seed(0))
-    return SimpleNamespace(init_latent=latent, image_conditioning=torch.zeros(batch_size, 5, 1, 1), sd_model=model, batch_size=batch_size, width=832, height=1216)
+    return SimpleNamespace(
+        init_latent=latent, image_conditioning=torch.zeros(batch_size, 5, 1, 1), sd_model=model,
+        batch_size=batch_size, width=832, height=1216,
+    )
 
 
 @pytest.mark.parametrize("finder", ["find_noise_for_image", "find_noise_for_image_sigma_adjustment"])
@@ -106,3 +114,85 @@ def test_decode_prompts_are_encoded_with_the_image_size_and_negative_flag(monkey
     assert list(negative) == [""] and negative.is_negative_prompt
     assert (positive.width, positive.height) == (negative.width, negative.height) == (832, 1216)
     assert len(model.conds) == 3 and all("vector" in sent for sent in model.conds)
+
+
+def test_img2imgalt_reuses_noise_inversion_only_within_a_request_for_exact_inputs(monkeypatch, img2imgalt):
+    model = StubModel(sdxl=True)
+    monkeypatch.setattr(shared, "sd_model", model, raising=False)
+    p = processing_p(model, batch_size=1)
+    p.extra_generation_params, p.seed, p.subseed_strength, p.seed_resize_from_h, p.seed_resize_from_w = {}, 1, 0.0, 0, 0
+    p.sampler_name, p.steps = "Euler", 4
+    latent = torch.zeros_like(p.init_latent)
+    image = torch.empty_strided((1, 5, 1, 1), (5, 1, 6, 6)).zero_()
+    p.image_conditioning = image
+    inversions = []
+
+    def invert(p, *_args):
+        inversions.append(p.sd_model)
+        return torch.full_like(p.init_latent, float(len(inversions)))
+
+    sampler = SimpleNamespace(
+        model_wrap=SimpleNamespace(get_sigmas=lambda steps: torch.ones(steps + 1)),
+        sample_img2img=lambda p, x, noise, *args, **kwargs: noise,
+    )
+    monkeypatch.setattr(img2imgalt, "find_noise_for_image", invert)
+    monkeypatch.setattr(img2imgalt, "sd_samplers", SimpleNamespace(create_sampler=lambda name, model: sampler))
+    monkeypatch.setattr(img2imgalt, "processing", SimpleNamespace(create_random_tensors=lambda shape, **kwargs: torch.zeros((1, *shape))))
+    script = img2imgalt.Script()
+
+    def sample():
+        return p.sample(None, None, [1], [0], 0.0, ["prompt"]) + p.init_latent
+
+    def first_request(p):
+        p.init_latent = latent
+        torch.testing.assert_close(sample(), torch.full_like(latent, 1))
+        p.init_latent = latent.clone()
+        torch.testing.assert_close(sample(), torch.full_like(latent, 1))
+        # The old integer key truncates both elements to the same value.
+        p.init_latent[0, 0, 0, 0] = 0.02
+        torch.testing.assert_close(sample(), torch.full_like(latent, 2))
+        image[0, 0, 0, 0] = 1
+        torch.testing.assert_close(sample(), torch.full_like(latent, 3))
+        model.alphas_cumprod[1] = 0.9
+        torch.testing.assert_close(sample(), torch.full_like(latent, 4))
+        model.condition_offset = 1
+        torch.testing.assert_close(sample(), torch.full_like(latent, 5))
+        torch.testing.assert_close(sample(), torch.full_like(latent, 5))
+
+        replacement = StubModel(sdxl=True)
+        replacement.alphas_cumprod = model.alphas_cumprod.clone()
+        p.sd_model = replacement
+        shared.sd_model = replacement
+        torch.testing.assert_close(sample(), torch.full_like(latent, 6))
+
+        handle = replacement.model.diffusion_model.register_forward_pre_hook(lambda *_args: None)
+        try:
+            torch.testing.assert_close(sample(), torch.full_like(latent, 7))
+            torch.testing.assert_close(sample(), torch.full_like(latent, 8))
+        finally:
+            handle.remove()
+
+    def run(process_images):
+        monkeypatch.setattr(img2imgalt.processing, "process_images", process_images, raising=False)
+        script.run(p, None, False, False, "prompt", "", False, 4, False, 1.0, 0.0, False)
+
+    run(first_request)
+    assert "sample" not in vars(p)
+    run(lambda p: torch.testing.assert_close(sample(), torch.full_like(latent, 9)))
+    assert len(inversions) == 9
+
+
+def test_img2imgalt_restores_original_sample_on_generation_failure(monkeypatch, img2imgalt):
+    p = processing_p(StubModel(sdxl=True), batch_size=1)
+    p.extra_generation_params = {}
+    previous_sample = object()
+    p.sample = previous_sample
+
+    def fail(p):
+        assert p.sample is not previous_sample
+        raise RuntimeError("generation failed")
+
+    monkeypatch.setattr(img2imgalt, "processing", SimpleNamespace(process_images=fail))
+    with pytest.raises(RuntimeError, match="generation failed"):
+        img2imgalt.Script().run(p, None, False, False, "prompt", "", False, 4, False, 1.0, 0.0, False)
+    assert p.sample is previous_sample

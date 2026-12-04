@@ -237,51 +237,6 @@ def test_upscale_cache_keys_on_pixels_and_scaler_instance_returns_copies_and_evi
     assert not fingerprints and not cache
 
 
-def test_img2imgalt_reuses_noise_inversion_only_within_a_request_for_the_same_latent():
-    import collections
-
-    import torch
-
-    inversions = []
-
-    def find_noise(p, cond, uncond, cfg_scale, steps):
-        inversions.append(p.init_latent)
-        return torch.zeros_like(p.init_latent)
-
-    def process_images(p):
-        for latent in p.latents:
-            p.init_latent = latent
-            p.sample(None, None, [1], [0], 0.0, ["prompt"])
-
-    sampler = types.SimpleNamespace(model_wrap=types.SimpleNamespace(get_sigmas=lambda steps: torch.ones(steps + 1)),
-                                    sample_img2img=lambda p, x, noise, *args, **kwargs: noise)
-    namespace = _definitions("scripts/img2imgalt.py", {
-        "namedtuple": collections.namedtuple, "torch": torch,
-        "prompt_parser": types.SimpleNamespace(SdConditioning=lambda prompts, **kwargs: prompts),
-        "shared": types.SimpleNamespace(state=types.SimpleNamespace(job_count=0)),
-        "processing": types.SimpleNamespace(process_images=process_images, create_random_tensors=lambda shape, **kwargs: torch.zeros(shape)),
-        "sd_samplers": types.SimpleNamespace(create_sampler=lambda name, model: sampler),
-        "find_noise_for_image": find_noise, "find_noise_for_image_sigma_adjustment": find_noise,
-    }, "Cached", methods={"Script": {"__init__", "run"}})
-    script = namespace["Script"]()
-
-    def request(*latents):
-        p = types.SimpleNamespace(
-            latents=latents, init_latent=None, batch_size=1, width=64, height=64, sampler_name="Euler", steps=4, seed=1, subseed_strength=0.0,
-            seed_resize_from_h=0, seed_resize_from_w=0, image_conditioning=None, extra_generation_params={},
-            sd_model=types.SimpleNamespace(get_learned_conditioning=lambda prompts: prompts),
-        )
-        script.run(p, None, False, False, "prompt", "", False, 4, False, 1.0, 0.0, False)
-
-    latent = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2) / 8
-    nudged = latent.clone()
-    nudged[0, 0, 0, 0] += 0.5  # the former approximate comparison (summed x10 int64 difference < 100) took this for a hit
-    request(latent, latent, nudged)
-    assert [x is nudged for x in inversions] == [False, True]
-    request(latent)  # a new request inverts again: nothing is retained on the script
-    assert len(inversions) == 3
-
-
 def test_hypertile_geometry_caches_are_bounded():
     hypertile = load_source("hypertile_cache_bounds", "extensions-builtin/hypertile/hypertile.py")
     for function in (hypertile.get_divisors, hypertile.find_hw_candidates):

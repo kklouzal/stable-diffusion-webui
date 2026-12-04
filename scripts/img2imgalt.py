@@ -5,7 +5,7 @@ from tqdm import trange
 import modules.scripts as scripts
 from modules import headless_ui as gr
 
-from modules import processing, prompt_parser, shared, sd_samplers, sd_samplers_cfg_denoiser, sd_samplers_common
+from modules import devices, openclaw_cache_epochs, openclaw_cuda_graphs, processing, prompt_parser, shared, sd_samplers, sd_samplers_cfg_denoiser, sd_samplers_common, sd_unet
 
 import torch
 import k_diffusion as K
@@ -65,7 +65,54 @@ def find_noise_for_image(p, cond, uncond, cfg_scale, steps):
     return x / x.std()
 
 
-Cached = namedtuple("Cached", ["noise", "cfg_scale", "steps", "latent", "original_prompt", "original_negative_prompt", "sigma_adjustment"])
+Cached = namedtuple("Cached", ["owners", "key", "input_bytes", "noise"])
+
+
+def inversion_cache_inputs(p, model, cond, uncond):
+    """Snapshot the inversion dependencies for ordinary deterministic model forwards."""
+    wrapper = getattr(model, "model", None)
+    unet = getattr(wrapper, "diffusion_model", None)
+    if (
+        not isinstance(model, torch.nn.Module) or not isinstance(wrapper, torch.nn.Module) or unet is None or model.training
+        or getattr(model, "lowvram", False) or shared.loaded_hypernetworks or sd_unet.current_unet is not None
+        or getattr(wrapper, "__webui_hypertile_enabled", False)
+        or getattr(model, "applied_token_merged_ratio", 0)
+        or torch.overrides._is_torch_function_mode_enabled() or torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+        or openclaw_cuda_graphs.instance_overrides(model, "apply_model")
+        or openclaw_cuda_graphs.instance_overrides(model, "get_learned_conditioning")
+        or torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks
+        or any(module.training or module._forward_hooks or module._forward_pre_hooks
+               or openclaw_cuda_graphs.instance_overrides(module, "forward") for module in wrapper.modules())
+    ):
+        # An inversion performs the model call itself. Do not skip request Python or its random draws.
+        return None
+
+    cond_fields = tuple(cond) if isinstance(cond, dict) else None
+    uncond_fields = tuple(uncond) if isinstance(uncond, dict) else None
+    inputs = (
+        p.init_latent, p.image_conditioning, getattr(model, "alphas_cumprod", None),
+        *(cond.values() if cond_fields is not None else (cond,)),
+        *(uncond.values() if uncond_fields is not None else (uncond,)),
+    )
+    if any(type(t) is not torch.Tensor or t.layout != torch.strided or t.ndim == 0 or t.is_neg() or t.is_conj() for t in inputs):
+        return None
+
+    key = (
+        cond_fields, uncond_fields,
+        tuple((t.shape, t.stride(), t.dtype, t.device) for t in inputs),
+        model.parameterization,
+        type(unet).forward,
+        devices.dtype, devices.dtype_inference, devices.unet_needs_upcast, devices.force_fp16, devices.fp8,
+        openclaw_cuda_graphs._attention_key(),
+        openclaw_cuda_graphs._runtime_branch_key(),
+        openclaw_cache_epochs.epoch_subset(("checkpoint_object_epoch", "model_movement_epoch", "lora_applied_epoch",
+                                            "forward_hook_epoch", "precision_epoch", "attention_epoch", "compile_epoch")),
+    )
+    # Contiguity ignores strides of singleton dimensions, but dtype views do not.
+    packed = tuple(t.detach().reshape(-1) for t in inputs)
+    if any(t.stride(0) != 1 for t in packed):
+        return None
+    return (model, wrapper, unet), key, tuple(t.view(torch.uint8) for t in packed)
 
 
 # Based on changes suggested by briansemrau in https://github.com/AUTOMATIC1111/stable-diffusion-webui/issues/736
@@ -122,9 +169,6 @@ def find_noise_for_image_sigma_adjustment(p, cond, uncond, cfg_scale, steps):
 
 
 class Script(scripts.Script):
-    def __init__(self):
-        self.cache = None
-
     def title(self):
         return "img2img alternative test"
 
@@ -178,26 +222,31 @@ class Script(scripts.Script):
 
         def sample_extra(conditioning, unconditional_conditioning, seeds, subseeds, subseed_strength, prompts):
             nonlocal noise_cache
-            lat = (p.init_latent.detach() * 10).to(torch.int64)
-
-            same_params = noise_cache is not None and noise_cache.cfg_scale == cfg and noise_cache.steps == st \
-                                and noise_cache.original_prompt == original_prompt \
-                                and noise_cache.original_negative_prompt == original_negative_prompt \
-                                and noise_cache.sigma_adjustment == sigma_adjustment
-            same_everything = same_params and torch.equal(noise_cache.latent, lat)
-
-            if same_everything:
+            model = p.sd_model
+            # As processing builds them: SD-XL embeds the image size and zeroes an empty negative prompt.
+            positive = prompt_parser.SdConditioning([original_prompt] * p.batch_size, width=p.width, height=p.height)
+            negative = prompt_parser.SdConditioning([original_negative_prompt] * p.batch_size, width=p.width, height=p.height, is_negative_prompt=True)
+            # Text encoders can have their own hooks. Compare what they actually produce on this batch.
+            cond = model.get_learned_conditioning(positive)
+            uncond = model.get_learned_conditioning(negative)
+            cache_inputs = inversion_cache_inputs(p, model, cond, uncond)
+            if (
+                cache_inputs is not None and noise_cache is not None
+                and all(current is previous for current, previous in zip(cache_inputs[0], noise_cache.owners, strict=True))
+                and noise_cache.key == cache_inputs[1]
+                and all(torch.equal(current, previous) for current, previous in zip(cache_inputs[2], noise_cache.input_bytes, strict=True))
+            ):
                 rec_noise = noise_cache.noise
             else:
+                noise_cache = None
                 shared.state.job_count += 1
-                # As processing builds them: SD-XL embeds the image size, and zeroes an empty negative prompt.
-                cond = p.sd_model.get_learned_conditioning(prompt_parser.SdConditioning(p.batch_size * [original_prompt], width=p.width, height=p.height))
-                uncond = p.sd_model.get_learned_conditioning(prompt_parser.SdConditioning(p.batch_size * [original_negative_prompt], width=p.width, height=p.height, is_negative_prompt=True))
                 if sigma_adjustment:
                     rec_noise = find_noise_for_image_sigma_adjustment(p, cond, uncond, cfg, st)
                 else:
                     rec_noise = find_noise_for_image(p, cond, uncond, cfg, st)
-                noise_cache = Cached(rec_noise, cfg, st, lat.clone(), original_prompt, original_negative_prompt, sigma_adjustment)
+                if cache_inputs is not None:
+                    owners, key, input_bytes = cache_inputs
+                    noise_cache = Cached(owners, key, tuple(t.clone() for t in input_bytes), rec_noise)
 
             rand_noise = processing.create_random_tensors(p.init_latent.shape[1:], seeds=seeds, subseeds=subseeds, subseed_strength=p.subseed_strength, seed_resize_from_h=p.seed_resize_from_h, seed_resize_from_w=p.seed_resize_from_w, p=p)
 
@@ -213,8 +262,6 @@ class Script(scripts.Script):
 
             return sampler.sample_img2img(p, p.init_latent, noise_dt, conditioning, unconditional_conditioning, image_conditioning=p.image_conditioning)
 
-        p.sample = sample_extra
-
         p.extra_generation_params["Decode prompt"] = original_prompt
         p.extra_generation_params["Decode negative prompt"] = original_negative_prompt
         p.extra_generation_params["Decode CFG scale"] = cfg
@@ -222,6 +269,15 @@ class Script(scripts.Script):
         p.extra_generation_params["Randomness"] = randomness
         p.extra_generation_params["Sigma Adjustment"] = sigma_adjustment
 
-        processed = processing.process_images(p)
-
-        return processed
+        missing = object()
+        previous_sample = vars(p).get("sample", missing)
+        p.sample = sample_extra
+        try:
+            return processing.process_images(p)
+        finally:
+            noise_cache = None
+            if vars(p).get("sample") is sample_extra:
+                if previous_sample is missing:
+                    del p.sample
+                else:
+                    p.sample = previous_sample
