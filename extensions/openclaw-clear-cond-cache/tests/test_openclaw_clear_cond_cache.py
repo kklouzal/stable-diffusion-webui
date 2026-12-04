@@ -177,6 +177,28 @@ class BackendStatusReloadTests(unittest.TestCase):
                 with self.assertRaisesRegex(AttributeError, attr):
                     import_extension_module()
 
+    def test_quantization_status_wrapper_forwards_verified_source_identity(self):
+        sd_models = sys.modules["modules.sd_models"]
+        backend = types.SimpleNamespace(label="MXFP8")
+        model, timer = object(), object()
+        source_file_key = ("checkpoint.safetensors", (1, 2, 3, 4, 5))
+        source_parameters = {"model.diffusion_model.linear.weight"}
+        original = mock.Mock(return_value=True)
+        sd_models.apply_weight_quantization = original
+        extension = import_extension_module()
+
+        result = sd_models.apply_weight_quantization(
+            backend, model, timer, source_path=source_file_key[0],
+            source_file_key=source_file_key, source_parameters=source_parameters,
+        )
+
+        self.assertTrue(result)
+        original.assert_called_once_with(
+            backend, model, timer, source_path=source_file_key[0],
+            source_file_key=source_file_key, source_parameters=source_parameters,
+        )
+        self.assertFalse(extension._backend_status_payload()["active"])
+
 
 class _FakeApp:
     def __init__(self):

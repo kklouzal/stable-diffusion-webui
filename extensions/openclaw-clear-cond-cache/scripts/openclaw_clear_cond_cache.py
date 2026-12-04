@@ -214,10 +214,10 @@ def _install_backend_status_hooks() -> None:
             return wrapped
 
         def _wrap_weight_quantization(original):
-            def wrapped(backend, model, timer, source_path=None):
+            def wrapped(backend, model, timer, source_path=None, **source_identity):
                 token = _push_backend_activity("quantize_base", f"Preparing {backend.label} base weights", detail=os.path.basename(str(source_path)) if source_path else None)
                 try:
-                    return original(backend, model, timer, source_path=source_path)
+                    return original(backend, model, timer, source_path=source_path, **source_identity)
                 finally:
                     _pop_backend_activity(token)
             return wrapped
