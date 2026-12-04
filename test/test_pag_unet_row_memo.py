@@ -16,6 +16,7 @@ import contextlib
 import importlib
 import sys
 import types
+from copy import copy
 
 import pytest
 import torch
@@ -1086,8 +1087,137 @@ def test_controlnet_hires_pass_detection_compares_both_dimensions():
     with torch.inference_mode():
         out = harness.sample(lambda: harness.unet(x, timesteps=timesteps, context=context, y=y))
         expected = oracle_hooked_forward(harness, x, timesteps, context, y)
-    assert harness.unet_hook.is_in_high_res_fix is False
-    assert torch.equal(out, expected)
+        assert harness.unet_hook.is_in_high_res_fix is False
+        assert torch.equal(out, expected)
+
+        wide = torch.cat((x, x[:, :, :, :4]), dim=3)
+        out = harness.sample(lambda: harness.unet(wide, timesteps=timesteps, context=context, y=y))
+        expected = oracle_hooked_forward(harness, wide, timesteps, context, y, hint=param.hr_hint_cond)
+        assert harness.unet_hook.is_in_high_res_fix is True
+        assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("option,enabled", [("BOTH", (True, True)), ("LOW_RES_ONLY", (True, False)),
+                                            ("HIGH_RES_ONLY", (False, True))])
+def test_nonspatial_controlnet_hires_respects_pass_option_and_noise(option, enabled):
+    harness = Harness(mode="base")
+    harness.install_controlnet()
+    revision = harness.control_param
+    revision.control_model_type = harness.enums.ControlModelType.ReVision
+    revision.control_model = None
+    revision.hint_cond = torch.zeros(1, 1280)
+    revision.hr_option = getattr(harness.enums.HiResFixOption, option)
+    harness.process.prompt = "a regular prompt"
+
+    style = copy(revision)
+    style.control_model_type = harness.enums.ControlModelType.T2I_StyleAdapter
+    style.hint_cond = torch.zeros(1, 2, 16)
+    style_calls, revision_calls, contexts = [], [], []
+
+    def style_tokens(**kwargs):
+        style_calls.append(kwargs["hint"])
+        return torch.ones_like(style.hint_cond)
+
+    def revision_sample(hint, _timestep, noise):
+        revision_calls.append(noise)
+        return torch.full_like(hint, 2.0)
+
+    style.control_model = style_tokens
+    harness.unet_hook.control_params.append(style)
+    harness.unet_hook.revision_q_sampler.q_sample = revision_sample
+    harness.unet.label_emb.register_forward_pre_hook(lambda _module, args: (args[0][:, :12],))
+    harness.unet.input_blocks[0].register_forward_pre_hook(lambda _module, args: contexts.append(args[2]))
+    x, timesteps, context, _ = unet_inputs()
+
+    def sample_passes():
+        consumed_noise = 0
+        for phase, active in zip((False, True), enabled, strict=True):
+            harness.process.is_hr_pass = phase
+            vector = torch.ones(2, 1280)
+            harness.unet(x, timesteps=timesteps, context=context, y=vector)
+            assert harness.unet_hook.is_in_high_res_fix is phase
+            expected = torch.ones_like(vector)
+            if active:
+                expected[0] = 2 * revision.weight
+                expected[1] = 0
+                consumed_noise = 1  # One cached ReVision draw across all enabled passes.
+            torch.testing.assert_close(vector, expected)
+            assert len(revision_calls) == consumed_noise
+            expected_context = context[:, 1:]
+            if active:
+                tokens = torch.zeros_like(style.hint_cond).expand(2, -1, -1).clone()
+                tokens[0] = style.weight
+                expected_context = torch.cat((expected_context, tokens), dim=1)
+                assert style_calls[-1] is style.hint_cond
+            torch.testing.assert_close(contexts[-1], expected_context)
+
+    with torch.inference_mode():
+        harness.sample(sample_passes)
+    assert len(style_calls) == sum(enabled)
+
+
+def test_disabled_revision_ignore_prompt_keeps_active_revision_prompt_context():
+    harness = Harness(mode="base")
+    harness.install_controlnet()
+    revision = harness.control_param
+    revision.control_model_type = harness.enums.ControlModelType.ReVision
+    revision.control_model = None
+    revision.hint_cond = torch.ones(1, 1280)
+    revision.preprocessor = {"name": "revision_clipvision", "threshold_a": 0.5}
+    harness.process.prompt = "a regular prompt"
+    harness.process.is_hr_pass = True
+    harness.unet_hook.revision_q_sampler.q_sample = lambda hint, _timestep, _noise: hint
+
+    disabled = copy(revision)
+    disabled.preprocessor = {"name": "revision_ignore_prompt_clipvision", "threshold_a": 0.5}
+    disabled.hr_option = harness.enums.HiResFixOption.LOW_RES_ONLY
+    harness.unet_hook.control_params.append(disabled)
+    contexts = []
+    harness.unet.label_emb.register_forward_pre_hook(lambda _module, args: (args[0][:, :12],))
+    harness.unet.input_blocks[0].register_forward_pre_hook(lambda _module, args: contexts.append(args[2]))
+
+    x, timesteps, context, _ = unet_inputs()
+    with torch.inference_mode():
+        harness.sample(lambda: harness.unet(x, timesteps=timesteps, context=context, y=torch.ones(2, 1280)))
+    torch.testing.assert_close(contexts[-1], context[:, 1:])
+
+
+def test_revision_noise_follows_each_sample_seed_and_is_reused_across_its_passes():
+    harness = Harness(mode="base")
+    harness.install_controlnet()
+    revision = harness.control_param
+    revision.control_model_type = harness.enums.ControlModelType.ReVision
+    revision.control_model = None
+    revision.hint_cond = torch.zeros(1, 1280)
+    revision.weight = 1.0
+    harness.process.prompt = "a regular prompt"
+    harness.unet.label_emb.register_forward_pre_hook(lambda _module, args: (args[0][:, :12],))
+    x, timesteps, context, _ = unet_inputs()
+    draws = []
+
+    def revision_sample(_hint, _timestep, noise):
+        draws.append(noise.clone())
+        return noise
+
+    def sample_two_passes():
+        vectors = []
+        for phase in (False, True):
+            harness.process.is_hr_pass = phase
+            vector = torch.ones(2, 1280)
+            harness.unet(x, timesteps=timesteps, context=context, y=vector)
+            vectors.append(vector[0])
+        torch.testing.assert_close(vectors[0], vectors[1], rtol=0, atol=0)
+        return vectors[0]
+
+    harness.unet_hook.revision_q_sampler.q_sample = revision_sample
+    outputs = []
+    with torch.inference_mode():
+        for seeds in ([123, 7], [124, 7], [123, 999]):
+            harness.process.seeds = seeds
+            outputs.append(harness.sample(sample_two_passes))
+    assert len(draws) == len(outputs)
+    assert not torch.equal(outputs[0], outputs[1])
+    torch.testing.assert_close(outputs[0], outputs[2], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("count", [9, 10, 13])

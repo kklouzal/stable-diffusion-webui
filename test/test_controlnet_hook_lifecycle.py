@@ -414,6 +414,9 @@ def _hook_import_stubs():
         "scripts.controlnet_lllite": module("scripts.controlnet_lllite", clear_all_lllite=lambda: None),
         "modules": module("modules", package=True, sd_unet_row_memo=row_memo),
         "modules.sd_unet_row_memo": row_memo,
+        "modules.openclaw_cache_epochs": module("modules.openclaw_cache_epochs"),
+        "modules.openclaw_cuda_graphs": module("modules.openclaw_cuda_graphs"),
+        "modules.rng": module("modules.rng"),
         "modules.devices": module(
             "modules.devices",
             dtype_vae=torch.float32,

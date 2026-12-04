@@ -157,7 +157,6 @@ class ControlParams:
         self.used_hint_inpaint_hijack = None
         self.soft_injection = soft_injection
         self.cfg_injection = cfg_injection
-        self.vision_hint_count = None
 
     @property
     def hint_cond(self):
@@ -365,6 +364,7 @@ class UnetHook(nn.Module):
         # q_sample) in the running process.sample() call, created on first use; see noise_like.
         self.process = None
         self.noise_generator = None
+        self.revision_hints = None
 
     def noise_like(self, x):
         """Standard normal noise shaped like x for the reference/ReVision q_sample, from the core's generator
@@ -463,12 +463,16 @@ class UnetHook(nn.Module):
             # inside sample_hr_pass and marked by Script.before_hr.
             UnetHook.mark_hires_conds(process)
             previously_active, previous_generator = outer.sampling_active, outer.noise_generator
+            previous_revision_hints = outer.revision_hints
             outer.sampling_active = True
             outer.noise_generator = None
+            # A sample owns one batch seed, with both low-res and hires passes sharing its ReVision hints.
+            outer.revision_hints = None
             try:
                 return process.sample_before_CN_hack(*args, **kwargs)
             finally:
                 outer.sampling_active, outer.noise_generator = previously_active, previous_generator
+                outer.revision_hints = previous_revision_hints
 
         # Control models this hook already placed on the device (outside lowvram nothing moves them back
         # while the hook is active) and the timestep frequencies computed per device.
@@ -546,7 +550,8 @@ class UnetHook(nn.Module):
             else:
                 total_controlnet_embedding = [0.0] * 13
             require_inpaint_hijack = False
-            is_in_high_res_fix = False
+            is_hr_pass = bool(getattr(process, 'is_hr_pass', False))
+            is_in_high_res_fix = is_hr_pass
             batch_size = int(x.shape[0])
 
             # Handle cond-uncond marker
@@ -554,27 +559,6 @@ class UnetHook(nn.Module):
             # Stripping the mark token leaves a strided view; copy once instead of in every k/v projection.
             context = context.contiguous()
             outer.model.cond_mark = cond_mark
-
-            # Revision
-            if is_sdxl:
-                revision_y1280 = 0
-
-                for param in outer.control_params:
-                    if param.guidance_stopped:
-                        continue
-                    if param.control_model_type == ControlModelType.ReVision:
-                        if param.vision_hint_count is None:
-                            k = torch.Tensor([int(param.preprocessor['threshold_a'] * 1000)]).to(param.hint_cond).long().clip(0, 999)
-                            param.vision_hint_count = outer.revision_q_sampler.q_sample(param.hint_cond, k, outer.noise_like(param.hint_cond))
-                        revision_emb = param.vision_hint_count
-                        if isinstance(revision_emb, torch.Tensor):
-                            revision_y1280 += revision_emb * param.weight
-
-                if isinstance(revision_y1280, torch.Tensor):
-                    y[:, :1280] = revision_y1280 * cond_mark[:, :, 0, 0]
-                    if any('ignore_prompt' in param.preprocessor['name'] for param in outer.control_params) \
-                            or (getattr(process, 'prompt', '') == '' and getattr(process, 'negative_prompt', '') == ''):
-                        context = torch.zeros_like(context)
 
             # High-res fix
             for param in outer.control_params:
@@ -592,27 +576,44 @@ class UnetHook(nn.Module):
                     h, w = h * 8, w * 8
                     lr_distance = abs(h - h_lr) + abs(w - w_lr)
                     hr_distance = abs(h - h_hr) + abs(w - w_hr)
-                    if lr_distance == hr_distance:
-                        # Same-size hints (hires fix at scale 1, or a resize that keeps the size): the latent
-                        # cannot tell the passes apart, A1111's pass flag can.
-                        lr_distance, hr_distance = (1, 0) if getattr(process, 'is_hr_pass', False) else (0, 1)
-                    if lr_distance < hr_distance:
-                        is_in_high_res_fix = False
-                        if param.used_hint_cond is not param.hint_cond:
-                            param.used_hint_cond = param.hint_cond
-                            param.used_hint_cond_latent = None
-                            param.used_hint_inpaint_hijack = None
-                    else:
-                        is_in_high_res_fix = True
-                        if param.used_hint_cond is not param.hr_hint_cond:
-                            param.used_hint_cond = param.hr_hint_cond
-                            param.used_hint_cond_latent = None
-                            param.used_hint_inpaint_hijack = None
+                    # Third-party passes can still pick the closest hint by size. An explicit hires pass
+                    # also sets the phase for nonspatial controls, including calls on small tiles.
+                    use_hr_hint = hr_distance < lr_distance or (hr_distance == lr_distance and is_hr_pass)
+                    is_in_high_res_fix = is_hr_pass or use_hr_hint
+                    hint = param.hr_hint_cond if use_hr_hint else param.hint_cond
+                    if param.used_hint_cond is not hint:
+                        param.used_hint_cond = hint
+                        param.used_hint_cond_latent = None
+                        param.used_hint_inpaint_hijack = None
 
             self.is_in_high_res_fix = is_in_high_res_fix
             outer.is_in_high_res_fix = is_in_high_res_fix
             if memo_slot is not None and not memo_slot.replay and not rows_are_independent(is_in_high_res_fix):
                 memo_slot.rec.row_subset_ok = False
+
+            # ReVision uses the same pass restrictions as the spatial units.
+            if is_sdxl:
+                revision_y1280 = 0
+                ignore_prompt = False
+                for param in outer.control_params:
+                    if (param.control_model_type != ControlModelType.ReVision or param.guidance_stopped
+                            or param.disabled_by_hr_option(is_in_high_res_fix)):
+                        continue
+                    if outer.revision_hints is None:
+                        outer.revision_hints = {}
+                    revision_emb = outer.revision_hints.get(param)
+                    if revision_emb is None:
+                        k = torch.Tensor([int(param.preprocessor['threshold_a'] * 1000)]).to(param.hint_cond).long().clip(0, 999)
+                        revision_emb = outer.revision_q_sampler.q_sample(param.hint_cond, k, outer.noise_like(param.hint_cond))
+                        outer.revision_hints[param] = revision_emb
+                    if isinstance(revision_emb, torch.Tensor):
+                        revision_y1280 += revision_emb * param.weight
+                        ignore_prompt = ignore_prompt or 'ignore_prompt' in param.preprocessor['name']
+
+                if isinstance(revision_y1280, torch.Tensor):
+                    y[:, :1280] = revision_y1280 * cond_mark[:, :, 0, 0]
+                    if ignore_prompt or (getattr(process, 'prompt', '') == '' and getattr(process, 'negative_prompt', '') == ''):
+                        context = torch.zeros_like(context)
 
             # Convert control image to latent (kept at the hint's rows; expanded per call where needed)
             for param in outer.control_params:
