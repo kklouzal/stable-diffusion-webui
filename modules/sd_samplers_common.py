@@ -379,13 +379,6 @@ class Sampler:
 
         try:
             return func()
-        except RecursionError:
-            print(
-                'Encountered RecursionError during sampling, returning last latent. '
-                'rho >5 with a polyexponential scheduler may cause this error. '
-                'You should try to use a smaller rho value instead.'
-            )
-            return self.last_latent
         except InterruptedException:
             return self.last_latent
 

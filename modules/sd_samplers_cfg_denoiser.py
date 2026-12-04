@@ -142,8 +142,13 @@ class CFGDenoiser(torch.nn.Module):
         return openclaw_cuda_graphs.run(self.inner_model, x, sigma, cond, denoiser=self)
 
     def _empty_prompt_padding(self, model, baseline):
+        from modules import sd_models
+
+        policy = sd_models.empty_prompt_clip_policy(model)
+        baseline_matches = policy == getattr(model, "cond_stage_model_empty_prompt_clip_policy", ())
         networks = sys.modules.get("networks")
-        if not getattr(networks, "loaded_networks", ()):
+        active_loras = getattr(networks, "loaded_networks", ())
+        if baseline_matches and not active_loras:
             return baseline
 
         # A sampler pass owns at most one encoded padding chunk. An extension can publish another LoRA set
@@ -153,13 +158,14 @@ class CFGDenoiser(torch.nn.Module):
                 "lora_applied_epoch", "conditioner_epoch", "textual_inversion_epoch", "tokenizer_epoch",
                 "conditioning_hook_epoch", "precision_epoch", "device_epoch",
             ))
+            key = (policy, epochs)
             cached = self._empty_prompt_padding_cache
-            if cached is not None and cached[0] is baseline and cached[1] == epochs:
+            if cached is not None and cached[0] is baseline and cached[1] == key:
                 return cached[2]
 
             padding = baseline
-            if networks.current_text_encoder_state_identity()[0]:
-                from modules import devices, sd_hijack, sd_models
+            if not baseline_matches or (active_loras and networks.current_text_encoder_state_identity()[0]):
+                from modules import devices, sd_hijack
                 hijack = sd_hijack.model_hijack
                 infotext = hijack.extra_generation_params
                 hijack.extra_generation_params = {}
@@ -170,7 +176,7 @@ class CFGDenoiser(torch.nn.Module):
                     hijack.extra_generation_params = infotext
                 if padding.shape != baseline.shape:
                     raise RuntimeError(f"Active empty-prompt padding shape {tuple(padding.shape)} does not match {tuple(baseline.shape)}")
-            self._empty_prompt_padding_cache = (baseline, epochs, padding)
+            self._empty_prompt_padding_cache = (baseline, key, padding)
             return padding
 
     def pad_cond_uncond(self, cond, uncond):

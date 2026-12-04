@@ -111,3 +111,21 @@ def test_every_sampler_taking_s_noise_gets_it(monkeypatch, make_sampler, label):
 def test_euler_a_dpm_adaptive_and_restart_are_mapped():
     for name in ("sample_euler_ancestral", "sample_dpm_adaptive", "restart_sampler"):
         assert sd_samplers_kdiffusion.sampler_extra_params[name] == ["s_noise"]
+
+
+
+@pytest.mark.parametrize("error", [RecursionError, sd_samplers_common.InterruptedException])
+def test_sampler_exposes_failure_and_only_returns_partial_latent_on_interruption(make_sampler, monkeypatch, error):
+    partial = object()
+    sampler = make_sampler("Euler")
+    sampler.last_latent = partial
+    monkeypatch.setattr(sd_samplers_common, "state", SimpleNamespace())
+
+    def stop():
+        raise error("stopped")
+
+    if error is RecursionError:
+        with pytest.raises(RecursionError, match="stopped"):
+            sampler.launch_sampling(3, stop)
+    else:
+        assert sampler.launch_sampling(3, stop) is partial

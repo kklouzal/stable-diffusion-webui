@@ -1040,11 +1040,19 @@ class SdModelData:
 model_data = SdModelData()
 
 
-def get_empty_cond(sd_model):
+def empty_prompt_clip_policy(sd_model):
+    if getattr(sd_model, "is_sdxl", False) and opts.sdxl_clip_l_skip is not True:
+        return None
+    return opts.CLIP_stop_at_last_layers
 
+
+def get_empty_cond(sd_model):
     p = processing.StableDiffusionProcessingTxt2Img(disable_extra_networks=True)
     extra_networks.activate(p, {})
-    return encode_empty_prompt_crossattn(sd_model)
+    policy = empty_prompt_clip_policy(sd_model)
+    padding = encode_empty_prompt_crossattn(sd_model)
+    sd_model.cond_stage_model_empty_prompt_clip_policy = policy
+    return padding
 
 
 def encode_empty_prompt_crossattn(sd_model):

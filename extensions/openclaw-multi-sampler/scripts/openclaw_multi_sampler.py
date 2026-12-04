@@ -587,9 +587,6 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
                 self.last_latent = x
             self._save_snapshot(p, x, step=steps, final=True)
             return x
-        except RecursionError:
-            logger.exception("Encountered RecursionError during multi-sampler sampling; returning last latent")
-            return self.last_latent
         except sd_samplers_common.InterruptedException:
             return self.last_latent
 

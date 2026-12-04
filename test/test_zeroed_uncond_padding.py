@@ -66,7 +66,9 @@ def test_rows_keep_the_mark_through_schedules_and_batch_reconstruction():
 def denoiser(monkeypatch):
     empty = torch.full((1, TOKENS, CHANNELS), 0.5)
     model_data = sd_models.SdModelData()
-    model_data.sd_model, model_data.was_loaded_at_least_once = SimpleNamespace(cond_stage_model_empty_prompt=empty), True
+    model = SimpleNamespace(cond_stage_model_empty_prompt=empty)
+    model.cond_stage_model_empty_prompt_clip_policy = sd_models.empty_prompt_clip_policy(model)
+    model_data.sd_model, model_data.was_loaded_at_least_once = model, True
     monkeypatch.setattr(sd_models, "model_data", model_data)
     return sd_samplers_cfg_denoiser.CFGDenoiser(SimpleNamespace()), empty
 
@@ -140,6 +142,61 @@ def test_padding_uses_the_active_text_lora_and_refreshes_after_publication(denoi
     assert encoded == [2, 3, 3]
     assert shared.sd_model.cond_stage_model_empty_prompt is baseline
     assert sd_hijack.model_hijack.extra_generation_params == {"Emphasis": "request"}
+
+
+@pytest.mark.parametrize("is_sdxl", [False, True])
+def test_checkpoint_padding_tracks_effective_clip_skip_with_no_lora(denoiser, monkeypatch, is_sdxl):
+    from modules import devices, extra_networks
+
+    denoiser, baseline = denoiser
+    model = shared.sd_model
+    model.is_sdxl = is_sdxl
+    encoded = []
+
+    def encode_empty(prompts):
+        assert prompts == [""]
+        policy = shared.opts.CLIP_stop_at_last_layers if not is_sdxl or shared.opts.sdxl_clip_l_skip else None
+        encoded.append(policy)
+        return {"crossattn": torch.full_like(baseline, policy if policy is not None else 7)}
+
+    monkeypatch.setattr(devices, "dtype", torch.float32)
+    monkeypatch.setattr(extra_networks, "activate", lambda _p, _data: None)
+    monkeypatch.delitem(sys.modules, "networks", raising=False)
+    monkeypatch.setattr(model, "get_learned_conditioning", encode_empty, raising=False)
+    monkeypatch.setitem(shared.opts.data, "CLIP_stop_at_last_layers", 1)
+    monkeypatch.setitem(shared.opts.data, "sdxl_clip_l_skip", False)
+
+    model.cond_stage_model_empty_prompt = sd_models.get_empty_cond(model)
+    encode_at_load = None if is_sdxl else 1
+    assert encoded == [encode_at_load]
+
+    uncond = torch.ones(1, TOKENS, CHANNELS)
+    cond = torch.ones(1, TOKENS * 2, CHANNELS)
+
+    def padding():
+        _, padded = denoiser.pad_cond_uncond(cond, uncond)
+        return padded[:, TOKENS:]
+
+    assert torch.equal(padding(), model.cond_stage_model_empty_prompt)
+    monkeypatch.setitem(shared.opts.data, "CLIP_stop_at_last_layers", 2)
+    if is_sdxl:
+        # Until SDXL CLIP-L skip is enabled, its layer choice ignores the skip count.
+        assert torch.equal(padding(), model.cond_stage_model_empty_prompt)
+        assert encoded == [encode_at_load]
+        monkeypatch.setitem(shared.opts.data, "sdxl_clip_l_skip", True)
+
+    for _ in range(2):
+        assert torch.equal(padding(), torch.full_like(baseline, 2))
+    assert encoded == [encode_at_load, 2]
+
+    monkeypatch.setitem(shared.opts.data, "CLIP_stop_at_last_layers", 3)
+    assert torch.equal(padding(), torch.full_like(baseline, 3))
+    assert encoded == [encode_at_load, 2, 3]
+
+    monkeypatch.setitem(shared.opts.data, "CLIP_stop_at_last_layers", 1)
+    monkeypatch.setitem(shared.opts.data, "sdxl_clip_l_skip", False)
+    assert torch.equal(padding(), model.cond_stage_model_empty_prompt)
+    assert encoded == [encode_at_load, 2, 3]
 
 
 def test_unet_only_lora_keeps_checkpoint_padding(denoiser, monkeypatch):

@@ -398,6 +398,28 @@ def test_terminal_one_step_dpmpp_2m_sde_stage_runs_the_sampler_function(multi, m
     assert p.extra_generation_params["Sampler chain"] == "Euler@0-1 -> DPM++ 2M SDE@1-2"
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_multi_sampler_exposes_failure_and_preserves_interrupt_results(multi, monkeypatch, interrupted):
+    partial = object()
+    error = multi.sd_samplers_common.InterruptedException if interrupted else RecursionError
+
+    def stop(_model, _x, **_kwargs):
+        raise error("sampling stopped")
+
+    monkeypatch.setattr(multi.k_diffusion.sampling, "sample_euler", stop)
+    sampler = multi.MultiKDiffusionSampler(None, {"name": "Multi: test", "samplers": ["Euler", "Heun"], "switch_ats": [1]})
+    p = types.SimpleNamespace(cfg_scale=7.0, extra_generation_params={})
+
+    def sample():
+        return sampler._run_chain(p, partial, "cond", "uncond", sigmas=torch.tensor([2.0, 1.0, 0.0]), steps=2)
+
+    if interrupted:
+        assert sample() is partial
+    else:
+        with pytest.raises(RecursionError, match="sampling stopped"):
+            sample()
+
+
 def _float_images_to_uint8():
     """modules.sd_samplers_common.float_images_to_uint8, compiled alone (the harness stubs that module)."""
     return _core_source(("float_images_to_uint8",), {"torch": torch})["float_images_to_uint8"]
