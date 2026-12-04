@@ -9,7 +9,6 @@ from modules import (
     errors,
     face_restoration,
     face_restoration_utils,
-    modelloader,
     shared,
 )
 
@@ -27,15 +26,7 @@ class FaceRestorerCodeFormer(face_restoration_utils.CommonFaceRestoration):
         return "CodeFormer"
 
     def load_net(self) -> torch.Module:
-        for model_path in modelloader.load_models(
-            model_path=self.model_path,
-            model_url=model_url,
-            command_path=self.model_path,
-            download_name=model_download_name,
-            ext_filter=['.pth'],
-        ):
-            return self.load_spandrel_net(model_path, "CodeFormer")
-        raise ValueError("No codeformer model found")
+        return self.load_restoration_net(model_url, model_download_name, allow_unnamed=True)
 
     def get_device(self):
         return devices.device_codeformer

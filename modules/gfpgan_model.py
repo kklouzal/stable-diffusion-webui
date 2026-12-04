@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 
@@ -10,7 +9,6 @@ from modules import (
     errors,
     face_restoration,
     face_restoration_utils,
-    modelloader,
     shared,
 )
 
@@ -28,16 +26,7 @@ class FaceRestorerGFPGAN(face_restoration_utils.CommonFaceRestoration):
         return devices.device_gfpgan
 
     def load_net(self) -> torch.Module:
-        for model_path in modelloader.load_models(
-            model_path=self.model_path,
-            model_url=model_url,
-            command_path=self.model_path,
-            download_name=model_download_name,
-            ext_filter=['.pth'],
-        ):
-            if 'GFPGAN' in os.path.basename(model_path):
-                return self.load_spandrel_net(model_path, "GFPGAN")
-        raise ValueError("No GFPGAN model found")
+        return self.load_restoration_net(model_url, model_download_name)
 
     def restore(self, np_image):
         def restore_face(cropped_face_t):

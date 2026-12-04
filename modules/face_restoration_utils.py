@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Checkpoints owned by FaceRestoreHelper for the fixed RetinaFace/ParseNet options below.
+_FACE_HELPER_CHECKPOINTS = ("detection_Resnet50_Final.pth", "parsing_parsenet.pth")
+
 
 def bgr_image_to_rgb_tensor(img: np.ndarray) -> torch.Tensor:
     """Convert a BGR NumPy image in [0..1] range to a PyTorch RGB float32 tensor."""
@@ -131,7 +134,7 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
         # Pass the same directory through facexlib's model_rootpath API.
         root = self._helper_path or shared.cmd_opts.gfpgan_models_path
         device = self.get_device()
-        paths = [os.path.join(root, name) for name in ("detection_Resnet50_Final.pth", "parsing_parsenet.pth")]
+        paths = [os.path.join(root, name) for name in _FACE_HELPER_CHECKPOINTS]
         sources = tuple(map(cache.file_cache_key, paths))
         key = (device, sources)
         if self._face_helper is not None and self._face_helper_key == key:
@@ -155,6 +158,29 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
             logger.debug("Sending face helper to %s", device)
             self._face_helper.face_det.to(device)
             self._face_helper.face_parse.to(device)
+
+    def load_restoration_net(self, model_url, download_name, *, allow_unnamed=False):
+        from modules import modelloader
+
+        architecture = self.name()
+        family = architecture.casefold()
+        candidate = None
+        # The two restorers may share their directory with each other and the detector/parser.
+        for path in shared.walk_files(self.model_path, allowed_extensions=[".pth"]):
+            name = os.path.basename(path)
+            if name in _FACE_HELPER_CHECKPOINTS or not os.path.isfile(path):
+                continue
+            label = name.casefold()
+            if family in label:
+                candidate = path
+                break
+            # CodeFormer also supports custom filenames. Keep the first in discovery order
+            # unless a named CodeFormer checkpoint appears later.
+            if allow_unnamed and candidate is None and "gfpgan" not in label:
+                candidate = path
+        if candidate is None:
+            candidate = modelloader.load_file_from_url(model_url, model_dir=self.model_path, file_name=download_name)
+        return self.load_spandrel_net(candidate, architecture)
 
     def load_spandrel_net(self, path, architecture):
         from modules import modelloader
