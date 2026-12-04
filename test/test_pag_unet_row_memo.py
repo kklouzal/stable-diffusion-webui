@@ -1056,6 +1056,99 @@ def test_controlnet_eps_post_processing_is_float32_under_a_bf16_unet(preprocesso
         assert torch.equal(kept, plain_full)
 
 
+def _restrict_controlnet_stage(harness, restriction):
+    param = harness.control_param
+    step = 0
+    if restriction == "before_start":
+        param.start_guidance_percent = 0.25
+    elif restriction == "after_end":
+        param.stop_guidance_percent = 0.5
+        step = 3
+    elif restriction == "low_only_high_pass":
+        harness.process.is_hr_pass = True
+        param.hr_option = harness.enums.HiResFixOption.LOW_RES_ONLY
+    else:
+        assert restriction == "high_only_low_pass"
+        harness.process.is_hr_pass = False
+        param.hr_option = harness.enums.HiResFixOption.HIGH_RES_ONLY
+    harness.unet_hook.guidance_schedule_handler(types.SimpleNamespace(sampling_step=step, total_sampling_steps=4))
+
+
+@pytest.mark.parametrize("preprocessor", ["inpaint_only", "tile_colorfix", "tile_colorfix+sharp"])
+@pytest.mark.parametrize("restriction", ["before_start", "after_end", "low_only_high_pass", "high_only_low_pass"])
+def test_inactive_controlnet_leaves_denoiser_output_unchanged(preprocessor, restriction):
+    is_inpaint = preprocessor == "inpaint_only"
+    harness = Harness(mode="unet")
+    harness.install_controlnet(preprocessor=preprocessor, hint_channels=4 if is_inpaint else 3)
+    param = harness.control_param
+    if is_inpaint:
+        param.hint_cond[:, 3, :32] = 1.0
+        param.hint_cond[:, 3, 32:] = 0.0
+    else:
+        param.preprocessor["threshold_a"] = 2
+    param.hr_hint_cond = param.hint_cond.clone()
+    x, timesteps, context, y = unet_inputs()
+
+    def forward():
+        return harness.unet(x, timesteps=timesteps, context=context, y=y)
+
+    with torch.inference_mode():
+        expected = harness.openaimodel.UNetModel.forward(harness.unet, x, timesteps=timesteps, context=context[:, 1:], y=y)
+        _restrict_controlnet_stage(harness, restriction)
+        assert torch.equal(harness.sample(forward), expected)
+        assert harness.controlnet_calls == 0
+
+        param.guidance_stopped = False
+        param.hr_option = harness.enums.HiResFixOption.BOTH
+        assert not torch.equal(harness.sample(forward), expected)
+        _restrict_controlnet_stage(harness, restriction)
+        assert torch.equal(harness.sample(forward), expected)
+        assert harness.controlnet_calls == 1
+
+
+@pytest.mark.parametrize("restriction", ["before_start", "after_end", "low_only_high_pass", "high_only_low_pass"])
+def test_inactive_controlnet_leaves_native_inpaint_conditioning_unchanged(restriction):
+    harness = Harness(mode="unet")
+    harness.install_controlnet(preprocessor="inpaint", hint_channels=4)
+    param = harness.control_param
+    param.hint_cond[:, 3, :32] = 1.0
+    param.hint_cond[:, 3, 32:] = 0.0
+    param.hr_hint_cond = param.hint_cond.clone()
+
+    # Give the toy UNet the same nine-channel input contract as a native inpaint model.
+    prev = harness.unet.input_blocks[0][0]
+    replacement = torch.nn.Conv2d(9, prev.out_channels, prev.kernel_size, padding=prev.padding)
+    with torch.no_grad():
+        replacement.weight[:, :4] = prev.weight
+        replacement.weight[:, 4:] = 0.03
+        replacement.bias.copy_(prev.bias)
+    harness.unet.input_blocks[0][0] = replacement
+    inputs = []
+    replacement.register_forward_pre_hook(lambda _module, args: inputs.append(args[0].clone()))
+    x, timesteps, context, y = unet_inputs()
+    x = torch.cat((x, torch.zeros(x.shape[0], 5, *x.shape[2:])), dim=1)
+
+    def forward():
+        return harness.unet(x, timesteps=timesteps, context=context, y=y)
+
+    with torch.inference_mode():
+        expected = harness.openaimodel.UNetModel.forward(harness.unet, x, timesteps=timesteps, context=context[:, 1:], y=y)
+        _restrict_controlnet_stage(harness, restriction)
+        assert torch.equal(harness.sample(forward), expected)
+        assert torch.equal(inputs[-1], x)
+        assert harness.controlnet_calls == 0
+
+        param.guidance_stopped = False
+        param.hr_option = harness.enums.HiResFixOption.BOTH
+        harness.sample(forward)
+        assert torch.equal(inputs[-1][:, :4], x[:, :4])
+        assert not torch.equal(inputs[-1][:, 4:], x[:, 4:])
+        _restrict_controlnet_stage(harness, restriction)
+        assert torch.equal(harness.sample(forward), expected)
+        assert torch.equal(inputs[-1], x)
+        assert harness.controlnet_calls == 1
+
+
 def test_controlnet_hires_pass_detection_with_same_size_hints_follows_a1111s_pass_flag():
     """Hires fix at scale 1 builds low-res and hires hints of the same size: the latent size cannot tell the
     passes apart, so every call used to count as the hires pass (hr_option, forced soft injection, ...)."""

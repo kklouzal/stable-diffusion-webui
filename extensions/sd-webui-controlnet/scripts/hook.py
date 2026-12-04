@@ -859,6 +859,8 @@ class UnetHook(nn.Module):
                     continue
                 if x.shape[1] != 9:
                     continue
+                if param.guidance_stopped or param.disabled_by_hr_option(is_in_high_res_fix):
+                    continue
                 if param.used_hint_inpaint_hijack is None:
                     mask_pixel = param.used_hint_cond[:, 3:4, :, :]
                     image_pixel = param.used_hint_cond[:, 0:3, :, :]
@@ -1073,9 +1075,11 @@ class UnetHook(nn.Module):
                     continue
                 if 'colorfix' not in param.preprocessor['name']:
                     continue
+                if param.guidance_stopped or param.disabled_by_hr_option(is_in_high_res_fix):
+                    continue
 
                 k = int(param.preprocessor['threshold_a'])
-                if is_in_high_res_fix and not param.disabled_by_hr_option(self.is_in_high_res_fix):
+                if is_in_high_res_fix:
                     k *= 2
 
                 # Inpaint hijack
@@ -1104,6 +1108,8 @@ class UnetHook(nn.Module):
                 if 'inpaint_only' not in param.preprocessor['name']:
                     continue
                 if param.used_hint_cond.shape[1] != 4:
+                    continue
+                if param.guidance_stopped or param.disabled_by_hr_option(is_in_high_res_fix):
                     continue
 
                 # Inpaint hijack
