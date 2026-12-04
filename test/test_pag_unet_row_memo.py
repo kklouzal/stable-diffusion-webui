@@ -1149,6 +1149,113 @@ def test_inactive_controlnet_leaves_native_inpaint_conditioning_unchanged(restri
         assert harness.controlnet_calls == 1
 
 
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_controlnet_hint_latents_after_another_unit_promotes_vae(monkeypatch, deterministic):
+    harness = Harness(mode="unet")
+    devices = harness.modules["modules.devices"]
+    devices.dtype_vae = torch.bfloat16
+    harness.install_controlnet(preprocessor="tile_colorfix")
+    first = harness.control_param
+    first.preprocessor["threshold_a"] = 2
+    second = copy(first)
+    second.hint_cond = first.hint_cond.clone()
+    harness.unet_hook.control_params.append(second)
+    monkeypatch.setattr(harness.hook, "_can_refresh_vae_hints", lambda _process: deterministic, raising=False)
+    calls = []
+    values = torch.linspace(-1.0, 1.0, 64).view(1, 1, 8, 8).expand(1, 4, 8, 8)
+
+    def encode(_process, hint, mask=None):
+        unit = "first" if hint is first.hint_cond else "second"
+        if unit == "second":
+            devices.dtype_vae = torch.float32
+        calls.append((unit, devices.dtype_vae))
+        return torch.zeros_like(values) if devices.dtype_vae == torch.bfloat16 else values
+
+    monkeypatch.setattr(harness.unet_hook, "call_vae_using_process", encode)
+    x, timesteps, context, y = unet_inputs()
+
+    def forward():
+        return harness.unet(x, timesteps=timesteps, context=context, y=y)
+
+    with torch.inference_mode():
+        original = harness.sample(forward)
+        expected_calls = [("first", torch.bfloat16), ("second", torch.float32)]
+        if deterministic:
+            expected_calls.append(("first", torch.float32))
+        assert calls == expected_calls
+        assert torch.equal(harness.sample(forward), original)
+        assert calls == expected_calls
+
+        first.hint_cond = first.hint_cond
+        second.hint_cond = second.hint_cond
+        repeated = harness.sample(forward)
+
+    assert torch.equal(original, repeated) is deterministic
+
+
+def test_controlnet_late_inpaint_promotion_refreshes_warm_mask_and_unmasked_hint(monkeypatch):
+    harness = Harness(mode="unet")
+    devices = harness.modules["modules.devices"]
+    devices.dtype_vae = torch.bfloat16
+    harness.install_controlnet(preprocessor="inpaint_only", hint_channels=4)
+    first = harness.control_param
+    second = copy(first)
+    second.preprocessor = {"name": "inpaint"}
+    second.hint_cond = first.hint_cond.clone()
+    harness.unet_hook.control_params.append(second)
+    monkeypatch.setattr(harness.hook, "_can_refresh_vae_hints", lambda _process: True, raising=False)
+
+    prev = harness.unet.input_blocks[0][0]
+    replacement = torch.nn.Conv2d(9, prev.out_channels, prev.kernel_size, padding=prev.padding)
+    with torch.no_grad():
+        replacement.weight[:, :4] = prev.weight
+        replacement.weight[:, 4:] = 0.03
+        replacement.bias.copy_(prev.bias)
+    harness.unet.input_blocks[0][0] = replacement
+    inputs = []
+    replacement.register_forward_pre_hook(lambda _module, args: inputs.append(args[0].clone()))
+    x, timesteps, context, y = unet_inputs()
+    x = torch.cat((x, torch.zeros(x.shape[0], 5, *x.shape[2:])), dim=1)
+
+    allow_promotion = False
+    calls = []
+    values = torch.linspace(-1.0, 1.0, 64).view(1, 1, 8, 8).expand(1, 4, 8, 8)
+
+    def encode(_process, hint, mask=None):
+        unit = "first" if hint.untyped_storage().data_ptr() == first.hint_cond.untyped_storage().data_ptr() else "second"
+        if allow_promotion and unit == "first" and mask is not None:
+            devices.dtype_vae = torch.float32
+        calls.append((unit, mask is not None, devices.dtype_vae))
+        return torch.zeros_like(values) if devices.dtype_vae == torch.bfloat16 else values
+
+    monkeypatch.setattr(harness.unet_hook, "call_vae_using_process", encode)
+
+    def forward():
+        return harness.unet(x, timesteps=timesteps, context=context, y=y)
+
+    with torch.inference_mode():
+        harness.sample(forward)
+        warm_input = inputs[-1]
+        assert calls == [("first", False, torch.bfloat16), ("first", True, torch.bfloat16), ("second", True, torch.bfloat16)]
+        allow_promotion = True
+        first.hint_cond = first.hint_cond
+        calls.clear()
+        promoted = harness.sample(forward)
+        promoted_input = inputs[-1]
+        assert calls == [("first", False, torch.bfloat16), ("first", True, torch.float32),
+                         ("first", False, torch.float32), ("second", True, torch.float32)]
+        assert not torch.equal(warm_input, promoted_input)
+        calls.clear()
+        assert torch.equal(harness.sample(forward), promoted)
+        assert calls == []
+
+        first.hint_cond = first.hint_cond
+        second.hint_cond = second.hint_cond
+        repeated = harness.sample(forward)
+        assert torch.equal(inputs[-1], promoted_input)
+        assert torch.equal(repeated, promoted)
+
+
 def test_controlnet_hires_pass_detection_with_same_size_hints_follows_a1111s_pass_flag():
     """Hires fix at scale 1 builds low-res and hires hints of the same size: the latent size cannot tell the
     passes apart, so every call used to count as the hires pass (hr_option, forced soft injection, ...)."""

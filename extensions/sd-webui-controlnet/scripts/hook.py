@@ -156,6 +156,8 @@ class ControlParams:
         self.used_hint_cond = None
         self.used_hint_cond_latent = None
         self.used_hint_inpaint_hijack = None
+        self.hint_latent_vae_dtype = None
+        self.inpaint_latent_vae_dtype = None
         self.soft_injection = soft_injection
         self.cfg_injection = cfg_injection
 
@@ -174,6 +176,8 @@ class ControlParams:
         self.used_hint_cond = None
         self.used_hint_cond_latent = None
         self.used_hint_inpaint_hijack = None
+        self.hint_latent_vae_dtype = None
+        self.inpaint_latent_vae_dtype = None
 
     def disabled_by_hr_option(self, is_in_high_res_fix: bool) -> bool:
         return self.hr_option.disabled_on_pass(is_in_high_res_fix)
@@ -338,6 +342,33 @@ def controlnet_vae_cache(p):
     return cached
 
 
+def _can_refresh_vae_hints(process):
+    """Only repeat the ordinary SDXL posterior mean encoder after precision changes."""
+    model = getattr(process, "sd_model", None)
+    vae = getattr(model, "first_stage_model", None)
+    if vae is None:
+        return False
+
+    from modules.sd_models_xl import DiagonalGaussianMode
+    from sgm.models.autoencoder import AutoencoderKL
+    from sgm.models.diffusion import DiffusionEngine
+
+    return (
+        type(model) is DiffusionEngine
+        and type(vae) is AutoencoderKL
+        and type(vae.regularization) is DiagonalGaussianMode
+        and not openclaw_cuda_graphs.instance_overrides(model, "encode_first_stage")
+        and not openclaw_cuda_graphs.instance_overrides(model, "get_first_stage_encoding")
+        and not torch.overrides._is_torch_function_mode_enabled()
+        and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and not any(module.training or module._forward_hooks or module._forward_pre_hooks
+                    or openclaw_cuda_graphs.instance_overrides(module, "forward") for module in vae.modules())
+        and controlnet_vae_cache(process) is not None
+    )
+
+
 class _RevisionHint(NamedTuple):
     hint_revision: int
     threshold: float
@@ -374,6 +405,7 @@ class UnetHook(nn.Module):
         self.process = None
         self.noise_generator = None
         self.revision_hints = None
+        self.hint_vae_dtype = devices.dtype_vae
 
     def noise_like(self, x):
         """Standard normal noise shaped like x for the reference/ReVision q_sample, from the core's generator
@@ -453,6 +485,49 @@ class UnetHook(nn.Module):
         except Exception as e:
             logger.error(e)
             raise ValueError('ControlNet failed to use VAE. Please try to add `--no-half-vae`, `--no-half` and remove `--precision full` in launch cmd.') from e
+
+    def prepare_inpaint_hint(self, process, param):
+        mask_pixel = param.used_hint_cond[:, 3:4, :, :]
+        image_pixel = param.used_hint_cond[:, 0:3, :, :]
+        mask_pixel = (mask_pixel > 0.5).to(mask_pixel.dtype)
+        masked_latent = self.call_vae_using_process(process, image_pixel, mask=mask_pixel)
+        mask_latent = torch.nn.functional.max_pool2d(mask_pixel, (8, 8))
+        param.used_hint_inpaint_hijack = torch.cat([mask_latent, masked_latent], dim=1)
+        param.inpaint_latent_vae_dtype = devices.dtype_vae
+
+    def refresh_vae_hint_precision(self, process, last_inpaint_param):
+        """Rebuild stale deterministic hints before the UNet consumes them."""
+        # The ordinary denoising step has no precision change and no additional encode work.
+        last_inpaint_dtype = getattr(last_inpaint_param, "inpaint_latent_vae_dtype", None)
+        if self.hint_vae_dtype == devices.dtype_vae and last_inpaint_dtype in (None, devices.dtype_vae):
+            return False
+
+        def stale_masked():
+            return (last_inpaint_param is not None and last_inpaint_param.inpaint_latent_vae_dtype is not None
+                    and last_inpaint_param.inpaint_latent_vae_dtype != devices.dtype_vae)
+
+        if not _can_refresh_vae_hints(process):
+            self.hint_vae_dtype = devices.dtype_vae
+            if stale_masked():
+                last_inpaint_param.inpaint_latent_vae_dtype = None
+            return False
+
+        updated_inpaint = False
+        # ControlNet only promotes to FP32. If an encode promotes while refreshing, revisit the earlier hints once.
+        for _ in range(2):
+            starting_dtype = devices.dtype_vae
+            for param in self.control_params:
+                if (param.used_hint_cond_latent is not None and param.hint_latent_vae_dtype is not None
+                        and param.hint_latent_vae_dtype != devices.dtype_vae):
+                    param.used_hint_cond_latent = self.call_vae_using_process(process, param.used_hint_cond)
+                    param.hint_latent_vae_dtype = devices.dtype_vae
+            if stale_masked():
+                self.prepare_inpaint_hint(process, last_inpaint_param)
+                updated_inpaint = True
+            if starting_dtype == devices.dtype_vae:
+                break
+        self.hint_vae_dtype = devices.dtype_vae
+        return updated_inpaint
 
     def guidance_schedule_handler(self, x):
         if not self.control_params:
@@ -657,6 +732,7 @@ class UnetHook(nn.Module):
                         and 'inpaint_only' not in param.preprocessor['name']:
                     continue
                 param.used_hint_cond_latent = outer.call_vae_using_process(process, param.used_hint_cond)
+                param.hint_latent_vae_dtype = devices.dtype_vae
 
             # vram
             for param in outer.control_params:
@@ -855,6 +931,7 @@ class UnetHook(nn.Module):
                         target[idx] = item if isinstance(target[idx], float) and target[idx] == 0.0 else item + target[idx]
 
             # Replace x_t to support inpaint models
+            last_inpaint_param = None
             for param in outer.control_params:
                 if not isinstance(param.used_hint_cond, torch.Tensor):
                     continue
@@ -865,16 +942,16 @@ class UnetHook(nn.Module):
                 if param.guidance_stopped or param.disabled_by_hr_option(is_in_high_res_fix):
                     continue
                 if param.used_hint_inpaint_hijack is None:
-                    mask_pixel = param.used_hint_cond[:, 3:4, :, :]
-                    image_pixel = param.used_hint_cond[:, 0:3, :, :]
-                    mask_pixel = (mask_pixel > 0.5).to(mask_pixel.dtype)
-                    masked_latent = outer.call_vae_using_process(process, image_pixel, mask=mask_pixel)
-                    mask_latent = torch.nn.functional.max_pool2d(mask_pixel, (8, 8))
-                    param.used_hint_inpaint_hijack = torch.cat([mask_latent, masked_latent], dim=1)
+                    outer.prepare_inpaint_hint(process, param)
                 param.used_hint_inpaint_hijack = param.used_hint_inpaint_hijack.to(
                     device=x.device, dtype=x.dtype
                 )
                 x = torch.cat([x[:, :4, :, :], batch_rows(param.used_hint_inpaint_hijack, x.shape[0])], dim=1)
+                last_inpaint_param = param
+
+            if outer.refresh_vae_hint_precision(process, last_inpaint_param):
+                last_inpaint_param.used_hint_inpaint_hijack = last_inpaint_param.used_hint_inpaint_hijack.to(x)
+                x = torch.cat([x[:, :4, :, :], batch_rows(last_inpaint_param.used_hint_inpaint_hijack, x.shape[0])], dim=1)
 
             # vram
             for param in outer.control_params:

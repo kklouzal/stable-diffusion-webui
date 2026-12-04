@@ -30,6 +30,33 @@ from scripts import controlnet_model_guess  # noqa: E402
 class TestControlVaeCache(unittest.TestCase):
     """Keys must distinguish input values and encoder state while preserving exact repeats."""
 
+    def test_hint_refresh_admits_only_unintercepted_sdxl_posterior_mode(self):
+        from modules.sd_models_xl import DiagonalGaussianMode
+        from scripts.hook import _can_refresh_vae_hints
+        from sgm.models.autoencoder import AutoencoderKL
+        from sgm.models.diffusion import DiffusionEngine
+        from sgm.modules.autoencoding.regularizers import DiagonalGaussianRegularizer
+
+        # Real inference classes without allocating checkpoint weights.
+        model = DiffusionEngine.__new__(DiffusionEngine)
+        torch.nn.Module.__init__(model)
+        vae = AutoencoderKL.__new__(AutoencoderKL)
+        torch.nn.Module.__init__(vae)
+        vae.encoder = torch.nn.Identity()
+        vae.regularization = DiagonalGaussianMode()
+        model.first_stage_model = vae
+        model.eval()
+        process = types.SimpleNamespace(sd_model=model)
+
+        self.assertTrue(_can_refresh_vae_hints(process))
+        handle = vae.encoder.register_forward_pre_hook(lambda *_args: None)
+        try:
+            self.assertFalse(_can_refresh_vae_hints(process))
+        finally:
+            handle.remove()
+        vae.regularization = DiagonalGaussianRegularizer(sample=True).eval()
+        self.assertFalse(_can_refresh_vae_hints(process))
+
     def test_exact_key_distinguishes_sub_bucket_values_layout_and_dtype(self):
         zeros = torch.zeros(1, 3, 4, 4, dtype=torch.bfloat16)
         near = zeros.clone()
