@@ -3,6 +3,8 @@ import collections
 import sys
 from dataclasses import dataclass
 
+import torch
+
 from modules import paths, shared, devices, script_callbacks, sd_models, extra_networks, lowvram, sd_hijack, hashes, openclaw_cuda_graphs, openclaw_lifecycle_epochs, cache
 
 import glob
@@ -19,6 +21,11 @@ loaded_vae_file = None
 checkpoint_info = None
 
 checkpoints_loaded = collections.OrderedDict()
+_VAE_INSTALL_INCOMPLETE = object()
+_TORCH_LOAD_STATE_DICT = torch.nn.Module.load_state_dict
+_TORCH_LOAD_FROM_STATE_DICT = torch.nn.Module._load_from_state_dict
+_TORCH_STATE_DICT = torch.nn.Module.state_dict
+_TORCH_SAVE_TO_STATE_DICT = torch.nn.Module._save_to_state_dict
 
 
 def get_loaded_vae_name():
@@ -30,7 +37,8 @@ def get_loaded_vae_name():
 
 def get_loaded_vae_hash():
     model = sd_models.model_data.sd_model
-    if loaded_vae_file is None or getattr(model, "loaded_vae_file", None) != loaded_vae_file:
+    if (loaded_vae_file is None or getattr(model, "loaded_vae_file", None) != loaded_vae_file
+            or getattr(model, "loaded_vae_file_key", None) is _VAE_INSTALL_INCOMPLETE):
         return None
     return getattr(model, "loaded_vae_hash", None)
 
@@ -207,6 +215,49 @@ def validate_vae_selection(vae_file, requires_external_vae, checkpoint_info):
         raise RuntimeError(f"Checkpoint {name!r} has no embedded VAE weights. Select an external VAE or provide a matching VAE sidecar.")
 
 
+def _validate_vae_weights(vae, state_dict):
+    """Reject structural mismatches before strict loading can write an earlier valid tensor."""
+    if not isinstance(vae, torch.nn.Module) or getattr(vae.load_state_dict, "__func__", None) is not _TORCH_LOAD_STATE_DICT:
+        return
+
+    # The built-in LoRA loaders only clear their local caches and call the captured original loader.
+    networks = sys.modules.get("networks")
+    originals = getattr(networks, "originals", None)
+    loaders = {_TORCH_LOAD_FROM_STATE_DICT}
+    for name in ("Linear", "Conv2d", "GroupNorm", "LayerNorm", "MultiheadAttention"):
+        if getattr(originals, f"{name}_load_state_dict", None) is _TORCH_LOAD_FROM_STATE_DICT:
+            loaders.add(getattr(networks, f"network_{name}_load_state_dict"))
+
+    for module in vae.modules():
+        if (getattr(module._load_from_state_dict, "__func__", None) not in loaders
+                or getattr(module.state_dict, "__func__", None) is not _TORCH_STATE_DICT
+                or getattr(module._save_to_state_dict, "__func__", None) is not _TORCH_SAVE_TO_STATE_DICT
+                or type(module).get_extra_state is not torch.nn.Module.get_extra_state
+                or type(module).set_extra_state is not torch.nn.Module.set_extra_state
+                or module._load_state_dict_pre_hooks or module._load_state_dict_post_hooks
+                or module._state_dict_pre_hooks or module._state_dict_hooks):
+            return  # Let the custom loader or hook interpret this state dict.
+
+    expected = vae.state_dict(keep_vars=True)
+    missing = sorted(expected.keys() - state_dict.keys())
+    unexpected = sorted(state_dict.keys() - expected.keys())
+    if missing or unexpected:
+        raise RuntimeError(f"VAE weights do not match the model: missing keys {missing[:8]}, unexpected keys {unexpected[:8]}")
+    for key, target in expected.items():
+        value = state_dict[key]
+        if not isinstance(target, torch.Tensor) or torch.nn.parameter.is_lazy(target):
+            continue
+        if not torch.overrides.is_tensor_like(value):
+            raise RuntimeError(f"VAE weight {key} is not a tensor: {type(value).__name__}")
+        if type(value) not in (torch.Tensor, torch.nn.Parameter):
+            continue
+        # PyTorch accepts a rank-1 input for an existing scalar parameter or buffer.
+        if target.ndim == 0 and value.ndim == 1 and value.numel() > 0:
+            continue
+        if value.shape != target.shape:
+            raise RuntimeError(f"VAE size mismatch for {key}: got {tuple(value.shape)}, expected {tuple(target.shape)}")
+
+
 def load_vae(model, vae_file=None, vae_source="from unknown source"):
     global vae_dict, base_vae, loaded_vae_file
 
@@ -236,6 +287,7 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
             vae_hash = digest[:10]
         if cache.file_cache_key(vae_file) != vae_cache_key:
             raise RuntimeError(f"VAE source changed while loading weights: {vae_file}")
+        _validate_vae_weights(model.first_stage_model, vae_dict_1)
         store_base_vae(model)
         _load_vae_dict(model, vae_dict_1)
         if cache_enabled and not cached:
@@ -258,14 +310,16 @@ def load_vae(model, vae_file=None, vae_source="from unknown source"):
     loaded_vae_file = vae_file
     model.base_vae = base_vae
     model.loaded_vae_file = loaded_vae_file
-    model.loaded_vae_file_key = vae_cache_key
     model.loaded_vae_hash = vae_hash
     openclaw_cuda_graphs.note_vae_loaded(model)
     openclaw_lifecycle_epochs.note_vae_commit(model, bytes_changed=vae_file is not None, object_changed=True, publish=False)
+    model.loaded_vae_file_key = vae_cache_key
 
 
 # don't call this from outside
 def _load_vae_dict(model, vae_dict_1):
+    # A loader can write some tensors and then fail. The next request must not trust the old file key.
+    model.loaded_vae_file_key = _VAE_INSTALL_INCOMPLETE
     model.first_stage_model.load_state_dict(vae_dict_1)
     model.first_stage_model.to(devices.dtype_vae)
 
@@ -279,8 +333,22 @@ unspecified = object()
 
 
 def reload_vae_weights(sd_model=None, vae_file=unspecified):
+    with sd_models.model_data.lock:
+        return _reload_vae_weights(sd_model, vae_file)
+
+
+def _retire_failed_vae_model(model):
+    model.loaded_vae_file_key = _VAE_INSTALL_INCOMPLETE
+    model.loaded_vae_hash = None
+    sd_models._retire_failed_checkpoint_model(model)
+
+
+def _reload_vae_weights(sd_model, vae_file):
     if not sd_model:
         sd_model = shared.sd_model
+    if sd_model is None:
+        # A failed install can retire the checkpoint while its request restores the configured VAE option.
+        return
 
     checkpoint_info = sd_model.sd_checkpoint_info
     checkpoint_file = checkpoint_info.filename
@@ -295,26 +363,35 @@ def reload_vae_weights(sd_model=None, vae_file=unspecified):
     if loaded_vae_file == vae_file and getattr(sd_model, "loaded_vae_file_key", None) == vae_file_key:
         return
 
-    reload_exc_info = None
-    needs_finalization = False
+    move_lowvram = sd_model.lowvram
+    load_in_place = not move_lowvram and sd_models.weights_load_in_place_on_device(sd_model)
+    if load_in_place:
+        # Release the captured graphs before changing the tree. This does not move or change the model.
+        sd_models.release_model_for_in_place_reload(sd_model)
+
     openclaw_lifecycle_epochs.discard_pending_vae_commit(sd_model)
     try:
-        if sd_model.lowvram:
+        if move_lowvram:
             lowvram.send_everything_to_cpu()
-        elif sd_models.weights_load_in_place_on_device(sd_model):
-            # The VAE state dict loads into the device-resident VAE; captured graphs still go first.
-            sd_models.release_model_for_in_place_reload(sd_model)
-        else:
+        elif not load_in_place:
             sd_models.send_model_to_cpu(sd_model)
 
         sd_hijack.model_hijack.undo_hijack(sd_model)
-        needs_finalization = True
+    except BaseException:
+        # Moving or unhijacking can fail after updating only part of the live model.
+        _retire_failed_vae_model(sd_model)
+        raise
 
-        try:
-            load_vae(sd_model, vae_file, vae_source)
-        except Exception:
-            reload_exc_info = sys.exc_info()
-            raise
+    reload_exc_info = None
+    needs_finalization = True
+    try:
+        load_vae(sd_model, vae_file, vae_source)
+    except BaseException:
+        reload_exc_info = sys.exc_info()
+        if getattr(sd_model, "loaded_vae_file_key", None) is _VAE_INSTALL_INCOMPLETE:
+            needs_finalization = False
+            _retire_failed_vae_model(sd_model)
+        raise
     finally:
         if needs_finalization:
             try:
@@ -324,15 +401,13 @@ def reload_vae_weights(sd_model=None, vae_file=unspecified):
                     sd_models.send_model_to_device(sd_model)
 
                 script_callbacks.model_loaded_callback(sd_model)
-            except Exception as finalization_exception:
-                openclaw_lifecycle_epochs.discard_pending_vae_commit(sd_model)
+            except BaseException as finalization_exception:
+                _retire_failed_vae_model(sd_model)
                 if reload_exc_info is not None:
                     print(f"Failed to finalize model after VAE reload failure; preserving original exception: {finalization_exception}", flush=True)
                     raise reload_exc_info[1].with_traceback(reload_exc_info[2]) from finalization_exception
                 raise
 
-    if reload_exc_info is not None:
-        openclaw_lifecycle_epochs.discard_pending_vae_commit(sd_model)
     vae_bytes_changed, vae_object_changed = openclaw_lifecycle_epochs.take_pending_vae_commit(sd_model)
     openclaw_lifecycle_epochs.note_vae_commit(sd_model, bytes_changed=vae_bytes_changed, object_changed=vae_object_changed, publish=True)
     print("VAE weights loaded.")
