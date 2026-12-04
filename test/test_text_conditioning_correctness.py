@@ -210,7 +210,7 @@ def test_embedding_replaced_in_place_is_republished_without_hashes(monkeypatch, 
 
 
 def _embedding_db(monkeypatch, tmp_path):
-    from modules import hashes
+    from modules import hashes, sd_models  # noqa: F401 - initialize the model imports before textual inversion
     from modules.textual_inversion import textual_inversion as ti
 
     monkeypatch.setattr(hashes, "sha256", lambda *args, **kwargs: None)
@@ -225,6 +225,77 @@ def _save_embedding(path, value):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     safetensors.torch.save_file({"emb_params": torch.full((1, 768), float(value))}, str(path))
+
+
+def test_published_cpu_embedding_owns_its_vectors_until_refresh(initialize, monkeypatch, tmp_path):
+    ti, db = _embedding_db(monkeypatch, tmp_path / "embeddings")
+    monkeypatch.setattr(ti.devices, "device", torch.device("cpu"))
+    path = tmp_path / "embeddings" / "style.safetensors"
+    _save_embedding(path, 1)
+    assert db.load_textual_inversion_embeddings()
+    original = db.skipped_embeddings["style"]
+
+    replacement = tmp_path / "replacement.safetensors"
+    _save_embedding(replacement, 7)
+    assert path.stat().st_size == replacement.stat().st_size
+    with path.open("r+b") as source:
+        source.write(replacement.read_bytes())
+
+    assert torch.equal(original.vec, torch.ones(1, 768))
+    assert db.load_textual_inversion_embeddings()
+    assert torch.equal(db.skipped_embeddings["style"].vec, torch.full((1, 768), 7.0))
+
+    ordinary = torch.ones(1, 768)
+    assert ti.create_embedding_from_data({"emb_params": ordinary}, "ordinary").vec.data_ptr() == ordinary.data_ptr()
+
+
+@pytest.mark.parametrize("remove_during_hash", [False, True])
+def test_embedding_revision_change_aborts_staged_refresh(initialize, monkeypatch, tmp_path, remove_during_hash):
+    import hashlib
+    from pathlib import Path
+    from modules import hashes, openclaw_cache_epochs
+
+    ti, db = _embedding_db(monkeypatch, tmp_path / "embeddings")
+    path = tmp_path / "embeddings" / "style.safetensors"
+    replacement = tmp_path / "replacement.safetensors"
+    _save_embedding(path, 1)
+    _save_embedding(replacement, 8)
+    assert db.load_textual_inversion_embeddings()
+    previous = db.skipped_embeddings["style"]
+    epoch_names = ("textual_inversion_epoch", "tokenizer_epoch")
+    before = openclaw_cache_epochs.epoch_subset(epoch_names)
+
+    def change_during_hash(filename, _title):
+        if remove_during_hash:
+            path.unlink()
+        else:
+            replacement.replace(path)
+        return hashlib.sha256(Path(filename).read_bytes()).hexdigest()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hashes, "sha256", change_during_hash)
+        # Match the message to run this regression against the previous implementation as well.
+        with pytest.raises(RuntimeError, match="Embedding source changed while reading"):
+            db.load_textual_inversion_embeddings(force_reload=True)
+
+    assert db.skipped_embeddings["style"] is previous
+    assert openclaw_cache_epochs.epoch_subset(epoch_names) == before
+    if remove_during_hash:
+        replacement.replace(path)
+    assert db.load_textual_inversion_embeddings()
+    assert torch.equal(db.skipped_embeddings["style"].vec.cpu(), torch.full((1, 768), 8.0))
+
+
+def test_embedding_refresh_skips_stable_malformed_file(initialize, monkeypatch, tmp_path):
+    ti, db = _embedding_db(monkeypatch, tmp_path)
+    _save_embedding(tmp_path / "good.safetensors", 2)
+    (tmp_path / "malformed.safetensors").write_bytes(b"invalid safetensors data")
+    reports = []
+    monkeypatch.setattr(ti.errors, "report", lambda message, **_kwargs: reports.append(message))
+
+    assert db.load_textual_inversion_embeddings()
+    assert list(db.skipped_embeddings) == ["good"]
+    assert reports == ["Error loading embedding malformed.safetensors"]
 
 
 def test_embedding_changes_in_subfolders_are_reloaded(monkeypatch, tmp_path):

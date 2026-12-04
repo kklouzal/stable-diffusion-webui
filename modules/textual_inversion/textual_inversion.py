@@ -25,6 +25,15 @@ TextualInversionTemplate = namedtuple("TextualInversionTemplate", ["name", "path
 textual_inversion_templates = {}
 
 
+class EmbeddingSourceChanged(RuntimeError):
+    """The file revision no longer identifies the embedding being staged."""
+
+
+def _check_embedding_source(path, source_key):
+    if source_key[1] is None or cache.file_cache_key(path) != source_key:
+        raise EmbeddingSourceChanged(f"Embedding source changed while reading {path}")
+
+
 def list_textual_inversion_templates():
     textual_inversion_templates.clear()
 
@@ -185,44 +194,53 @@ class EmbeddingDatabase:
     def load_from_file(self, path, filename):
         name, ext = os.path.splitext(filename)
         ext = ext.upper()
-        # Taken before the data is read, so a replacement during the read shows as a new revision on the next refresh.
-        revision = cache.file_cache_key(path)[1]
+        source_key = cache.file_cache_key(path)
+        image_file = ext in ('.PNG', '.WEBP', '.JXL', '.AVIF')
+        source_may_be_mapped = ext == '.SAFETENSORS'
+        embedding = None
+        try:
+            if image_file:
+                _, second_ext = os.path.splitext(name)
+                if second_ext.upper() == '.PREVIEW':
+                    return
 
-        if ext in ['.PNG', '.WEBP', '.JXL', '.AVIF']:
-            _, second_ext = os.path.splitext(name)
-            if second_ext.upper() == '.PREVIEW':
+                data, name = self.read_embedding_from_image(path, name, source_key[1])
+            elif ext in ('.BIN', '.PT'):
+                data = torch.load(path, map_location="cpu")
+            elif source_may_be_mapped:
+                data = safetensors.torch.load_file(path, device="cpu")
+            else:
                 return
 
-            data, name = self.read_embedding_from_image(path, name, revision)
-            if data is None:
-                return
+            if data is not None:
+                embedding = create_embedding_from_data(
+                    data, name, filename=filename, filepath=path, source_may_be_mapped=source_may_be_mapped,
+                )
+        except Exception:
+            _check_embedding_source(path, source_key)
+            raise
 
-        elif ext in ['.BIN', '.PT']:
-            data = torch.load(path, map_location="cpu")
-        elif ext in ['.SAFETENSORS']:
-            data = safetensors.torch.load_file(path, device="cpu")
-        else:
+        # Both the vector copy and the separately read hash must describe this revision.
+        _check_embedding_source(path, source_key)
+        if embedding is None:
+            if not image_file:
+                print(f"Unable to load Textual inversion embedding due to data issue: '{name}'.")
             return
 
-        if data is not None:
-            embedding = create_embedding_from_data(data, name, filename=filename, filepath=path)
-            embedding.file_revision = revision
+        embedding.file_revision = source_key[1]
+        fits = self.expected_shape == -1 or self.expected_shape == embedding.shape
+        # A skipped embedding (another model's shape) never blocks one that fits: the fitting one replaces it.
+        duplicate = self.word_embeddings.get(name) or (None if fits else self.skipped_embeddings.get(name))
+        if duplicate is not None:
+            # Files load in a sorted walk, so the same file wins on every load.
+            errors.report(f"Textual inversion embedding {path} is not loaded: {duplicate.filename} has the same name '{name}'")
+            return
 
-            fits = self.expected_shape == -1 or self.expected_shape == embedding.shape
-            # A skipped embedding (another model's shape) never blocks one that fits: the fitting one replaces it.
-            duplicate = self.word_embeddings.get(name) or (None if fits else self.skipped_embeddings.get(name))
-            if duplicate is not None:
-                # Files load in a sorted walk, so the same file wins on every load.
-                errors.report(f"Textual inversion embedding {path} is not loaded: {duplicate.filename} has the same name '{name}'")
-                return
-
-            if fits:
-                self.skipped_embeddings.pop(name, None)
-                self.register_embedding(embedding, shared.sd_model)
-            else:
-                self.skipped_embeddings[name] = embedding
+        if fits:
+            self.skipped_embeddings.pop(name, None)
+            self.register_embedding(embedding, shared.sd_model)
         else:
-            print(f"Unable to load Textual inversion embedding due to data issue: '{name}'.")
+            self.skipped_embeddings[name] = embedding
 
     def load_from_dir(self, embdir):
         if not os.path.isdir(embdir.path):
@@ -238,6 +256,9 @@ class EmbeddingDatabase:
                         continue
 
                     self.load_from_file(fullfn, fn)
+                except EmbeddingSourceChanged:
+                    # Abort this staged refresh without dropping the previous published snapshot.
+                    raise
                 except Exception:
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
                     continue
@@ -347,17 +368,23 @@ def create_embedding(name, num_vectors_per_token, overwrite_old, init_text='*'):
     return fn
 
 
-def create_embedding_from_data(data, name, filename='unknown embedding file', filepath=None):
+def create_embedding_from_data(data, name, filename='unknown embedding file', filepath=None, *, source_may_be_mapped=False):
+    def embedding_vector(tensor):
+        tensor = tensor.detach()
+        if source_may_be_mapped and tensor.device.type == 'cpu':
+            return tensor.to(devices.device, dtype=torch.float32, copy=True)
+        return tensor.to(devices.device, dtype=torch.float32)
+
     if 'string_to_param' in data:  # textual inversion embeddings
         param_dict = data['string_to_param']
         param_dict = getattr(param_dict, '_parameters', param_dict)  # fix for torch 1.12.1 loading saved file from torch 1.11
         assert len(param_dict) == 1, 'embedding file has multiple terms in it'
         emb = next(iter(param_dict.items()))[1]
-        vec = emb.detach().to(devices.device, dtype=torch.float32)
+        vec = embedding_vector(emb)
         shape = vec.shape[-1]
         vectors = vec.shape[0]
     elif type(data) == dict and 'clip_g' in data and 'clip_l' in data:  # SDXL embedding
-        vec = {k: v.detach().to(devices.device, dtype=torch.float32) for k, v in data.items()}
+        vec = {k: embedding_vector(v) for k, v in data.items()}
         vec = {k: v.unsqueeze(0) if k in ('clip_l', 'clip_g') and v.dim() == 1 else v for k, v in vec.items()}
         # EmbeddingsWithFixes places the same number of rows into each encoder's token embeddings (768 wide for
         # clip_l, 1280 for clip_g); anything else would misplace vectors or fail inside the text encoder.
@@ -372,16 +399,18 @@ def create_embedding_from_data(data, name, filename='unknown embedding file', fi
         emb = next(iter(data.values()))
         if len(emb.shape) == 1:
             emb = emb.unsqueeze(0)
-        vec = emb.detach().to(devices.device, dtype=torch.float32)
+        vec = embedding_vector(emb)
         shape = vec.shape[-1]
         vectors = vec.shape[0]
     else:
         raise Exception(f"Couldn't identify {filename} as neither textual inversion embedding nor diffuser concept.")
 
     embedding = Embedding(vec, name)
-    embedding.step = data.get('step', None)
-    embedding.sd_checkpoint = data.get('sd_checkpoint', None)
-    embedding.sd_checkpoint_name = data.get('sd_checkpoint_name', None)
+    for key in ('step', 'sd_checkpoint', 'sd_checkpoint_name'):
+        value = data.get(key)
+        if source_may_be_mapped and isinstance(value, torch.Tensor) and value.device.type == 'cpu':
+            value = value.clone()
+        setattr(embedding, key, value)
     embedding.vectors = vectors
     embedding.shape = shape
 

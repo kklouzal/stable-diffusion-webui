@@ -696,11 +696,6 @@ def load_network(name, network_on_disk):
 
         if key_network_without_network_parts == "bundle_emb":
             emb_name, vec_name = network_part.split(".", 1)
-            # Metadata is retained directly. Vectors are copied at creation only if their device or dtype changes.
-            if vec_name in ("step", "sd_checkpoint", "sd_checkpoint_name") or (
-                weight.dtype == torch.float32 and (devices.device is None or torch.device(devices.device).type == "cpu")
-            ):
-                weight = net.retain_tensor(weight)
             emb_dict = bundle_embeddings.get(emb_name, {})
             if vec_name.split('.')[0] == 'string_to_param':
                 _, k2 = vec_name.split('.', 1)
@@ -814,7 +809,10 @@ def load_network(name, network_on_disk):
 
     embeddings = {}
     for emb_name, data in bundle_embeddings.items():
-        embedding = textual_inversion.create_embedding_from_data(data, emb_name, filename=network_on_disk.filename + "/" + emb_name)
+        embedding = textual_inversion.create_embedding_from_data(
+            data, emb_name, filename=network_on_disk.filename + "/" + emb_name,
+            source_may_be_mapped=net.may_borrow_cpu_weights,
+        )
         embedding.loaded = None
         embedding.shorthash = BundledTIHash(name)
         embeddings[emb_name] = embedding
