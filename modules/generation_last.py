@@ -510,7 +510,7 @@ def _build_parameters(p, processed, *, retain_assets: bool):
     override_settings = _safe_json(dict(getattr(p, "override_settings", {}) or {}), limitations, "parameters.override_settings")
     if override_settings is _OMIT:
         override_settings = {}
-    checkpoint = _checkpoint_identity(p)
+    checkpoint = getattr(p, "_generation_last_checkpoint", None) or _checkpoint_identity(p)
     if checkpoint["title"]:
         override_settings["sd_model_checkpoint"] = checkpoint["title"]
     if checkpoint["vae_name"]:
@@ -685,6 +685,14 @@ def snapshot_or_report(p, processed) -> dict[str, Any] | None:
     try:
         if getattr(p, "_generation_last_captured", False) or not _completed_successfully(p, processed):
             return None
+        outer_request = getattr(p, "_generation_last_outer_request", None)
+        if outer_request is not None:
+            # Remember the effective checkpoint and VAE before overrides are restored. Encode
+            # the original assets only once the script has actually produced its complete image.
+            if getattr(outer_request, "_generation_last_checkpoint", None) is None:
+                outer_request._generation_last_checkpoint = _checkpoint_identity(p)
+                outer_request.clip_skip = processed.clip_skip
+            return None
         return build_snapshot(p, processed)
     except Exception:
         _report_capture_failure()
@@ -705,23 +713,23 @@ def persist_or_report(p, snapshot: dict[str, Any] | None) -> None:
         _report_capture_failure()
 
 
-def capture_or_report(p, processed) -> None:
+def capture_or_report(p, processed, *, source=None) -> None:
     """capture_completed_generation for a generation path: a snapshot that cannot be persisted is reported and never
     fails the generation it describes."""
     try:
-        capture_completed_generation(p, processed)
+        capture_completed_generation(p, processed, source=source)
     except Exception:
         _report_capture_failure()
 
 
-def capture_completed_generation(p, processed) -> dict[str, Any] | None:
+def capture_completed_generation(p, processed, *, source=None) -> dict[str, Any] | None:
     """Persist only a newly completed, successful generation once per processing object."""
-    if getattr(p, "_generation_last_captured", False) or not _completed_successfully(p, processed):
+    if getattr(p, "_generation_last_outer_request", None) is not None or getattr(p, "_generation_last_captured", False) or not _completed_successfully(p, processed):
         return None
     with _LOCK:
         if getattr(p, "_generation_last_captured", False) or not _completed_successfully(p, processed):
             return None
-        snapshot = build_snapshot(p, processed)
+        snapshot = build_snapshot(p if source is None else source, processed)
         persist_snapshot(snapshot)
         p._generation_last_captured = True
         return snapshot

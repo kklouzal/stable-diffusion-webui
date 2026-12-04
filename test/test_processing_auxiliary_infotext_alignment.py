@@ -68,12 +68,14 @@ def test_outpainting_mk2_marks_prepended_grid_as_non_sample(initialize, monkeypa
     from types import SimpleNamespace
 
     def process_images(p):
-        return SimpleNamespace(seed=7, info="first info", images=[_image((p.width, p.height)) for _ in p.init_images])
+        return SimpleNamespace(seed=7, info="first info", images=[_image((p.width, p.height)) for _ in p.init_images],
+                               all_seeds=[p.seed + i for i in range(p.batch_size)], all_subseeds=[p.subseed + i for i in range(p.batch_size)],
+                               infotexts=["first info"] * p.batch_size)
 
     for batch_size, return_grid, expected_images, expected_first in ((2, True, 3, 1), (2, False, 2, 0), (1, True, 1, 0)):
         opts = SimpleNamespace(return_grid=return_grid, grid_only_if_multiple=True, samples_save=False, grid_save=False)
-        module = _load_script("outpainting_mk_2", process_images=process_images, Processed=_processed, opts=opts, state=SimpleNamespace())
-        p = SimpleNamespace(width=64, height=64, init_images=[_image((64, 64))], n_iter=1, batch_size=batch_size)
+        module = _load_script("outpainting_mk_2", process_images_for_tiles=process_images, Processed=_processed, opts=opts, state=SimpleNamespace())
+        p = SimpleNamespace(seed=7, subseed=11, subseed_strength=0, width=64, height=64, init_images=[_image((64, 64))], n_iter=1, batch_size=batch_size)
 
         res = module.Script().run(p, None, 64, 4, ["left"], 1.0, 0.05)
 
@@ -82,26 +84,75 @@ def test_outpainting_mk2_marks_prepended_grid_as_non_sample(initialize, monkeypa
         assert (res.seed, res.info) == (7, "first info")
 
 
-def _run_loopback(monkeypatch, *, batch_count, loops, return_grid, grid_save=False):
+def _run_loopback(monkeypatch, *, batch_count, loops, return_grid, grid_save=False, signal_at=None, signal="stopping_generation", auxiliary=False, source=None, calibrate=False, capture=False):
     from types import SimpleNamespace
 
+    from modules import generation_last, images, processing, scripts
+
     saved = []
+    calibrated = []
     seeds = iter(range(100, 200))
+    state = SimpleNamespace(interrupted=False, stopping_generation=False, skipped=False)
+    generated = {}
+
+    def calibrate_color(image):
+        calibrated.append(image)
+        return processing.setup_color_correction(image)
 
     def process_images(p):
         seed = next(seeds)
-        return SimpleNamespace(seed=seed, info=f"info {seed}", images=[_image()])
+        p._skipped_a_batch = state.skipped
+        state.skipped = False
+        if signal_at == seed - 99:
+            if signal == "_skipped_a_batch":
+                p._skipped_a_batch = True
+            else:
+                setattr(state, signal, True)
+        image = _image()
+        image.putpixel((0, 0), (seed, 2, 3))
+        image.info["source"] = p.init_images[0]
+        image.info["seed"] = seed
+        generated[seed] = image
+        result_images = [_image(), image, _image()] if auxiliary else [image]
+        result = SimpleNamespace(seed=seed, subseed=42, all_seeds=[seed], all_subseeds=[42], info=f"info {seed}", images=result_images,
+                                 index_of_first_image=int(auxiliary), infotexts=[f"info {seed}"] * len(result_images))
+        if capture:
+            generation_last.capture_or_report(p, result)
+        return result
+
+    def result(p, *args, **kwargs):
+        res = _processed(p, *args, **kwargs)
+        res.all_seeds = kwargs.get("all_seeds")
+        res.all_subseeds = kwargs.get("all_subseeds")
+        res.skipped = p._skipped_a_batch
+        res.generated = generated
+        res.calibrated = calibrated
+        return res
 
     module = _load_script(
         "loopback",
-        processing=SimpleNamespace(fix_seed=lambda p: None, setup_color_correction=lambda image: None, process_images=process_images),
-        images=SimpleNamespace(image_grid=lambda imgs, rows=None: ("grid", len(imgs)), save_image=lambda image, *args, **kwargs: saved.append((image, args, kwargs))),
-        opts=SimpleNamespace(img2img_color_correction=False, grid_save=grid_save, return_grid=return_grid, grid_format="png", grid_extended_filename=False),
-        state=SimpleNamespace(interrupted=False, stopping_generation=False, skipped=False),
-        Processed=_processed,
+        processing=SimpleNamespace(fix_seed=lambda p: None, setup_color_correction=calibrate_color, process_images=process_images),
+        images=SimpleNamespace(flatten=images.flatten, image_grid=lambda imgs, rows=None: ("grid", len(imgs)), save_image=lambda image, *args, **kwargs: saved.append((image, args, kwargs))),
+        opts=SimpleNamespace(img2img_color_correction=calibrate, img2img_background_color="#fdebea", grid_save=grid_save, return_grid=return_grid, grid_format="png", grid_extended_filename=False),
+        state=state,
+        Processed=result,
     )
-    p = SimpleNamespace(n_iter=batch_count, denoising_strength=0.5, init_images=[_image()], prompt="a cat", inpainting_fill=0, seed=1, outpath_grids="grids")
-    return module.Script().run(p, loops, 0.8, "Linear", "None"), saved
+    class FixtureImg2Img(SimpleNamespace):
+        pass
+
+    p = FixtureImg2Img(n_iter=batch_count, batch_size=2, denoising_strength=0.5, init_images=[source if source is not None else _image()], prompt="a cat", inpainting_fill=0, seed=1, outpath_grids="grids", _skipped_a_batch=False)
+    script = module.Script()
+    if capture:
+        snapshots = []
+        script.args_from, script.args_to = 1, 5
+        p.script_args = (1, loops, 0.8, "Linear", "None")
+        p.scripts = SimpleNamespace(selectable_scripts=[script], alwayson_scripts=[])
+        p.sd_model = SimpleNamespace()
+        monkeypatch.setattr(generation_last, "persist_snapshot", snapshots.append)
+        monkeypatch.setattr(generation_last.shared, "state", state)
+        processed = scripts.ScriptRunner.run(p.scripts, p, *p.script_args)
+        return processed, snapshots
+    return script.run(p, loops, 0.8, "Linear", "None"), saved
 
 
 def test_loopback_marks_prepended_grid_as_non_sample(initialize, monkeypatch):
@@ -124,6 +175,63 @@ def test_loopback_saves_grid_with_initial_infotext(initialize, monkeypatch):
     assert kwargs["info"] == "info 100" == processed.info
 
 
+def test_loopback_stop_returns_only_finished_chains(initialize, monkeypatch):
+    for stop_at, expected in ((1, []), (3, []), (4, [102]), (5, [102])):
+        result, saved = _run_loopback(monkeypatch, batch_count=2, loops=3, return_grid=True, grid_save=True, signal_at=stop_at)
+        assert result.images == [result.generated[seed] for seed in expected]
+        assert len(result.generated) == stop_at
+        assert saved == []
+
+
+def test_loopback_skipped_chain_never_becomes_an_output_or_replay(initialize, monkeypatch):
+    for signal in ("skipped", "_skipped_a_batch"):
+        result, _ = _run_loopback(monkeypatch, batch_count=2, loops=3, return_grid=False, signal_at=2, signal=signal)
+        assert result.images == [result.generated[104]]
+        assert result.skipped
+        assert result.all_seeds == [102] and result.all_subseeds == [42]
+
+
+def test_loopback_feeds_the_primary_sample_and_retains_starting_seeds(initialize, monkeypatch):
+    result, _ = _run_loopback(monkeypatch, batch_count=2, loops=3, return_grid=True, auxiliary=True)
+    assert result.images == [("grid", 2), result.generated[102], result.generated[105]]
+    assert result.generated[101].info["source"] is result.generated[100]
+    assert result.generated[104].info["source"] is result.generated[103]
+    assert result.generated[103].info["source"] is result.generated[100].info["source"]
+    assert result.all_seeds == [100, 103] and result.all_subseeds == [42, 42]
+    assert result.infotexts == ["info 100", "info 102", "info 105"]
+
+
+def test_loopback_calibrates_only_the_effective_rgb_source(initialize, monkeypatch):
+    from PIL import Image
+
+    source = Image.new("LA", (8, 8), (0, 0))
+    disabled, _ = _run_loopback(monkeypatch, batch_count=1, loops=1, return_grid=False, source=source)
+    assert not disabled.calibrated
+    enabled, _ = _run_loopback(monkeypatch, batch_count=1, loops=1, return_grid=False, source=source, calibrate=True)
+    [target] = enabled.calibrated
+    assert target.mode == "RGB" and target.getpixel((0, 0)) == (253, 235, 234)
+
+
+def test_loopback_snapshot_replays_outer_request_once(initialize, monkeypatch):
+    from base64 import b64decode
+    from io import BytesIO
+
+    from PIL import Image
+
+    for signal_at in (None, 5):
+        _, snapshots = _run_loopback(monkeypatch, batch_count=2, loops=3, return_grid=False, capture=True, signal_at=signal_at)
+        if signal_at:
+            assert not snapshots
+            continue
+        [snapshot] = snapshots
+        args = snapshot["parameters"]
+        assert snapshot["replayable"] and args["batch_size"] == args["n_iter"] == 2 and args["denoising_strength"] == 0.5
+        assert (args["seed"], args["subseed"], args["script_name"]) == (100, 42, "Loopback")
+        assert args["script_args"] == [3, 0.8, "Linear", "None"]
+        [init_image] = args["init_images"]
+        assert Image.open(BytesIO(b64decode(init_image))).convert("RGB").tobytes() == _image().tobytes()
+
+
 def test_sd_upscale_tracks_per_result_infotexts(initialize, monkeypatch):
     from types import SimpleNamespace
 
@@ -136,7 +244,7 @@ def test_sd_upscale_tracks_per_result_infotexts(initialize, monkeypatch):
 
     module = _load_script(
         "sd_upscale",
-        processing=SimpleNamespace(fix_seed=lambda p: None, process_images=process_images),
+        processing=SimpleNamespace(fix_seed=lambda p: None, process_images_for_tiles=process_images),
         shared=SimpleNamespace(sd_upscalers=[SimpleNamespace(name="None")]),
         devices=SimpleNamespace(torch_gc=lambda: None),
         images=SimpleNamespace(flatten=images.flatten, split_grid=images.split_grid, combine_grid=images.combine_grid,
@@ -146,7 +254,7 @@ def test_sd_upscale_tracks_per_result_infotexts(initialize, monkeypatch):
         Processed=_processed,
     )
     # A 96x64 image in 64x64 tiles with 32 px overlap is two tiles, one batch each; two upscales (n_iter).
-    p = SimpleNamespace(seed=10, extra_generation_params={}, init_images=[_image((96, 64))], width=64, height=64, batch_size=1, n_iter=2, prompt="", outpath_samples="")
+    p = SimpleNamespace(seed=10, subseed=31, extra_generation_params={}, init_images=[_image((96, 64))], width=64, height=64, batch_size=1, n_iter=2, prompt="", outpath_samples="")
 
     processed = module.Script().run(p, None, 32, 0, 1.0)
 
@@ -327,7 +435,6 @@ def test_img2img_init_cache_helpers_share_payload_and_stats_boundaries(initializ
 
     import numpy as np
     import torch
-    from PIL import Image
 
     processing = _processing()
     StableDiffusionProcessing = processing.StableDiffusionProcessing
@@ -341,9 +448,8 @@ def test_img2img_init_cache_helpers_share_payload_and_stats_boundaries(initializ
 
     def payload():
         return {
-            "init_latent": torch.ones(1, 4, 2, 2), "image_conditioning": torch.zeros(1, 5, 1, 1), "mask": torch.ones(4, 2, 2),
-            "nmask": torch.zeros(4, 2, 2), "mask_for_overlay": Image.new("L", (16, 16), 255), "overlay_images": [Image.new("RGBA", (16, 16))],
-            "color_corrections": [np.ones(3)], "paste_to": (0, 0, 16, 16),
+            "init_latent": torch.ones(1, 4, 2, 2), "image_conditioning": torch.zeros(1, 5, 1, 1),
+            "color_corrections": [np.ones(3)],
         }
 
     # color_corrections is stored only for a request that computed it (add_color_corrections, part of the key)
@@ -355,22 +461,15 @@ def test_img2img_init_cache_helpers_share_payload_and_stats_boundaries(initializ
     source.init_latent.add_(1)  # the cache holds clones
     source.color_corrections[0][:] = 0
 
-    target = make(extra_generation_params={"Denoising strength": 0.5})
+    caller_fields = {name: object() for name in ("mask", "nmask", "mask_for_overlay", "overlay_images", "paste_to")}
+    target = make(**caller_fields, extra_generation_params={"Denoising strength": 0.5})
     assert target._restore_img2img_init_cache(("other key",), True) is False
     assert target._restore_img2img_init_cache(("key",), True) is True
     expected = payload()
-    for attr in expected:
-        restored, value = getattr(target, attr), expected[attr]
-        if torch.is_tensor(value):
-            assert torch.equal(restored, value)
-        elif isinstance(value, Image.Image):
-            assert np.array_equal(np.asarray(restored), np.asarray(value))
-        elif attr == "overlay_images":
-            assert [np.asarray(image).tolist() for image in restored] == [np.asarray(image).tolist() for image in value]
-        elif attr == "color_corrections":
-            assert [array.tolist() for array in restored] == [array.tolist() for array in value]
-        else:
-            assert restored == value
+    assert torch.equal(target.init_latent, expected["init_latent"])
+    assert torch.equal(target.image_conditioning, expected["image_conditioning"])
+    np.testing.assert_array_equal(target.color_corrections, expected["color_corrections"])
+    assert all(getattr(target, name) is value for name, value in caller_fields.items())
     assert target.is_using_inpainting_conditioning is True
     assert target.extra_generation_params == {"Denoising strength": 0.5, "VAE Encoder": "TAESD"}
     stats = target.openclaw_img2img_init_cache_stats

@@ -1,4 +1,5 @@
 import os
+import copy
 import re
 import sys
 import inspect
@@ -73,6 +74,8 @@ class Script:
     args_from = None
     args_to = None
     alwayson = False
+    uses_processing_subrequests = False
+    """The selectable script mutates the request to generate parts of its final result."""
 
     is_txt2img = False
     is_img2img = False
@@ -704,13 +707,24 @@ class ScriptRunner:
 
         start, end = script_arg_range(p, script)
         script_args = args[start:end]
-        processed = script.run(p, *script_args)
+        replay_request = p
+        if getattr(script, "uses_processing_subrequests", False):
+            # The script replaces its input images, masks and batch settings as it works. Keep the
+            # outer inputs for replay and publish only after the complete script has returned.
+            replay_request = copy.copy(p)
+            p._generation_last_outer_request = replay_request
+            try:
+                processed = script.run(p, *script_args)
+            finally:
+                p._generation_last_outer_request = getattr(replay_request, "_generation_last_outer_request", None)
+        else:
+            processed = script.run(p, *script_args)
 
         # Selectable scripts may return a Processed object without calling
         # process_images(). Capture that successful UI/API result as well.
         if processed is not None:
             from modules import generation_last
-            generation_last.capture_or_report(p, processed)
+            generation_last.capture_or_report(p, processed, source=replay_request)
 
         shared.total_tqdm.clear()
 

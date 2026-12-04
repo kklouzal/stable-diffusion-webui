@@ -275,6 +275,7 @@ class StableDiffusionProcessing:
     tiling: bool = None
     do_not_save_samples: bool = False
     do_not_save_grid: bool = False
+    _tile_samples_only = False
     extra_generation_params: dict[str, Any] = None
     overlay_images: list = None
     eta: float = None
@@ -1178,6 +1179,22 @@ def _failed_batch_images(p):
     return torch.empty((0, 3, p.height, p.width), dtype=torch.float32)
 
 
+def process_images_for_tiles(p: StableDiffusionProcessing) -> Processed | None:
+    """Return one completed sample per input tile, or None when the batch was interrupted or skipped."""
+    expected = len(p.init_images)
+    previous = p._tile_samples_only
+    p._tile_samples_only = True
+    try:
+        result = process_images(p)
+    finally:
+        p._tile_samples_only = previous
+    if state.interrupted or state.stopping_generation or state.skipped or p._skipped_a_batch:
+        return None
+    if len(result.images) != expected:
+        raise RuntimeError(f"tile batch returned {len(result.images)} samples for {expected} input tiles")
+    return result
+
+
 def process_images(p: StableDiffusionProcessing) -> Processed:
     p._active_extra_network_data = None
     p._generation_last_snapshot = None
@@ -1482,7 +1499,7 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 if opts.enable_pnginfo:
                     image.info["parameters"] = text
 
-                if mask_for_overlay is not None:
+                if mask_for_overlay is not None and not p._tile_samples_only:
                     if opts.return_mask or opts.save_mask:
                         image_mask = mask_for_overlay.convert('RGB')
                         if save_samples and opts.save_mask:
@@ -1530,7 +1547,12 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
     )
 
     if p.scripts is not None:
+        sample_count = len(output_images)
         p.scripts.postprocess(p, res)
+        if p._tile_samples_only:
+            # Whole-request hooks can append diagnostic images after the generated samples.
+            del res.images[sample_count:]
+            del res.infotexts[sample_count:]
 
     # This is the common successful-completion path for UI and API generations. The snapshot is built here, while the
     # request's override settings and model are live; process_images persists it once the request's cleanup succeeded.

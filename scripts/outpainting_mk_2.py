@@ -8,7 +8,7 @@ from modules import headless_ui as gr
 from PIL import Image, ImageDraw
 
 from modules import images
-from modules.processing import Processed, process_images
+from modules.processing import Processed, fix_seed, process_images_for_tiles
 from modules.shared import opts, state
 
 
@@ -122,6 +122,8 @@ def get_matched_noise(_np_src_image, np_mask_rgb, noise_q=1, color_variation=0.0
 
 
 class Script(scripts.Script):
+    uses_processing_subrequests = True
+
     def title(self):
         return "Outpainting mk2"
 
@@ -143,7 +145,9 @@ class Script(scripts.Script):
         return [info, pixels, mask_blur, direction, noise_q, color_variation]
 
     def run(self, p, _, pixels, mask_blur, direction, noise_q, color_variation):
-        initial_seed_and_info = [None, None]
+        fix_seed(p)
+        seed, subseed = p.seed, p.subseed
+        batch_seeds, batch_subseeds, result_infos = [], [], []
 
         process_width = p.width
         process_height = p.height
@@ -187,7 +191,9 @@ class Script(scripts.Script):
         if down > 0:
             down = target_h - init_img.height - up
 
-        def expand(init, count, expand_pixels, is_left=False, is_right=False, is_top=False, is_bottom=False):
+        def expand(init, count, expand_pixels, side):
+            is_left, is_right = side == "left", side == "right"
+            is_top, is_bottom = side == "up", side == "down"
             is_horiz = is_left or is_right
             is_vert = is_top or is_bottom
             pixels_horiz = expand_pixels if is_horiz else 0
@@ -246,17 +252,15 @@ class Script(scripts.Script):
             ), fill="black")
             p.latent_mask = latent_mask
 
-            proc = process_images(p)
-
-            if initial_seed_and_info[0] is None:
-                initial_seed_and_info[0] = proc.seed
-                initial_seed_and_info[1] = proc.info
+            proc = process_images_for_tiles(p)
+            if proc is None:
+                return [], None
 
             for n in range(count):
                 output_images[n].paste(proc.images[n], (0 if is_left else output_images[n].width - proc.images[n].width, 0 if is_top else output_images[n].height - proc.images[n].height))
                 output_images[n] = output_images[n].crop((0, 0, res_w, res_h))
 
-            return output_images
+            return output_images, proc
 
         batch_count = p.n_iter
         batch_size = p.batch_size
@@ -265,36 +269,53 @@ class Script(scripts.Script):
         all_processed_images = []
 
         for i in range(batch_count):
+            position = i * batch_size
+            p.seed = seed + (position if not p.subseed_strength else 0)
+            p.subseed = subseed + position
             imgs = [init_img] * batch_size
             state.job = f"Batch {i + 1} out of {batch_count}"
 
-            if left > 0:
-                imgs = expand(imgs, batch_size, left, is_left=True)
-            if right > 0:
-                imgs = expand(imgs, batch_size, right, is_right=True)
-            if up > 0:
-                imgs = expand(imgs, batch_size, up, is_top=True)
-            if down > 0:
-                imgs = expand(imgs, batch_size, down, is_bottom=True)
+            first_result = None
+            for side, amount in (("left", left), ("right", right), ("up", up), ("down", down)):
+                if amount > 0:
+                    imgs, proc = expand(imgs, batch_size, amount, side)
+                    if proc is None:
+                        break
+                    if first_result is None:
+                        first_result = proc
+            if not imgs:
+                break
 
             all_processed_images += imgs
+            if first_result is None:  # No expansion direction selected.
+                batch_seeds.extend(p.seed + (j if not p.subseed_strength else 0) for j in range(batch_size))
+                batch_subseeds.extend(p.subseed + j for j in range(batch_size))
+                result_infos.extend([""] * batch_size)
+            else:
+                batch_seeds.extend(first_result.all_seeds[:batch_size])
+                batch_subseeds.extend(first_result.all_subseeds[:batch_size])
+                result_infos.extend(first_result.infotexts[:batch_size])
 
         all_images = all_processed_images
 
-        combined_grid_image = images.image_grid(all_processed_images)
-        unwanted_grid_because_of_img_count = len(all_processed_images) < 2 and opts.grid_only_if_multiple
-        return_grid = opts.return_grid and not unwanted_grid_because_of_img_count
+        make_grid = bool(all_processed_images) and (len(all_processed_images) > 1 or not opts.grid_only_if_multiple)
+        if make_grid and (opts.return_grid or opts.grid_save):
+            combined_grid_image = images.image_grid(all_processed_images)
+        return_grid = make_grid and opts.return_grid
+        initial_info = result_infos[0] if result_infos else ""
         if return_grid:
             all_images = [combined_grid_image] + all_processed_images
 
-        index_of_first_image = 1 if return_grid else 0
-        res = Processed(p, all_images, initial_seed_and_info[0], initial_seed_and_info[1], index_of_first_image=index_of_first_image)
+        res = Processed(p, all_images, batch_seeds[0] if batch_seeds else seed, initial_info,
+                        subseed=batch_subseeds[0] if batch_subseeds else subseed, all_seeds=batch_seeds,
+                        all_subseeds=batch_subseeds, infotexts=[initial_info] + result_infos if return_grid else result_infos,
+                        index_of_first_image=int(return_grid))
 
         if opts.samples_save:
-            for img in all_processed_images:
-                images.save_image(img, p.outpath_samples, "", res.seed, p.prompt, opts.samples_format, info=res.info, p=p)
+            for img, image_seed, info in zip(all_processed_images, batch_seeds, result_infos, strict=True):
+                images.save_image(img, p.outpath_samples, "", image_seed, p.prompt, opts.samples_format, info=info, p=p)
 
-        if opts.grid_save and not unwanted_grid_because_of_img_count:
+        if make_grid and opts.grid_save:
             images.save_image(combined_grid_image, p.outpath_grids, "grid", res.seed, p.prompt, opts.grid_format, info=res.info, short_filename=not opts.grid_extended_filename, grid=True, p=p)
 
         return res

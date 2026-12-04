@@ -2,7 +2,6 @@ import math
 
 import modules.scripts as scripts
 from modules import headless_ui as gr
-from PIL import Image
 
 from modules import processing, shared, images, devices
 from modules.processing import Processed
@@ -10,6 +9,8 @@ from modules.shared import opts, state
 
 
 class Script(scripts.Script):
+    uses_processing_subrequests = True
+
     def title(self):
         return "SD upscale"
 
@@ -74,11 +75,13 @@ class Script(scripts.Script):
             work_results = []
             result_info = None
             for i in range(batch_count):
-                p.batch_size = batch_size
                 p.init_images = work[i * batch_size:(i + 1) * batch_size]
+                p.batch_size = len(p.init_images)
 
                 state.job = f"Batch {i + 1 + n * batch_count} out of {state.job_count}"
-                processed = processing.process_images(p)
+                processed = processing.process_images_for_tiles(p)
+                if processed is None:
+                    break
 
                 if initial_info is None:
                     initial_info = processed.info
@@ -88,11 +91,13 @@ class Script(scripts.Script):
                 p.seed = processed.seed + 1
                 work_results += processed.images
 
-            image_index = 0
+            if len(work_results) != len(work):
+                break
+
+            results = iter(work_results)
             for _y, _h, row in grid.tiles:
                 for tiledata in row:
-                    tiledata[2] = work_results[image_index] if image_index < len(work_results) else Image.new("RGB", (p.width, p.height))
-                    image_index += 1
+                    tiledata[2] = next(results)
 
             combined_image = images.combine_grid(grid)
             result_images.append(combined_image)
@@ -101,6 +106,8 @@ class Script(scripts.Script):
             if opts.samples_save:
                 images.save_image(combined_image, p.outpath_samples, "", start_seed, p.prompt, opts.samples_format, info=result_info, p=p)
 
-        processed = Processed(p, result_images, seed, initial_info, infotexts=result_infotexts)
+        processed = Processed(p, result_images, seed, initial_info, subseed=p.subseed,
+                              all_seeds=[seed + i for i in range(len(result_images))],
+                              all_subseeds=[p.subseed] * len(result_images), infotexts=result_infotexts)
 
         return processed

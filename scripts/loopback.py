@@ -8,6 +8,8 @@ from modules.shared import opts, state
 
 
 class Script(scripts.Script):
+    uses_processing_subrequests = True
+
     def title(self):
         return "Loopback"
 
@@ -38,13 +40,15 @@ class Script(scripts.Script):
         initial_denoising_strength = p.denoising_strength
 
         grids = []
-        all_images = []
         original_init_image = p.init_images
         original_prompt = p.prompt
         original_inpainting_fill = p.inpainting_fill
         state.job_count = loops * batch_count
 
-        initial_color_corrections = [processing.setup_color_correction(p.init_images[0])]
+        initial_color_corrections = None
+        if opts.img2img_color_correction:
+            rgb_source = images.flatten(p.init_images[0], opts.img2img_background_color)
+            initial_color_corrections = [processing.setup_color_correction(rgb_source)]
 
         def calculate_denoising_strength(loop):
             strength = initial_denoising_strength
@@ -64,6 +68,10 @@ class Script(scripts.Script):
             return initial_denoising_strength + change
 
         history = []
+        infotexts = []
+        seeds = []
+        subseeds = []
+        skipped_batch = False
 
         for n in range(batch_count):
             # Reset to original init image at the start of each batch
@@ -72,14 +80,14 @@ class Script(scripts.Script):
             # Reset to original denoising strength
             p.denoising_strength = initial_denoising_strength
 
-            last_image = None
-
             for i in range(loops):
+                if state.interrupted or state.stopping_generation:
+                    break
                 p.n_iter = 1
                 p.batch_size = 1
                 p.do_not_save_grid = True
 
-                if opts.img2img_color_correction:
+                if initial_color_corrections is not None:
                     p.color_corrections = initial_color_corrections
 
                 if append_interrogation != "None":
@@ -97,33 +105,39 @@ class Script(scripts.Script):
                 if state.interrupted or state.stopping_generation:
                     break
 
+                p.seed = processed.seed + 1
+                if state.skipped or p._skipped_a_batch:
+                    skipped_batch = True
+                    # Consume this skip here; it belongs to this chain.
+                    state.skipped = False
+                    break
+
+                sample_index = processed.index_of_first_image
+                last_image = processed.images[sample_index]
+                if i == 0:
+                    chain_seed, chain_subseed = processed.seed, processed.subseed
                 if initial_seed is None:
                     initial_seed = processed.seed
                     initial_info = processed.info
 
-                p.seed = processed.seed + 1
-                p.denoising_strength = calculate_denoising_strength(i + 1)
-
-                if state.skipped:
-                    break
-
-                last_image = processed.images[0]
                 p.init_images = [last_image]
-                p.inpainting_fill = 1 # Set "masked content" to "original" for next loop.
+                p.inpainting_fill = 1  # Use original masked content for the next loop.
+                if i + 1 < loops:
+                    p.denoising_strength = calculate_denoising_strength(i + 1)
 
-                if batch_count == 1:
+                if batch_count == 1 or i == loops - 1:
                     history.append(last_image)
-                    all_images.append(last_image)
-
-            if batch_count > 1 and not state.skipped and not state.interrupted:
-                history.append(last_image)
-                all_images.append(last_image)
+                    infotexts.append(processed.infotexts[sample_index])
+                    # Each multi-batch output replays from the start of its chain.
+                    seeds.append(processed.seed if batch_count == 1 else chain_seed)
+                    subseeds.append(processed.subseed if batch_count == 1 else chain_subseed)
 
             p.inpainting_fill = original_inpainting_fill
 
             if state.interrupted or state.stopping_generation:
                 break
 
+        p._skipped_a_batch = skipped_batch
         if len(history) > 1:
             grid = images.image_grid(history, rows=1)
             if opts.grid_save:
@@ -131,10 +145,9 @@ class Script(scripts.Script):
 
             if opts.return_grid:
                 grids.append(grid)
+                infotexts.insert(0, initial_info)
 
-        all_images = grids + all_images
         index_of_first_image = 1 if grids else 0
 
-        processed = Processed(p, all_images, initial_seed, initial_info, index_of_first_image=index_of_first_image)
-
-        return processed
+        return Processed(p, grids + history, initial_seed, initial_info, subseed=subseeds[0] if subseeds else None,
+                         all_seeds=seeds, all_subseeds=subseeds, infotexts=infotexts, index_of_first_image=index_of_first_image)

@@ -5,11 +5,13 @@ from modules import headless_ui as gr
 from PIL import Image, ImageDraw
 
 from modules import images, devices
-from modules.processing import Processed, process_images
+from modules.processing import Processed, fix_seed, process_images_for_tiles
 from modules.shared import opts, state
 
 
 class Script(scripts.Script):
+    uses_processing_subrequests = True
+
     def title(self):
         return "Poor man's outpainting"
 
@@ -28,7 +30,8 @@ class Script(scripts.Script):
         return [pixels, mask_blur, inpainting_fill, direction]
 
     def run(self, p, pixels, mask_blur, inpainting_fill, direction):
-        initial_seed = None
+        fix_seed(p)
+        initial_seed = p.seed
         initial_info = None
 
         p.mask_blur = mask_blur * 2
@@ -88,9 +91,6 @@ class Script(scripts.Script):
         p.do_not_save_samples = True
 
         work = []
-        work_mask = []
-        work_latent_mask = []
-        work_results = []
 
         for (y, h, row), (_, _, row_mask), (_, _, row_latent_mask) in zip(grid.tiles, grid_mask.tiles, grid_latent_mask.tiles):
             for tiledata, tiledata_mask, tiledata_latent_mask in zip(row, row_mask, row_latent_mask):
@@ -99,48 +99,35 @@ class Script(scripts.Script):
                 if x >= left and x+w <= img.width - right and y >= up and y+h <= img.height - down:
                     continue
 
-                work.append(tiledata[2])
-                work_mask.append(tiledata_mask[2])
-                work_latent_mask.append(tiledata_latent_mask[2])
+                work.append((tiledata, tiledata_mask[2], tiledata_latent_mask[2]))
 
         batch_count = len(work)
         print(f"Poor man's outpainting will process a total of {len(work)} images tiled as {len(grid.tiles[0][2])}x{len(grid.tiles)}.")
 
         state.job_count = batch_count
 
-        for i in range(batch_count):
-            p.init_images = [work[i]]
-            p.image_mask = work_mask[i]
-            p.latent_mask = work_latent_mask[i]
+        for i, (tiledata, image_mask, latent_mask) in enumerate(work):
+            p.init_images = [tiledata[2]]
+            p.image_mask = image_mask
+            p.latent_mask = latent_mask
 
             state.job = f"Batch {i + 1} out of {batch_count}"
-            processed = process_images(p)
+            processed = process_images_for_tiles(p)
+            if processed is None:
+                return Processed(p, [], initial_seed, initial_info)
 
-            if initial_seed is None:
-                initial_seed = processed.seed
+            if initial_info is None:
                 initial_info = processed.info
 
             p.seed = processed.seed + 1
-            work_results += processed.images
-
-
-        image_index = 0
-        for y, h, row in grid.tiles:
-            for tiledata in row:
-                x, w = tiledata[0:2]
-
-                if x >= left and x+w <= img.width - right and y >= up and y+h <= img.height - down:
-                    continue
-
-                tiledata[2] = work_results[image_index] if image_index < len(work_results) else Image.new("RGB", (p.width, p.height))
-                image_index += 1
+            tiledata[2] = processed.images[0]
 
         combined_image = images.combine_grid(grid)
 
         if opts.samples_save:
             images.save_image(combined_image, p.outpath_samples, "", initial_seed, p.prompt, opts.samples_format, info=initial_info, p=p)
 
-        processed = Processed(p, [combined_image], initial_seed, initial_info)
+        processed = Processed(p, [combined_image], initial_seed, initial_info, subseed=p.subseed, all_seeds=[initial_seed], all_subseeds=[p.subseed])
 
         return processed
 
