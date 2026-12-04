@@ -8,13 +8,12 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-12-02)
+## Production (checked 2026-12-03)
 
-- `gb10-a1111-latest` runs `local/gb10-a1111:latest` (image `0b31a6e1a637`, source `ddd1be8a`)
+- `gb10-a1111-latest` runs image `50856d1eac0a` (source `f44fad5d`, also tagged `local/gb10-a1111:latest`)
   on digest-pinned NGC PyTorch 26.11. The image inherits NVIDIA's MSLK wheel.
-- The deploy smoke test passed API, model, extension, CUDA, MXFP8 and NVFP4 checks. The saved img2img warm-up
-  completed in 86.8 seconds. All 25 data and cache binds matched the previous container, and the saved generation
-  file matched its pre-deploy SHA-256.
+- The current container's saved img2img warm-up succeeded in 103.1 seconds. The container has 25 mounted paths.
+  The December 2 base refresh smoke test covered API, model, extension, CUDA, MXFP8 and NVFP4 checks.
 - The API reported 11 models and loaded `MM_R2_FIX.safetensors` with `sdxl_vae.safetensors`. Both quantized
   storage options were disabled in the current settings.
 - Rollback image `local/gb10-a1111:pre-ngc-26.11-refresh` points to `b0cb1162aefd`. Restore it with
@@ -124,6 +123,27 @@ operations. The saved preset's separate PAG denoising pass accounted for about f
 Changing the guidance recipe or reducing steps requires a separate fixed-seed quality comparison. Raw samples,
 traces, exactness checks and rejected variants are recorded under
 `~/audit-artifacts/a1111-performance-20261202/`.
+
+### Follow-up with the 17-LoRA workflow
+
+Six balanced pairs per fixture measured the complete HTTP response on the pinned GB10 stack. The saved-workflow
+tests used neutral prompt text and a fixed seed. The steady SiLU comparisons used separate warmed CUDA graphs for
+each variant. The fresh-capture comparison cleared both graph caches before each arm, with the model and compiled
+kernels already loaded. Decoded pixels matched in every pair.
+
+| Workload | Change | Reference median | Candidate median |
+| --- | --- | ---: | ---: |
+| Plain 1024² txt2img | Tiled BF16 SiLU | 4.529 s | 4.368 s |
+| Plain 1024² txt2img with fresh CUDA graphs | Tiled BF16 SiLU | 5.392 s | 5.114 s |
+| 1280² img2img with 17 LoRAs and depth ControlNet | Tiled BF16 SiLU | 12.885 s | 12.639 s |
+| 1280² img2img with 17 LoRAs, TeaCache and PAG, with ControlNet disabled | Reuse the same step's encoder output | 11.959 s | 10.280 s |
+
+The SiLU specialization uses the validated Torch, Triton, CUDA toolkit and GB10 combination. It preserves the
+channels-last output of the existing ATen fold. The TeaCache change shares encoder work within one denoiser step.
+PAG keeps its own TeaCache decision, and GPU allocator peak increased by about 66 MiB in the measured fixture.
+The first-use LoRA backup-copy experiment had mixed request timings and was reverted. The standard launch already
+loads LoRA tensors on the CPU, so the separate staging experiment for GPU-first loads was outside that configuration.
+The paired samples, input hashes and native checks are in `~/audit-artifacts/a1111-goal-20261203/`.
 
 ## Parked work
 
