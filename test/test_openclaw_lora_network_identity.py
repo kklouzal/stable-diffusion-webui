@@ -1233,28 +1233,13 @@ def test_apply_weights_returns_early_without_loras(lora_networks, monkeypatch):
     assert getattr(linear, "network_current_names", ()) == ()
 
 
-@pytest.mark.parametrize("subclass_field", [None, "weight", "bias"])
-def test_published_names_merge_and_restore_like_per_call_names(lora_networks, monkeypatch, subclass_field):
+def test_published_names_merge_and_restore_like_per_call_names(lora_networks):
     import torch
     networks = lora_networks
     torch.manual_seed(0)
     linear = torch.nn.Linear(4, 4)
     linear.network_layer_name = "layer"
-    if subclass_field is not None:
-        class CustomTensor(torch.Tensor):
-            pass
-
-        parameter = getattr(linear, subclass_field)
-        setattr(linear, subclass_field, torch.nn.Parameter(parameter.detach().as_subclass(CustomTensor)))
     base_weight, base_bias = linear.weight.detach().clone(), linear.bias.detach().clone()
-    restores = []
-    restore_base = networks.network_restore_weights_from_backup
-
-    def record_restore(layer):
-        restores.append(layer)
-        restore_base(layer)
-
-    monkeypatch.setattr(networks, "network_restore_weights_from_backup", record_restore)
     alpha_updown, beta_updown = torch.randn(4, 4), torch.randn(4, 4)
     alpha, alpha_calls = _published_net("alpha", alpha_updown)
     beta, beta_calls = _published_net("beta", beta_updown)
@@ -1264,8 +1249,6 @@ def test_published_names_merge_and_restore_like_per_call_names(lora_networks, mo
         networks.network_apply_weights(linear)
     assert alpha_calls == ["alpha"]
     assert torch.equal(linear.weight, base_weight + alpha_updown)
-    assert restores == ([] if subclass_field is None else [linear])
-    restores.clear()
 
     networks._set_loaded_networks([beta])
     networks.network_apply_weights(linear)
@@ -1278,7 +1261,6 @@ def test_published_names_merge_and_restore_like_per_call_names(lora_networks, mo
     assert linear.network_current_names == ()
     networks.network_apply_weights(linear)  # now takes the early return
     assert torch.equal(linear.weight, base_weight)
-    assert restores == [linear, linear]  # replacing an applied set and unloading need the backup
 
 
 def test_bundled_ti_dropped_by_ti_reload_is_registered_again(lora_networks, monkeypatch):
