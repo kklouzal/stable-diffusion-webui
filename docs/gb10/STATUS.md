@@ -159,6 +159,12 @@ The tiled BF16 timestep add uses the existing GroupNorm input layout. Six warm p
 from a 12.523 s median to 12.478 s with identical pixels. The plain 1024² fixture and its fresh-graph-capture
 variant also matched pixel for pixel. Their latency differences were smaller and varied by pair.
 
+With the checkpoint already loaded and its LoRA base backups cleared, six pairs on the same workflow reached
+a 31.387 s median from 72.658 s under host memory pressure. Adapter publication went from 52.278 s to 10.887 s.
+Every pair matched pixel for pixel. When large GPU-to-CPU backups are repeatedly slow, the runtime prepares the
+pages of each private CPU destination before the copy. The backups stay in ordinary pageable memory. Requests
+that reuse the applied stack skip backup creation.
+
 ## Parked work
 
 - **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the

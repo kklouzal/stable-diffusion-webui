@@ -999,6 +999,12 @@ def store_weights_backup(weight):
     if weight is None:
         return None
 
+    window = openclaw_lora_factor_transfers.current_window()
+    if (window is not None and type(weight) is torch.nn.Parameter
+            and not torch.is_grad_enabled() and network_lora.plain_pointwise_dispatch()):
+        backup = window.try_copy_backup(weight)
+        if backup is not None:
+            return backup
     return weight.to(devices.cpu, copy=True)
 
 

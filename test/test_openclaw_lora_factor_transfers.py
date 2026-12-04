@@ -1,4 +1,5 @@
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -146,3 +147,33 @@ def test_partial_enqueue_retires_before_propagating_original_failure(transfer_fi
                 pytest.fail("publication must not reuse an unretired window")
     else:
         assert transfers._unretired_sources == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires native CUDA backup copies")
+@pytest.mark.parametrize("dtype,integer_dtype", [(torch.bfloat16, torch.int16), (torch.float16, torch.int16), (torch.float32, torch.int32)])
+def test_backup_preparation_keeps_owned_bits_and_requires_sustained_slow_copies(dtype, integer_dtype, monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    stream = torch.cuda.current_stream(device)
+    raw = torch.arange(9 * 65536 + 1, dtype=torch.int32).to(integer_dtype)
+    source = torch.nn.Parameter(raw.view(dtype).to(device), requires_grad=False)
+    stock = source.to("cpu", copy=True)
+
+    def sample(delays):
+        clock = iter(value for delay in delays for value in (0, delay))
+        monkeypatch.setattr(transfers, "time", SimpleNamespace(perf_counter_ns=lambda: next(clock)))
+        window = transfers._TransferWindow(device, stream)
+        for _ in delays:
+            assert torch.equal(window.try_copy_backup(source).view(integer_dtype), stock.view(integer_dtype))
+        return window
+
+    slow, fast = 8_000_000, 20_000
+    assert not sample([slow, fast, slow, fast, fast, slow]).prepare_backup_pages
+
+    window = sample([fast, fast, fast, fast, slow, fast, slow, slow])
+    assert window.prepare_backup_pages
+    assert window.try_copy_backup(source[:32]) is None
+    backup = window.try_copy_backup(source)
+    assert backup.stride() == stock.stride()
+    assert not backup.is_pinned()
+    source.zero_()
+    assert torch.equal(backup.view(integer_dtype), raw)
