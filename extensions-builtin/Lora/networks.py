@@ -954,16 +954,14 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         if current_names != () and not allowed_layer_without_weight(self):
             raise RuntimeError(f"{network_layer_name} - no backup weights found and current weights are not unchanged")
 
-        if isinstance(self, torch.nn.MultiheadAttention):
-            weights_backup = store_weights_backup(self.in_proj_weight)
-        else:
-            weights_backup = store_weights_backup(self.weight)
-
+        backup_weight_source = self.in_proj_weight if isinstance(self, torch.nn.MultiheadAttention) else self.weight
+        weights_backup = store_weights_backup(backup_weight_source)
         self.network_weights_backup = weights_backup
 
     bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
     if take_backups:
-        bias_backup = store_weights_backup(getattr(self, bias_field, None))
+        backup_bias_source = getattr(self, bias_field, None)
+        bias_backup = store_weights_backup(backup_bias_source)
 
         # Unlike weight which always has value, some modules don't have bias.
         # Only report if bias is not None and current bias are not unchanged.
@@ -980,7 +978,26 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         # previous networks), so a replaced bias drops the graphs itself.
         bias_parameter = getattr(self, bias_field, None)
         try:
-            network_restore_weights_from_backup(self)
+            # On first touch the stock parameters still hold the bytes just copied to the backup.
+            # Reusing them avoids an identical CPU-to-device copy before computing the FP32 merge.
+            fresh_stock_backup = (
+                take_backups
+                and not current_names
+                and type(backup_weight_source) in (torch.Tensor, torch.nn.Parameter)
+                and backup_weight_source.layout == torch.strided
+                and not backup_weight_source.is_quantized
+                and (self.in_proj_weight if isinstance(self, torch.nn.MultiheadAttention) else self.weight) is backup_weight_source
+                and bias_parameter is backup_bias_source
+                and (
+                    bias_parameter is None or (
+                        type(bias_parameter) in (torch.Tensor, torch.nn.Parameter)
+                        and bias_parameter.layout == torch.strided
+                        and not bias_parameter.is_quantized
+                    )
+                )
+            )
+            if not fresh_stock_backup:
+                network_restore_weights_from_backup(self)
             # The layer holds its base weights until the merge below completes; a merge that raises leaves it so.
             self.network_current_names = ()
 
