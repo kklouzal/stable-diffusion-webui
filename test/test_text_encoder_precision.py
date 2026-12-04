@@ -217,3 +217,20 @@ def test_legacy_embedding_respects_clip_payload(monkeypatch, ordinary_tokens, vi
     out = sd_hijack.EmbeddingsWithFixes(table, hijack)(ids)
     assert torch.equal(out, expected)
     assert used == ([("fixture", "mock")] if visible_rows else [])
+
+
+@pytest.mark.parametrize("clip_skip", [False, True])
+@pytest.mark.parametrize("layer", ["last", "hidden"])
+def test_sdxl_clip_l_skip_on_last_and_hidden_layer_configs(monkeypatch, clip_skip, layer):
+    from transformers import CLIPTextConfig, CLIPTextModel
+
+    transformer = CLIPTextModel(CLIPTextConfig(vocab_size=12, hidden_size=8, intermediate_size=16, num_hidden_layers=2,
+                                               num_attention_heads=2, max_position_embeddings=8, eos_token_id=2)).eval()
+    tokens = torch.tensor([[1, 6, 4, 2]])
+    monkeypatch.setattr(sd_hijack_clip, "opts", SimpleNamespace(sdxl_clip_l_skip=clip_skip, CLIP_stop_at_last_layers=2))
+    wrapper = SimpleNamespace(wrapped=SimpleNamespace(transformer=transformer, layer=layer, layer_idx=0))
+    with torch.no_grad():
+        result = sd_hijack_clip.FrozenCLIPEmbedderForSDXLWithCustomWords.encode_with_transformers(wrapper, tokens)
+        reference = transformer(input_ids=tokens, output_hidden_states=True)
+    expected = reference.hidden_states[-2] if clip_skip else reference.last_hidden_state if layer == "last" else reference.hidden_states[0]
+    assert torch.equal(result, expected)

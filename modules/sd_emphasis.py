@@ -46,7 +46,11 @@ class EmphasisOriginal(Emphasis):
 
         # restoring original mean is likely not correct, but it seems to work well to prevent artifacts that happen otherwise
         new_mean = row_means(z)
-        self.z = z * (original_mean / new_mean)
+        # An unweighted row is the identity even when its exact mean is zero (0/0).
+        neutral_rows = (self.multipliers == 1).all(dim=1).reshape(new_mean.shape)
+        identity = neutral_rows & (new_mean == 0)
+        scale = original_mean.masked_fill(identity, 1.) / new_mean.masked_fill(identity, 1.)
+        self.z = z * scale
 
 
 def row_means(z):

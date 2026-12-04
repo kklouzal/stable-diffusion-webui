@@ -67,7 +67,9 @@ def mark_prompt_context(x, positive):
                 return x
             mark = POSITIVE_MARK_TOKEN if positive else NEGATIVE_MARK_TOKEN
             cond = torch.cat([torch.zeros_like(cond)[:1] + mark, cond], dim=0)
-            return ScheduledPromptConditioning(end_at_step=x.end_at_step, cond=dict(crossattn=cond, vector=x.cond['vector']))
+            marked = copy(x.cond)
+            marked['crossattn'] = cond
+            return ScheduledPromptConditioning(end_at_step=x.end_at_step, cond=marked)
         else:
             cond = x.cond
             if prompt_context_is_marked(cond):

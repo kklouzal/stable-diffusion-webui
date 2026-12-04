@@ -305,3 +305,30 @@ class CFGDenoiserCallbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_two_evaluation_prompt_schedule_reaches_both_cond_and_uncond_variants():
+    from modules import prompt_parser
+
+    module = load_cfg_denoiser(lambda _params: None)
+    module.prompt_parser = prompt_parser
+    values = {"cat": 1., "dog": 2., "red": -1., "blue": -2.}
+    encoder = types.SimpleNamespace(get_learned_conditioning=lambda texts: torch.tensor([values[text] for text in texts]).reshape(-1, 1, 1))
+    positive = prompt_parser.get_multicond_learned_conditioning(encoder, ["[cat|dog]"], 2)
+    negative = prompt_parser.get_learned_conditioning(encoder, ["[red:blue:1]"], 2)
+    seen = []
+
+    class Denoiser(module.CFGDenoiser):
+        @property
+        def inner_model(self):
+            return self
+
+        def run_inner_model(self, x, sigma, cond):
+            seen.append(cond["c_crossattn"][0].flatten().tolist())
+            return x
+
+    denoiser = Denoiser(types.SimpleNamespace())
+    x = torch.zeros(1, 1, 1, 1)
+    for _ in range(2):
+        denoiser(x, torch.ones(1), negative, positive, 7., 0., x)
+    assert seen == [[1., -1.], [2., -2.]]

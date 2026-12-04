@@ -401,9 +401,10 @@ class FrozenCLIPEmbedderForSDXLWithCustomWords(FrozenCLIPEmbedderWithCustomWords
         super().__init__(wrapped, hijack)
 
     def encode_with_transformers(self, tokens):
-        outputs = self.wrapped.transformer(input_ids=tokens, output_hidden_states=self.wrapped.layer == "hidden")
+        clip_skip = opts.sdxl_clip_l_skip is True
+        outputs = self.wrapped.transformer(input_ids=tokens, output_hidden_states=clip_skip or self.wrapped.layer == "hidden")
 
-        if opts.sdxl_clip_l_skip is True:
+        if clip_skip:
             z = outputs.hidden_states[-opts.CLIP_stop_at_last_layers]
         elif self.wrapped.layer == "last":
             z = outputs.last_hidden_state

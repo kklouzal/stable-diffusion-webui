@@ -373,3 +373,17 @@ def test_a_skipped_embedding_does_not_block_a_fitting_one_of_the_same_name(monke
         f"Textual inversion embedding {tmp_path / 'zz' / 'foo.safetensors'} is not loaded: {tmp_path / 'sdxl' / 'foo.safetensors'} has the same name 'foo'",
         f"Textual inversion embedding {tmp_path / 'zz' / 'later' / 'foo.safetensors'} is not loaded: {tmp_path / 'sdxl' / 'foo.safetensors'} has the same name 'foo'",
     ]
+
+
+def test_original_emphasis_preserves_neutral_zero_mean_rows():
+    unit = torch.ones(4)
+    weights = torch.tensor([1., 2., 1., 1.])
+    balanced = torch.tensor([[2., -2.], [-1., 1.], [3., -3.], [-4., 4.]])
+    ordinary = balanced + 4
+    rows = torch.stack([balanced, torch.zeros_like(balanced), ordinary]).bfloat16().requires_grad_()
+    result = _original_emphasis(rows, torch.stack([unit, unit, weights]))
+    assert result.dtype == torch.float32 and torch.equal(result[:2], rows[:2].float())
+    weighted = ordinary * weights[:, None]
+    assert torch.equal(result[2], weighted * (ordinary.mean() / weighted.mean()))
+    result[:2].sum().backward()
+    assert torch.equal(rows.grad[:2], torch.ones_like(rows[:2]))

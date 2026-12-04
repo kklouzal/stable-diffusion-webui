@@ -225,3 +225,51 @@ def test_tensor_conds_pad_exactly_as_before():
     padded = sd_samplers_cfg_denoiser.pad_cond(tensor, 2, empty)
 
     assert torch.equal(padded, torch.cat([tensor, empty.repeat((3, 2, 1))], axis=1))
+
+
+@pytest.mark.parametrize("sdxl", [False, True])
+def test_negative_prompt_batch_with_unequal_chunk_counts(sdxl):
+    def encode_rows(texts):
+        count = 2 if texts[0] == "long" else 1
+        crossattn = torch.arange(count * 77., dtype=torch.float32).reshape(1, -1, 1)
+        if not sdxl:
+            return crossattn
+        if not texts[0]:
+            return prompt_parser.ZeroedTextConditioning(crossattn=crossattn.zero_(), vector=torch.tensor([[10., 20.]]))
+        return dict(crossattn=crossattn, vector=torch.tensor([[30., 40.]]))
+
+    model = SimpleNamespace(get_learned_conditioning=encode_rows)
+    for texts in (["", "long"], ["long", ""]):
+        negative = prompt_parser.SdConditioning(texts, is_negative_prompt=True)
+        schedules = prompt_parser.get_learned_conditioning(model, negative, 4)
+        rows = prompt_parser.reconstruct_cond_batch(schedules, 1)
+        contexts = rows["crossattn"] if sdxl else rows
+        for index, text in enumerate(texts):
+            source = encode_rows([text])
+            expected = source["crossattn"][0] if sdxl else source[0]
+            assert torch.equal(contexts[index], torch.cat([expected, expected[-1:].expand(154 - len(expected), -1)]))
+            if sdxl:
+                assert torch.equal(rows["vector"][index], source["vector"][0])
+        if sdxl:
+            assert rows.zeroed_text_rows == tuple(not text for text in texts)
+
+
+def test_adaptive_solver_keeps_the_final_positive_and_negative_schedules():
+    from k_diffusion import sampling
+
+    values = {"cat": 1., "dog": 2., "red": -1., "blue": -2.}
+    model = SimpleNamespace(get_learned_conditioning=lambda texts: torch.tensor([values[text] for text in texts]).reshape(-1, 1, 1))
+    positive = prompt_parser.get_multicond_learned_conditioning(model, ["[cat:dog:1]"], 3)
+    negative = prompt_parser.get_learned_conditioning(model, ["[red:blue:1]"], 3)
+    seen = []
+
+    def evaluate(x, sigma, **kwargs):
+        step = len(seen)
+        _, c = prompt_parser.reconstruct_multicond_batch(positive, step)
+        uc = prompt_parser.reconstruct_cond_batch(negative, step)
+        seen.append((c.item(), uc.item()))
+        return x / (1 + sigma**2)
+
+    sampling.sample_dpm_adaptive(evaluate, torch.ones(1, 1, 1, 1), 0.1, 2., disable=True)
+    assert len(seen) > 4 and seen[0] == (1., -1.)
+    assert all(pair == (2., -2.) for pair in seen[2:])

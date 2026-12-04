@@ -494,3 +494,26 @@ def _hook_import_stubs():
         "sgm.modules": module("sgm.modules", package=True),
         "sgm.modules.attention": module("sgm.modules.attention", BasicTransformerBlock=basic_transformer_block),
     }
+
+
+def test_mark_preserves_zeroed_negative_padding_and_other_condition_fields(tmp_path, initialize, monkeypatch):
+    from modules import sd_models, sd_samplers_cfg_denoiser
+
+    hook = load_hook(tmp_path)
+    pp = hook.stubs["modules.prompt_parser"]
+    empty = torch.full((1, 77, 4), 0.5)
+    model_data = sd_models.SdModelData()
+    model = types.SimpleNamespace(cond_stage_model_empty_prompt=empty)
+    model.cond_stage_model_empty_prompt_clip_policy = sd_models.empty_prompt_clip_policy(model)
+    model_data.sd_model, model_data.was_loaded_at_least_once = model, True
+    monkeypatch.setattr(sd_models, "model_data", model_data)
+    denoiser = sd_samplers_cfg_denoiser.CFGDenoiser(types.SimpleNamespace())
+    leaf = pp.ZeroedTextConditioning(crossattn=torch.zeros(77, 4), vector=torch.ones(8), additional=torch.ones(1))
+    marked = hook.mark_prompt_context([[pp.ScheduledPromptConditioning(4, leaf)]], positive=False)
+    negative = pp.reconstruct_cond_batch(marked, 1)
+    _, padded = denoiser.pad_cond_uncond(torch.ones(1, 155, 4), negative)
+
+    assert torch.equal(padded["crossattn"][0, 0], torch.full((4,), -1024.))
+    assert not torch.count_nonzero(padded["crossattn"][0, 1:])
+    assert torch.equal(padded["additional"], torch.ones(1, 1))
+    assert not torch.count_nonzero(leaf["crossattn"])

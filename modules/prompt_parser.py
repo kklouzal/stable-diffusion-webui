@@ -292,31 +292,13 @@ class DictWithShape(dict):
 
 
 def reconstruct_cond_batch(c: list[list[ScheduledPromptConditioning]], current_step):
-    param = c[0][0].cond
-    is_dict = isinstance(param, dict)
-
-    if is_dict:
-        dict_cond = param
-        res = {k: torch.zeros((len(c),) + param.shape, device=param.device, dtype=param.dtype) for k, param in dict_cond.items()}
-        res = DictWithShape(res, (len(c),) + dict_cond['crossattn'].shape)
-    else:
-        res = torch.zeros((len(c),) + param.shape, device=param.device, dtype=param.dtype)
-
-    zeroed_text_rows = []
-    for i, cond_schedule in enumerate(c):
-        cond = scheduled_conditioning_at_step(cond_schedule, current_step).cond
-
-        if is_dict:
-            for k, param in cond.items():
-                res[k][i] = param
-            zeroed_text_rows.append(isinstance(cond, ZeroedTextConditioning))
-        else:
-            res[i] = cond
-
-    if is_dict:
-        res.zeroed_text_rows = tuple(zeroed_text_rows)
-
-    return res
+    rows = [scheduled_conditioning_at_step(schedule, current_step).cond for schedule in c]
+    if isinstance(rows[0], dict):
+        res = DictWithShape({key: stack_conds([row[key] for row in rows]) if key == "crossattn"
+                             else torch.stack([row[key] for row in rows]) for key in rows[0]})
+        res.zeroed_text_rows = tuple(isinstance(row, ZeroedTextConditioning) for row in rows)
+        return res
+    return stack_conds(rows)
 
 
 def scheduled_conditioning_at_step(schedules: list[ScheduledPromptConditioning], current_step):
@@ -324,7 +306,8 @@ def scheduled_conditioning_at_step(schedules: list[ScheduledPromptConditioning],
         if current_step <= entry.end_at_step:
             return entry
 
-    return schedules[0]
+    # Adaptive solvers can make more denoiser evaluations than the scheduled horizon.
+    return schedules[-1]
 
 
 def stack_conds(tensors):
