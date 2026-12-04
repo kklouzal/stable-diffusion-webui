@@ -85,8 +85,8 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                 p.lora_hashes = {}
 
             for name, item in zip(names, networks.loaded_networks):
-                if item.network_on_disk.shorthash:
-                    p.lora_hashes[name.translate(self.remove_symbols)] = item.network_on_disk.shorthash
+                if item.infotext_hash:
+                    p.lora_hashes[name.translate(self.remove_symbols)] = item.infotext_hash[:12]
 
             if p.lora_hashes:
                 p.extra_generation_params["Lora hashes"] = ', '.join(f'{k}: {v}' for k, v in p.lora_hashes.items())

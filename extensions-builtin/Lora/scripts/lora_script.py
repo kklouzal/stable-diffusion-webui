@@ -83,7 +83,7 @@ def infotext_pasted(infotext, d):
             return m.group(0)
 
         network_on_disk = networks.available_network_hash_lookup.get(shorthash)
-        if network_on_disk is None:
+        if network_on_disk is None or not network_on_disk.has_current_hash(shorthash):
             return m.group(0)
 
         return f'<lora:{network_on_disk.get_alias()}:'

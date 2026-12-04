@@ -819,12 +819,14 @@ def load_network(name, network_on_disk):
         embedding.shorthash = BundledTIHash(name)
         embeddings[emb_name] = embedding
 
-    # CPU-mapped tensors can change until the last factor or embedding is copied.
-    if cache.file_revision(os.stat(filename)) != revision:
-        raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
-
     if not net.modules and not embeddings:
         raise ValueError(f"LoRA {name}: no weights or bundled embeddings apply to the active model")
+    if isinstance(network_on_disk, network.NetworkOnDisk):
+        net.infotext_hash = network_on_disk.hash_for_source(filename, revision)
+    # CPU-mapped tensors can change until the last factor or embedding is copied. The hash must refer to that revision too.
+    if cache.file_revision(os.stat(filename)) != revision:
+        raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
+    net.source_revision = revision
     net.bundle_embeddings = embeddings
     # Keys that name no layer of the loaded model: their weights cannot be applied. ExtraNetworkLora.activate reports
     # them in the "Lora errors" infotext of every request that uses the network (cached parses included).
@@ -854,6 +856,37 @@ def purge_networks_from_memory():
 def resolve_network(name):
     """Resolve names using the same filename precedence for every activation."""
     return available_networks.get(name) if name.lower() in forbidden_network_aliases else available_network_aliases.get(name)
+
+
+def _publish_infotext_hashes(prepared):
+    """Update the catalog hash index after publication, without reading source files."""
+    global available_network_hash_lookup
+    updated = None
+    for net in prepared:
+        disk = net.network_on_disk
+        if not isinstance(disk, network.NetworkOnDisk) or available_networks.get(disk.name) is not disk or net.source_revision is None:
+            continue
+        identity = (net.source_revision, net.infotext_hash)
+        if disk._hash_identity == identity:
+            continue
+        old = disk.shorthash
+        disk._hash_identity = identity
+        new = disk.shorthash
+        if old == new:
+            continue
+        if updated is None:
+            updated = available_network_hash_lookup.copy()
+        if updated.get(old) is disk:
+            # Other catalog files can share an AddNet hash or its shortened prefix.
+            replacement = next((entry for entry in reversed(available_networks.values()) if entry is not disk and entry.shorthash == old), None)
+            if replacement is None:
+                updated.pop(old)
+            else:
+                updated[old] = replacement
+        if new:
+            updated[new] = disk
+    if updated is not None:
+        available_network_hash_lookup = updated
 
 
 def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=None):
@@ -939,9 +972,7 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
                 for source_key, _net in staged_publications:
                     openclaw_cache_epochs.observe("E12", "publish", reason="published", semantic_key=source_key)
             _publish_applied_state(prepared, emb_db=emb_db)
-
-            for net in prepared:
-                net.network_on_disk.read_hash()
+            _publish_infotext_hashes(prepared)
 
     purge_networks_from_memory()
     finished = time.perf_counter()

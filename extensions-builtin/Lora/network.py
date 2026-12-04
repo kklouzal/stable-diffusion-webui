@@ -22,15 +22,10 @@ class NetworkOnDisk:
         self.filename = filename
         self.metadata = {}
         self.is_safetensors = os.path.splitext(filename)[1].lower() == ".safetensors"
-
-        def read_metadata():
-            metadata = sd_models.read_metadata_from_safetensors(filename)
-
-            return metadata
-
+        self.catalog_revision = cache.file_revision(os.stat(filename))
         if self.is_safetensors:
             try:
-                self.metadata = cache.cached_data_for_file('safetensors-metadata', "lora/" + self.name, filename, read_metadata)
+                self.metadata = self._read_metadata(filename)
             except Exception as e:
                 errors.display(e, f"reading lora {filename}")
 
@@ -43,25 +38,53 @@ class NetworkOnDisk:
 
         self.alias = self.metadata.get('ss_output_name', self.name)
 
-        self.hash = None
-        self.shorthash = None
-        self.set_hash(
-            self.metadata.get('sshs_model_hash') or
-            hashes.sha256_from_cache(self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors) or
-            ''
-        )
+        digest = self._metadata_hash(self.metadata) or hashes.sha256_from_cache(
+            filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors,
+        ) or ""
+        if cache.file_revision(os.stat(filename)) != self.catalog_revision:
+            raise OSError(f"LoRA source changed while cataloging {filename}")
+        self._hash_identity = (self.catalog_revision, digest)
 
-    def set_hash(self, v):
-        self.hash = v
-        self.shorthash = self.hash[0:12]
+    def _read_metadata(self, filename):
+        def read_metadata():
+            return sd_models.read_metadata_from_safetensors(filename)
 
-        if self.shorthash:
-            import networks
-            networks.available_network_hash_lookup[self.shorthash] = self
+        return cache.cached_data_for_file('safetensors-metadata', "lora/" + self.name, filename, read_metadata) or {}
 
-    def read_hash(self):
-        if not self.hash:
-            self.set_hash(hashes.sha256(self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors) or '')
+    @staticmethod
+    def _metadata_hash(metadata):
+        digest = metadata.get('sshs_model_hash')
+        return digest if isinstance(digest, str) else ""
+
+    @property
+    def hash(self):
+        return self._hash_identity[1]
+
+    @property
+    def shorthash(self):
+        return self.hash[:12]
+
+    def hash_for_source(self, filename, revision):
+        """Resolve the legacy infotext hash before publication, for the source being parsed."""
+        safetensors_source = os.path.splitext(filename)[1].lower() == ".safetensors"
+        hash_revision, digest = self._hash_identity
+        if hash_revision == revision and self.is_safetensors == safetensors_source and digest:
+            return digest
+        if safetensors_source:
+            metadata = self.metadata if self.catalog_revision == revision and self.is_safetensors else self._read_metadata(filename)
+            digest = self._metadata_hash(metadata)
+            if digest:
+                return digest
+        return hashes.sha256(filename, "lora/" + self.name, use_addnet_hash=safetensors_source) or ""
+
+    def has_current_hash(self, shorthash):
+        revision, digest = self._hash_identity
+        if not digest or digest[:12] != shorthash:
+            return False
+        try:
+            return cache.file_revision(os.stat(self.filename)) == revision
+        except OSError:
+            return False
 
     def get_alias(self):
         import networks
@@ -121,6 +144,8 @@ class Network:  # LoraModule
         self.modules = {}
         self.bundle_embeddings = {}
         self.mtime = None
+        self.source_revision = None
+        self.infotext_hash = getattr(network_on_disk, "shorthash", "") or ""
         self.may_borrow_cpu_weights = False
 
         self.mentioned_name = None
