@@ -376,11 +376,16 @@ class OpenClawImportOrderTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / "modules/sd_samplers_common.py").read_text()
         top_imports = source.split("def samples_to_images_tensor", 1)[0]
         self.assertNotIn("openclaw_vae_decode_graphs", top_imports)
-        self.assertNotIn("sd_samplers,", top_imports)
+        # Startup must not import the sampler registry (the old ENSD helper was its last consumer).
+        import ast
+        for stmt in ast.parse(top_imports).body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "modules":
+                self.assertNotIn("sd_samplers", [alias.name for alias in stmt.names])
+            elif isinstance(stmt, ast.Import):
+                self.assertNotIn("modules.sd_samplers", [alias.name for alias in stmt.names])
         self.assertNotIn("sd_models", top_imports)
         decode_body = source.split("def decode_first_stage", 1)[1].split("def images_tensor_to_samples", 1)[0]
         self.assertIn("from modules import openclaw_vae_decode_graphs", decode_body)
-        self.assertIn("from modules import sd_samplers", source)
         self.assertIn("from modules import sd_models", source)
 
 

@@ -30,20 +30,20 @@ def img2imgalt(monkeypatch):
 class StubModel(torch.nn.Module):
     parameterization = "eps"
 
-    def __init__(self, sdxl):
+    def __init__(self, sdxl, device="cpu"):
         super().__init__()
         self.model = torch.nn.Module()
         self.model.diffusion_model = torch.nn.Identity()
         self.eval()
         self.sdxl = sdxl
         self.condition_offset = 0
-        self.alphas_cumprod = torch.linspace(0.9991, 0.0047, 1000)
+        self.alphas_cumprod = torch.linspace(0.9991, 0.0047, 1000, device=device)
         self.conds = []
         self.prompts = []
 
     def get_learned_conditioning(self, prompts):
         self.prompts.append(prompts)
-        rows = torch.stack([torch.full((77, 8), float(len(text) + 1 + self.condition_offset)) for text in prompts])
+        rows = torch.stack([torch.full((77, 8), float(len(text) + 1 + self.condition_offset), device=self.alphas_cumprod.device) for text in prompts])
         if self.sdxl:
             return {"crossattn": rows, "vector": rows[:, 0, :6] * 2}
         return rows
@@ -55,9 +55,9 @@ class StubModel(torch.nn.Module):
 
 
 def processing_p(model, batch_size=2):
-    latent = torch.randn(batch_size, 4, 8, 8, generator=torch.Generator().manual_seed(0))
+    latent = torch.randn(batch_size, 4, 8, 8, generator=torch.Generator().manual_seed(0)).to(model.alphas_cumprod.device)
     return SimpleNamespace(
-        init_latent=latent, image_conditioning=torch.zeros(batch_size, 5, 1, 1), sd_model=model,
+        init_latent=latent, image_conditioning=latent.new_zeros((batch_size, 5, 1, 1)), sd_model=model,
         rng=SimpleNamespace(next=lambda: torch.zeros_like(latent)),
         batch_size=batch_size, width=832, height=1216, denoising_strength=0.75,
     )
@@ -263,9 +263,9 @@ def test_fixed_latent_with_no_inversion_variance_fails_cleanly(monkeypatch, img2
 
 @pytest.mark.parametrize(("delta", "seed_field"), [(0, 19), (31337, [19, 41])])
 def test_alt_uses_current_batch_rng_for_initial_and_ancestral_noise(monkeypatch, img2imgalt, delta, seed_field):
-    from modules import rng
+    from modules import devices, rng
 
-    model = StubModel(sdxl=False)
+    model = StubModel(sdxl=False, device=devices.device)
     monkeypatch.setattr(shared, "sd_model", model, raising=False)
     monkeypatch.setitem(shared.opts.data, "randn_source", "CPU")
     monkeypatch.setitem(shared.opts.data, "eta_noise_seed_delta", delta)
