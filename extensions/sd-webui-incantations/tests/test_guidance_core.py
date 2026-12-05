@@ -683,28 +683,32 @@ class CFGCombinerTests(unittest.TestCase):
         self.assertEqual(tuple(out.shape), tuple(img.shape))
         self.assertTrue(torch.isfinite(out).all())
 
-    def test_sanf_guidance_blend_matches_stack_argmax_and_prefers_cfg_on_tie(self):
-        cfg_x = torch.tensor(
-            [
-                [[1.0, -2.0], [3.0, -4.0]],
-                [[-0.5, 0.25], [-0.75, 1.5]],
-            ]
-        )
-        pag_x = torch.tensor(
-            [
-                [[0.25, -4.0], [1.0, -8.0]],
-                [[-1.0, 0.5], [-2.0, 0.25]],
-            ]
-        )
-        omega_rt = self.cfg_combiner.sanf_gaussian_blur3(cfg_x.abs()).float()
-        omega_rs = self.cfg_combiner.sanf_gaussian_blur3(pag_x.abs()).float()
-        soft_rt = torch.softmax(omega_rt, dim=0)
-        soft_rs = torch.softmax(omega_rs, dim=0)
-        _, argmax_indices = torch.max(torch.stack([soft_rt, soft_rs], dim=0), dim=0)
-        expected = cfg_x * (argmax_indices == 0) + pag_x * (argmax_indices == 1)
+    def test_sanf_feathers_only_the_boundary_and_prefers_cfg_on_ties(self):
+        # The channels favor opposite branches. Each has a single straight edge after saliency smoothing.
+        left = torch.tensor([5., 1.])[:, None, None].expand(2, 3, 4)
+        right = left.flip(0)
+        cfg = torch.cat([left, right], dim=-1)
+        pag = cfg.flip(0)
+        side = math.exp(-0.5) / (1 + 2 * math.exp(-0.5))
+        cfg_weight = torch.tensor([1, 1, 1, 1 - side, side, 0, 0, 0])
+        weights = torch.stack((cfg_weight, 1 - cfg_weight))[:, None, :]
+        expected = cfg * weights + pag * (1 - weights)
+        actual = self.cfg_combiner._sanf_guidance_blend(cfg, pag)
+        torch.testing.assert_close(actual, expected)
+        mixed = self.cfg_combiner._sanf_guidance_blend(cfg.bfloat16(), pag)
+        torch.testing.assert_close(mixed, expected)
+        torch.testing.assert_close(actual[..., :2], expected[..., :2], rtol=0, atol=0)
+        torch.testing.assert_close(actual[..., -2:], expected[..., -2:], rtol=0, atol=0)
+        torch.testing.assert_close(self.cfg_combiner._sanf_guidance_blend(cfg, -cfg), cfg, rtol=0, atol=0)
 
-        torch.testing.assert_close(self.cfg_combiner._sanf_guidance_blend(cfg_x, pag_x), expected)
-        torch.testing.assert_close(self.cfg_combiner._sanf_guidance_blend(cfg_x, -cfg_x), cfg_x)
+    def test_sanf_mask_kernel_can_be_reused_across_autocast_scopes(self):
+        x = torch.ones(4, 4, 4)
+        self.cfg_combiner._SANF_KERNEL_CACHE.clear()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.cfg_combiner.sanf_gaussian_blur3(x)
+        out = self.cfg_combiner.sanf_gaussian_blur3(x)
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out, x)
 
     def test_cfg_combiner_wrapper_restores_only_own_wrapper(self):
         script = self.cfg_combiner.CFGCombinerScript()
@@ -816,7 +820,7 @@ class SANFCombinerTests(unittest.TestCase):
         return out, generation_params
 
     def raw_sanf_oracle(self, x_out, cond_scale):
-        """The SANF formula on the raw CFG terms: uncond + per cond a saliency choice of its CFG or PAG term."""
+        """Accumulate each condition’s feathered CFG/PAG guidance on the raw unconditional prediction."""
         uncond = x_out[-2:]
         out = uncond.clone()
         for i, conds in enumerate(self.conds_list):
@@ -825,7 +829,8 @@ class SANFCombinerTests(unittest.TestCase):
                 pag_term = (x_out[cond_index] - self.pag_x_out[cond_index]) * (weight * 4.0)
                 mask = torch.softmax(self.cfg_combiner.sanf_gaussian_blur3(cfg_term.abs()).float(), dim=0) >= \
                     torch.softmax(self.cfg_combiner.sanf_gaussian_blur3(pag_term.abs()).float(), dim=0)
-                out[i] += torch.where(mask, cfg_term, pag_term)
+                weight_map = self.cfg_combiner.sanf_gaussian_blur3(mask.float()).clamp(0, 1)
+                out[i] += torch.lerp(pag_term, cfg_term, weight_map)
         return out
 
     def test_stock_combiner_is_detected(self):

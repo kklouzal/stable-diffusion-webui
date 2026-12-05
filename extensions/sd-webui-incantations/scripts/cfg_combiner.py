@@ -29,7 +29,10 @@ def sanf_gaussian_blur3(x):
         if min(x_in.shape[-2:]) < 2:
             return x
         channels = x_in.shape[-3]
-        key = (x_in.device, x_in.dtype, channels)
+        # mm constructs the kernel in the active autocast dtype. A later call can use a different precision.
+        device_type = x_in.device.type
+        autocast_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else None
+        key = (x_in.device, x_in.dtype, channels, autocast_dtype)
         kernel = _SANF_KERNEL_CACHE.get(key)
         if kernel is None:
                 coords = torch.arange(-1, 2, device=x_in.device, dtype=torch.float32)
@@ -43,15 +46,21 @@ def sanf_gaussian_blur3(x):
 
 
 def _sanf_guidance_blend(cfg_x, pag_x):
-        """Select CFG or PAG guidance by SANF saliency without extra stacking."""
+        """Blend CFG and PAG across spatial boundaries in the per-channel saliency decision."""
         omega_rt = sanf_gaussian_blur3(cfg_x.abs()).float()
         omega_rs = sanf_gaussian_blur3(pag_x.abs()).float()
         soft_rt = torch.softmax(omega_rt, dim=0)
         soft_rs = torch.softmax(omega_rs, dim=0)
 
-        # The previous 2-way stack + argmax path selected CFG on ties because
-        # index 0 won. Keep that behavior while avoiding the stack/reduction.
-        return torch.where(soft_rt >= soft_rs, cfg_x, pag_x)
+        # Ties favor CFG. Feather the decision in latent space before applying the guidance.
+        cfg_weight = sanf_gaussian_blur3((soft_rt >= soft_rs).float())
+        # A denoiser callback can return a different precision from the perturbed PAG pass.
+        if pag_x.dtype != cfg_x.dtype:
+            dtype = torch.promote_types(pag_x.dtype, cfg_x.dtype)
+            pag_x, cfg_x = pag_x.to(dtype), cfg_x.to(dtype)
+        mixed = torch.lerp(pag_x, cfg_x, cfg_weight.to(cfg_x.dtype))
+        # Select the original vector at computed endpoints; keep the measured weights in reduced precision.
+        return torch.where(cfg_weight >= 1, cfg_x, torch.where(cfg_weight <= 0, pag_x, mixed))
 
 
 class CFGCombinerScript(UIWrapper):
