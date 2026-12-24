@@ -79,9 +79,9 @@ Environment overrides:
 | `CPUSET_CPUS` | `5-9,15-19` | `--cpuset-cpus` |
 | `COMMANDLINE_ARGS` | empty | replaces the launcher's default flags (see [Launch flags](#launch-flags)) |
 | `OPENCLAW_SDPA_BACKEND` | `cudnn,flash,efficient,math` | SDPA backend priority |
-| `OPENCLAW_CUDA_GRAPHS` | `1` | UNet CUDA graphs |
+| `OPENCLAW_CUDA_GRAPHS` | `1` | UNet CUDA graphs, captured on the second call of a setup (size, prompt length, options) |
 | `OPENCLAW_CUDA_GRAPH_CACHE_MAX` | `8` | UNet graph cache size |
-| `OPENCLAW_VAE_DECODE_GRAPHS` | `1` | VAE decode CUDA graphs |
+| `OPENCLAW_VAE_DECODE_GRAPHS` | `1` | VAE decode CUDA graphs, captured on the second decode of a setup |
 | `OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX` | `4` | VAE decode graph cache size |
 | `OPENCLAW_GN_FAST_TRANSPOSE` | `1` | Use the tiled, bit-exact NHWC -> NCHW copy for eligible CUDA GroupNorm inputs and retain their NCHW reduction. A value of `0` passes the input through to ATen, which can select a different layout and reduction on NGC 26.11. |
 | `OPENCLAW_LAYOUT_FOLDS` | `1` | elementwise ops write the layout their consumer reads, saving its copy (`modules/openclaw_layout_folds.py`; same default in the code, `0` disables) |
@@ -180,8 +180,8 @@ per shape, ControlNet and annotator loads, LoRA loads and merges, CUDA graph cap
 `OPENCLAW_WARMUP=generation-last` (run.sh's default; the code default is `off`), the server replays the last completed
 generation (`/sdapi/v1/generation/last`, see [generation-last-api.md](../generation-last-api.md)) once per size, in a
 background thread started after the API is set up (`modules/openclaw_warmup.py`). It holds the generation lock like any
-generation and releases it between the sizes, so a request arriving meanwhile waits for one replay at most; `/sdapi/v1/progress` answers throughout and shows the task id
-`openclaw-warmup`. Any other value of `OPENCLAW_WARMUP` stops the server at startup.
+generation and releases it between the sizes, so a request arriving meanwhile waits for one replay at most.
+`/sdapi/v1/progress` answers throughout and shows the task id `openclaw-warmup`. Any other value of `OPENCLAW_WARMUP` stops the server at startup.
 
 What is replayed: the stored request (sampler, scheduler, steps, CFG, denoising, seed, init image, ControlNet units
 and images, every always-on script's arguments, override settings), with:

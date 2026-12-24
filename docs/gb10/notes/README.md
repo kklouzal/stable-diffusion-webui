@@ -8,7 +8,7 @@ These notes are dated records, named `topic-YYYY-MM-DD.md`. Each one describes t
 
 | Date | Note |
 |---|---|
-| 2026-12-24 | [finalize-pass-2026-12-24.md](finalize-pass-2026-12-24.md): sampler, checkpoint, LoRA and extension fixes, faster API images and LoRA parsing, a smaller image; CPU only |
+| 2026-12-24 | [finalize-pass-2026-12-24.md](finalize-pass-2026-12-24.md): sampler, checkpoint, LoRA and extension fixes, 5-7% faster generation, loading in a quarter of the time, a smaller image |
 | 2026-10-10 | [correctness-quality-speed-pass-2-2026-10-10.md](correctness-quality-speed-pass-2-2026-10-10.md): second pass: exact GroupNorm layout kernels, startup warm-up, request-lifecycle fixes, GPU A/B on the operator's current settings |
 | 2026-10-09 | [correctness-quality-speed-pass-2026-10-09.md](correctness-quality-speed-pass-2026-10-09.md): end-to-end correctness, quality and speed pass, with GPU A/B on the operator's workload |
 | 2026-10-09 | [cleanup-pass-2026-10-09.md](cleanup-pass-2026-10-09.md): dead code, duplication and stale surfaces removed, with the bugs fixed along the way |
