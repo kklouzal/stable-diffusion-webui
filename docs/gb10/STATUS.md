@@ -53,7 +53,7 @@ host.
     Hugging Face caches under `/models/hf`
   - `PYTORCH_ALLOC_CONF=expandable_segments:True`
   - `OPENCLAW_GN_FAST_TRANSPOSE=1`, `OPENCLAW_LAYOUT_FOLDS=1` (exact GroupNorm layout kernels)
-  - `OPENCLAW_WARMUP=generation-last` (replays the last generation once after a start)
+  - `OPENCLAW_WARMUP=generation-last` (replays the last generation once per common size after a start)
 - **Text encoders** run in fp32 (autocast off, IEEE matmul); the UNet and VAE stay bf16.
 - **NHWC GroupNorm kernels** are off (`/sdapi/v1/openclaw/nhwc-groupnorm`). TeaCache is off by default.
 - **Build CPU placement.** Builds run in `gb10build.slice` (performance cores 5-9,15-19). No CPU is boot-isolated any
