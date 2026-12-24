@@ -579,6 +579,7 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
                     noise_sampler = self._chain_noise_sampler(x, stages, p)
                     noise_sampler_created = True
                 func, stage_funcname = _sampler_func_for(sampler_name)
+                self.model_wrap_cfg.chain_stage = (self.model_wrap_cfg.step, offset, stage_steps, self._stage_total_steps(sampler_name, stage_steps))
                 kwargs = self._build_stage_kwargs(p=p, func=func, funcname=stage_funcname, config=config, sigmas=stage_sigmas, stage_steps=stage_steps, noise_sampler=noise_sampler)
                 # A one-step final stage [sigma, 0] is valid for every sampler: modules/sd_samplers_extra.py makes the
                 # DPM++ 2M/3M SDE functions run it as their denoising step.

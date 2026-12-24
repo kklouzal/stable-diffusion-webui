@@ -536,8 +536,9 @@ class UnetHook(nn.Module):
         if not self.control_params:
             return
 
-        # x.sampling_step is the last completed step: it kept every start and end one step late.
-        current_sampling_percent = sampler_step(x.denoiser) / x.denoiser.steps
+        # x.sampling_step is the last completed step: it kept every start and end one step late. DPM adaptive makes more
+        # calls than the pass has steps; a unit that covers the end covers those too.
+        current_sampling_percent = min(sampler_step(x.denoiser) / x.denoiser.steps, 1.0)
         for param in self.control_params:
             param.guidance_stopped = current_sampling_percent < param.start_guidance_percent or current_sampling_percent > param.stop_guidance_percent
         if self.model is not None:

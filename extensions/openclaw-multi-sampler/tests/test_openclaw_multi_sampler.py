@@ -11,7 +11,7 @@ import pytest
 import torch
 
 # The registry-mutation watcher shared with the core sampler-registry test (test/helpers.py imports only the stdlib).
-from test.helpers import WatchingDict
+from test.helpers import WatchingDict, load_source
 
 EXT_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = EXT_ROOT.parents[1]
@@ -68,6 +68,7 @@ def _install_a1111_stubs(monkeypatch) -> None:
             self.stop_at = None
 
         def initialize(self, _p):
+            self.model_wrap_cfg.step = 0
             return {}
 
         def set_sampler_extra_args(self, p, conditioning, unconditional_conditioning, image_conditioning):
@@ -314,6 +315,31 @@ def _brownian_chain(multi, monkeypatch, samplers, switch_ats, sigmas):
     p = types.SimpleNamespace(extra_generation_params={})
     sampler._run_chain(p, torch.zeros(1), "cond", "uncond", sigmas=torch.tensor(sigmas), steps=len(sigmas) - 1)
     return created, received
+
+
+def test_every_call_of_a_chain_maps_to_its_own_step(multi, monkeypatch):
+    # Heun calls the model twice per step, Euler once; an average rate over the chain would put the stages' steps wrong.
+    sampler_step = load_source("sampler_step_under_test", "modules/sd_sampler_step.py").sampler_step
+    monkeypatch.setattr(multi.sd_samplers_kdiffusion.k_diffusion_samplers_map["Heun"], "total_steps", lambda steps: 2 * steps, raising=False)
+    sampler = multi.MultiKDiffusionSampler(None, {"name": "Multi: mixed", "samplers": ["Euler", "Heun", "Euler"], "switch_ats": [4, 6]})
+    mapped, expected = [], []
+
+    def stage(calls_per_step):
+        def run(cfg, x, sigmas=None, callback=None, **_kwargs):
+            for i in range(len(sigmas) - 1):
+                for _ in range(calls_per_step):
+                    mapped.append(sampler_step(cfg))
+                    cfg.step += 1
+                callback({"i": i})
+                expected.extend([multi.state.sampling_step] * calls_per_step)
+            return x
+        return run
+
+    monkeypatch.setattr(multi.k_diffusion.sampling, "sample_euler", stage(1))
+    monkeypatch.setattr(multi.k_diffusion.sampling, "sample_heun", stage(2))
+    p = types.SimpleNamespace(extra_generation_params={})
+    sampler._run_chain(p, torch.zeros(1), "cond", "uncond", sigmas=torch.linspace(9.0, 0.0, 10), steps=9)
+    assert mapped == expected == [0, 1, 2, 3, 4, 4, 5, 5, 6, 7, 8]
 
 
 def _per_stage_interval(sigmas):

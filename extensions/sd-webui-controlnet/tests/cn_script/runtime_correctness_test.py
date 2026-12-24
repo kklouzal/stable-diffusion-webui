@@ -580,11 +580,8 @@ class TestHiresCondsMarked(unittest.TestCase):
 class TestControlInterval(unittest.TestCase):
     """A unit covers the sampler steps from its Starting to its Ending Control Step, whole steps for two-call samplers."""
 
-    def active_steps(self, sampler_name, calls_per_step, start, end, steps=16):
-        import k_diffusion.sampling
-        from modules import script_callbacks, sd_samplers_common
-        from modules.sd_sampler_step import sampler_step
-
+    @staticmethod
+    def hooked_unit(start, end):
         unet = torch.nn.Module()
         unet.forward = lambda x, **_kwargs: x
         unit = ControlParams(
@@ -594,6 +591,14 @@ class TestControlInterval(unittest.TestCase):
             soft_injection=False, cfg_injection=False)
         net = UnetHook()
         net.hook(model=unet, sd_ldm=types.SimpleNamespace(is_sdxl=False), control_params=[unit], process=types.SimpleNamespace(sample=lambda: None))
+        return net, unit
+
+    def active_steps(self, sampler_name, calls_per_step, start, end, steps=16):
+        import k_diffusion.sampling
+        from modules import script_callbacks, sd_samplers_common
+        from modules.sd_sampler_step import sampler_step
+
+        net, unit = self.hooked_unit(start, end)
         denoiser = types.SimpleNamespace(step=0, steps=steps, total_steps=steps * calls_per_step)
         sampler = types.SimpleNamespace(stop_at=None)
         seen = {}
@@ -621,6 +626,20 @@ class TestControlInterval(unittest.TestCase):
             for start, end in ((0, 1), (0, 0.5), (0.2, 1), (0.25, 0.5), (0, 0.0)):
                 with self.subTest(sampler=sampler_name, start=start, end=end):
                     self.assertEqual(self.active_steps(sampler_name, calls_per_step, start, end), [i for i in range(16) if start <= i / 16 <= end])
+
+    def test_a_unit_that_covers_the_end_covers_the_calls_beyond_the_step_count(self):
+        # DPM adaptive chooses its own number of steps, with several calls each.
+        for end, active in ((1.0, [True] * 5), (0.9, [True] * 2 + [False] * 3)):
+            net, unit = self.hooked_unit(0.0, end)
+            seen = []
+            try:
+                for step in (0, 3, 4, 5, 12):
+                    net.guidance_schedule_handler(types.SimpleNamespace(denoiser=types.SimpleNamespace(step=step, steps=4, total_steps=4)))
+                    seen.append(not unit.guidance_stopped)
+            finally:
+                net.restore()
+            with self.subTest(end=end):
+                self.assertEqual(seen, active)
 
 
 class TestPostProcessorsBindTheirUnit(unittest.TestCase):
