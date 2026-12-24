@@ -328,3 +328,33 @@ def test_cuda_hijacked_norms_match_the_nchw_reference(cuda_switch_on, default_ru
         monkeypatch.setattr(gn_transpose, "ENABLED", False)
         expected = reference(x.contiguous())
     assert on.stride() == expected.stride() and torch.equal(on, expected)
+
+
+@pytest.mark.parametrize("shape", [(2, 8, 5, 3), (1, 8, 5, 3)])
+@pytest.mark.parametrize("memory_format", [torch.contiguous_format, torch.channels_last])
+def test_cpu_tokens_are_the_permuted_copy(shape, memory_format):
+    x = torch.randn(shape).contiguous(memory_format=memory_format)
+    tokens = gn_transpose.nchw_to_tokens(x)
+    assert tokens.is_contiguous() and torch.equal(tokens, x.flatten(2).transpose(1, 2))
+
+
+@needs_cuda
+@pytest.mark.parametrize("dtype", _CUDA_DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(2, 640, 64, 64), (2, 640, 80, 80), (2, 1280, 32, 32), (2, 1280, 40, 40), (1, 640, 64, 64), (3, 65, 7, 129), (2, 64, 1, 1)], ids=str)
+def test_cuda_tokens_equal_the_permuted_copy_bit_for_bit(cuda_switch_on, monkeypatch, shape, dtype):
+    bits = {2: torch.int16, 4: torch.int32}[torch.empty((), dtype=dtype).element_size()]
+    raw = (torch.arange(torch.Size(shape).numel(), device="cuda") * 40503).to(bits).reshape(shape)
+    launches = []
+    monkeypatch.setattr(gn_transpose, "_KERNEL", _Recording(gn_transpose._KERNEL, launches))
+    tokens = gn_transpose.nchw_to_tokens(raw.view(dtype))
+    assert tokens.is_contiguous() and torch.equal(tokens.view(bits), raw.flatten(2).transpose(1, 2))
+    assert len(launches) == (shape[0] > 1)
+
+
+class _Recording:
+    def __init__(self, kernel, launches):
+        self.kernel, self.launches = kernel, launches
+
+    def __getitem__(self, grid):
+        self.launches.append(grid)
+        return self.kernel[grid]

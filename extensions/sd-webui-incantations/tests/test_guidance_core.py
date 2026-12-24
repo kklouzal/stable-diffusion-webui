@@ -815,11 +815,12 @@ class SANFCombinerTests(unittest.TestCase):
         denoiser.total_steps = 15
         return denoiser.combine_denoised
 
-    def combine(self, original_func, sanf, x_out=None, cond_scale=6.0):
+    def combine(self, original_func, sanf, x_out=None, cond_scale=6.0, uncond_skipped=False):
         generation_params = {}
         out = self.cfg_combiner.combine_denoised_pass_conds_list(
             self.x_out if x_out is None else x_out, self.conds_list, self.uncond, cond_scale,
-            original_func=original_func, cfg_dict={"pag_params": self.pag_params(sanf)},
+            original_func=original_func,
+            cfg_dict={"pag_params": self.pag_params(sanf), "denoiser": types.SimpleNamespace(uncond_skipped=uncond_skipped)},
             generation_params=generation_params,
         )
         return out, generation_params
@@ -846,6 +847,17 @@ class SANFCombinerTests(unittest.TestCase):
         out, generation_params = self.combine(self.stock_combiner(), sanf=True)
         torch.testing.assert_close(out, self.raw_sanf_oracle(self.x_out, 6.0), rtol=0, atol=0)
         self.assertEqual(generation_params, {})
+
+    def test_sanf_keeps_all_of_pag_when_the_negative_pass_was_skipped(self):
+        # CFGDenoiser then copies each image's first cond row into its uncond row and passes the full scale on.
+        x_out = self.x_out.clone()
+        x_out[3], x_out[4] = x_out[0], x_out[2]
+        out, _ = self.combine(self.stock_combiner(), sanf=True, x_out=x_out, uncond_skipped=True)
+        expected = self.stock_combiner()(x_out, self.conds_list, self.uncond, 6.0)
+        for i, conds in enumerate(self.conds_list):
+            for cond_index, weight in conds:
+                expected[i] += (x_out[cond_index] - self.pag_x_out[cond_index]) * (weight * 4.0)
+        torch.testing.assert_close(out, expected, rtol=1e-6, atol=1e-5)
 
     def test_sanf_overriding_dynamic_thresholding_is_recorded(self):
         out, generation_params = self.combine(self.dt_combiner(), sanf=True)

@@ -460,8 +460,8 @@ def test_cuda_tiled_group_norm_add_matches_aten_bits_through_graph_replay(monkey
     tiled = folds._tiled_group_norm_add
     selected = []
 
-    def track_dispatch(value, embedding):
-        out = tiled(value, embedding)
+    def track_dispatch(*args):
+        out = tiled(*args)
         selected.append(out is not None)
         return out
 
@@ -505,8 +505,8 @@ def test_cuda_tiled_group_norm_add_ineligible_broadcasts_still_use_aten_nchw(mon
     tiled = folds._tiled_group_norm_add
     selected = []
 
-    def track_dispatch(value, embedding):
-        out = tiled(value, embedding)
+    def track_dispatch(*args):
+        out = tiled(*args)
         selected.append(out is not None)
         return out
 
@@ -525,13 +525,16 @@ def test_cuda_tiled_group_norm_add_ineligible_broadcasts_still_use_aten_nchw(mon
 
 
 @needs_cuda
-@pytest.mark.parametrize("channels,out_channels,size", [(320, 320, 160), (320, 640, 80), (640, 640, 80), (640, 1280, 40), (1280, 1280, 40), (2560, 1280, 40), (1920, 1280, 40)])
-def test_cuda_resblock_is_bitwise_unchanged(upstream, default_runtime, channels, out_channels, size):
-    """SDXL UNet/ControlNet ResBlocks at n-w1 latent sizes (160² latents, CFG batch 2), bf16 autocast, bf16-native norms."""
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("latent", [128, 160])
+@pytest.mark.parametrize("channels,out_channels,scale", [(320, 320, 1), (320, 640, 2), (640, 640, 2), (640, 1280, 4), (1280, 1280, 4), (2560, 1280, 4), (1920, 1280, 4)])
+def test_cuda_resblock_is_bitwise_unchanged(upstream, default_runtime, channels, out_channels, scale, latent, rows):
+    """SDXL UNet/ControlNet ResBlocks at 1024² and 1280², with and without a negative row, bf16 autocast, bf16-native norms."""
+    size = latent // scale
     block = _cuda(sgm_openaimodel.ResBlock(channels, 1280, 0.0, out_channels=out_channels))
     reference = copy.deepcopy(block)
-    x = _cuda_input((2, channels, size, size))
-    emb = _cuda_input((2, 1280), 1, torch.contiguous_format)
+    x = _cuda_input((rows, channels, size, size))
+    emb = _cuda_input((rows, 1280), 1, torch.contiguous_format)
     with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
         off = reference(x, emb)
         _install(upstream)
@@ -540,9 +543,11 @@ def test_cuda_resblock_is_bitwise_unchanged(upstream, default_runtime, channels,
 
 
 @needs_cuda
-@pytest.mark.parametrize("channels,out_channels,size", [(128, 128, 1280), (256, 128, 1280), (256, 256, 640), (512, 256, 640), (512, 512, 320), (512, 512, 160)])
-def test_cuda_vae_resnet_block_is_bitwise_unchanged(upstream, channels, out_channels, size):
-    """sgm VAE ResnetBlocks at the n-w1 1280² decode sizes, autocast off as the VAE runs."""
+@pytest.mark.parametrize("image", [1024, 1280])
+@pytest.mark.parametrize("channels,out_channels,scale", [(128, 128, 1), (256, 128, 1), (256, 256, 2), (512, 256, 2), (512, 512, 4), (512, 512, 8)])
+def test_cuda_vae_resnet_block_is_bitwise_unchanged(upstream, channels, out_channels, scale, image):
+    """sgm VAE ResnetBlocks at the 1024² and 1280² decode sizes, autocast off as the VAE runs."""
+    size = image // scale
     block = _cuda(sgm_vae.ResnetBlock(in_channels=channels, out_channels=out_channels, dropout=0.0, temb_channels=0))
     reference = copy.deepcopy(block)
     x = _cuda_input((1, channels, size, size))
@@ -551,3 +556,62 @@ def test_cuda_vae_resnet_block_is_bitwise_unchanged(upstream, channels, out_chan
         _install(upstream)
         on = block(x, None)
     assert on.stride() == off.stride() and torch.equal(on, off)
+
+
+@needs_cuda
+@pytest.mark.parametrize("kind", ["bias", "bias, embedding", "bias, NHWC skip", "bias, NCHW skip"])
+def test_cuda_tiled_bias_folds_match_aten_bits(kind):
+    """The convolution's bias is added first and rounded, as ATen does, over an odd spatial tail and every finite bf16 value."""
+    if not folds.openclaw_gb10_triton.torch_build_supported() or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None:
+        pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
+    shape = (2, 1280, 41, 41)
+    values = torch.arange(-32768, 32768, device="cuda", dtype=torch.int32).to(torch.int16).view(BF16)
+    values = values[values.isfinite()]
+
+    def tensor(shape, step, memory_format=torch.contiguous_format):
+        index = torch.arange(prod(shape), device="cuda") * step % len(values)
+        return values[index].reshape(shape).contiguous(memory_format=memory_format)
+
+    h, bias = tensor(shape, 1, CL), tensor((1280,), 7919)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
+        biased = h + bias.view(1, -1, 1, 1)
+        if "skip" in kind:
+            skip = tensor(shape, 104729, CL if "NHWC" in kind else torch.contiguous_format)
+            expected, actual = skip + biased, folds._tiled_bias_and_skip(skip, h, bias)
+        else:
+            other = tensor((2, 1280, 1, 1), 15485863) if "embedding" in kind else None
+            expected, actual = (biased if other is None else biased + other).contiguous(), folds._tiled_group_norm_add(h, other, bias)
+    assert actual is not None and actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@needs_cuda
+def test_cuda_conv_defers_its_bias_only_when_nothing_else_reads_the_output(default_runtime, monkeypatch):
+    if not folds.openclaw_gb10_triton.torch_build_supported():
+        pytest.skip("requires the validated GB10 build")
+    conv = _cuda(torch.nn.Conv2d(320, 320, 3, padding=1))
+    x = _cuda_input((2, 320, 32, 32))
+    with torch.inference_mode():
+        expected = conv(x)
+        y, bias = folds.conv_deferring_bias(conv, x)
+        assert bias is conv.bias and not torch.equal(y, expected)
+        assert torch.equal(folds._add_bias(y, bias), expected)
+        assert "_conv_forward" not in vars(conv)
+
+        seen = []
+        handle = conv.register_forward_hook(lambda _m, _args, out: seen.append(out.clone()))
+        y, bias = folds.conv_deferring_bias(conv, x)
+        handle.remove()
+        assert bias is None and torch.equal(y, expected) and torch.equal(seen[0], expected)
+
+        monkeypatch.setattr(folds.shared.opts, "lora_functional", True)
+        assert folds.conv_deferring_bias(conv, x)[1] is None
+    assert folds.conv_deferring_bias(conv, x)[1] is None  # autograd records the stock convolution
+
+
+def test_cpu_conv_keeps_its_bias():
+    conv = torch.nn.Conv2d(64, 64, 3).to(BF16).to(memory_format=CL)
+    x = _input((1, 64, 8, 12))
+    with torch.no_grad():
+        y, bias = folds.conv_deferring_bias(conv, x)
+        assert bias is None and torch.equal(y, conv(x))

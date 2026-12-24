@@ -26,6 +26,7 @@ import ldm.modules.diffusionmodules.model as ldm_vae  # noqa: E402
 import ldm.modules.diffusionmodules.util as ldm_util  # noqa: E402
 import sgm.modules.attention as sgm_attention  # noqa: E402
 import sgm.modules.diffusionmodules.model as sgm_vae  # noqa: E402
+import sgm.modules.diffusionmodules.openaimodel as sgm_openaimodel  # noqa: E402
 import sgm.modules.diffusionmodules.util as sgm_util  # noqa: E402
 
 BF16 = torch.bfloat16
@@ -474,3 +475,23 @@ def test_open_clip_gelu_upcast_returns_the_input_dtype(monkeypatch):
     assert gelu(x).dtype == torch.float32
     torch.testing.assert_close(gelu(x), torch.nn.functional.gelu(x))
     assert gelu(x.to(torch.bfloat16)).dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("rows,channels,size", [(2, 1280, 32), (2, 1280, 40), (2, 640, 64), (1, 640, 80)])
+def test_unet_upsample_keeps_the_values_without_a_float32_round_trip(default_runtime, monkeypatch, device, rows, channels, size):
+    if device == "cpu":
+        channels, size = channels // 20, size // 4
+    layer = sgm_openaimodel.Upsample(channels, True).eval()
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=torch.Generator().manual_seed(3)) * 0.05)
+    layer = layer.to(device, torch.bfloat16).to(memory_format=torch.channels_last)
+    x = torch.randn(rows, channels, size, size, generator=torch.Generator().manual_seed(4)).to(device, torch.bfloat16)
+    interpolate, dtypes = torch.nn.functional.interpolate, []
+    monkeypatch.setattr(torch.nn.functional, "interpolate", lambda x, **kwargs: dtypes.append(x.dtype) or interpolate(x, **kwargs))
+    with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16):
+        expected = layer.conv(interpolate(x.float(), scale_factor=2, mode="nearest"))
+        actual = layer(x)
+    assert dtypes == [torch.bfloat16]
+    assert torch.equal(actual, expected) and actual.dtype == expected.dtype

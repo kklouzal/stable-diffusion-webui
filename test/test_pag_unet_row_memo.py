@@ -637,6 +637,7 @@ def test_pag_skip_uncond_main_pass_replays_cond_rows():
     pag_calls = [call for call in harness.unet_calls if call[3]]
     assert [call[0].shape[0] for call in main_calls] == [1]
     assert [call[0].shape[0] for call in pag_calls] == [1]
+    assert harness.denoiser.uncond_skipped  # SANF keeps all of PAG
     assert torch.equal(harness.pag_params.pag_x_out, oracle_pag_cond_rows(harness, main_calls, 1))
 
 
@@ -1072,7 +1073,8 @@ def _restrict_controlnet_stage(harness, restriction):
         assert restriction == "high_only_low_pass"
         harness.process.is_hr_pass = False
         param.hr_option = harness.enums.HiResFixOption.HIGH_RES_ONLY
-    harness.unet_hook.guidance_schedule_handler(types.SimpleNamespace(sampling_step=step, total_sampling_steps=4))
+    denoiser = types.SimpleNamespace(step=step, steps=4, total_steps=4)
+    harness.unet_hook.guidance_schedule_handler(types.SimpleNamespace(denoiser=denoiser))
 
 
 @pytest.mark.parametrize("preprocessor", ["inpaint_only", "tile_colorfix", "tile_colorfix+sharp"])

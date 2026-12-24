@@ -436,3 +436,42 @@ def test_cuda_float32_and_grad_keep_the_eager_path():
     finally:
         fused.fused_geglu = real
     assert calls == []
+
+
+# --- feed-forward in parts ---------------------------------------------------------------------------------------------
+
+def _feed_forward(width, device="cpu"):
+    generator = torch.Generator().manual_seed(5)
+    layer = sgm_attention.FeedForward(width, glu=True).eval()
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator) * width ** -0.5)
+    return layer.to(device, BF16)
+
+
+def test_cpu_feed_forward_runs_whole(monkeypatch):
+    layer = _feed_forward(640)
+    x = torch.randn(2, 1024, 640).to(BF16)
+    monkeypatch.setattr(torch.Tensor, "tensor_split", lambda *_args: pytest.fail("the parts were measured on CUDA only"))
+    with torch.no_grad():
+        assert layer(x).shape == x.shape
+
+
+@needs_cuda
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("tokens,width", [(4096, 640), (6400, 640), (1024, 1280), (1600, 1280)], ids=["1024-640", "1280-640", "1024-1280", "1280-1280"])
+def test_cuda_feed_forward_in_parts_is_bitwise_equal(monkeypatch, batch, tokens, width):
+    if not fused.openclaw_gb10_triton.torch_build_supported() or not fused.openclaw_gb10_triton.device_supported(0):
+        pytest.skip("cuBLAS's row-count behaviour was measured on the validated GB10 build")
+    layer = _feed_forward(width, "cuda")
+    x = torch.randn(batch, tokens, width, generator=torch.Generator("cuda").manual_seed(6), device="cuda").to(BF16)
+    rows = []
+    kernel = fused.fused_geglu
+    monkeypatch.setattr(fused, "fused_geglu", lambda h: rows.append(h.shape[:-1].numel()) or kernel(h))
+    with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
+        whole = _condfunc(sgm_attention.FeedForward.forward)._CondFunc__orig_func(layer, x)
+        rows.clear()
+        parts = layer(x)
+    assert torch.equal(parts, whole) and parts.stride() == whole.stride()
+    count = max(1, batch * tokens // 700)
+    assert len(rows) == count and sum(rows) == batch * tokens and max(rows) - min(rows) <= 1

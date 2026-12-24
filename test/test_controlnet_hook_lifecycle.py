@@ -457,6 +457,7 @@ def _hook_import_stubs():
         "scripts.controlnet_lllite": module("scripts.controlnet_lllite", clear_all_lllite=lambda: None),
         "modules": module("modules", package=True, sd_unet_row_memo=row_memo),
         "modules.sd_unet_row_memo": row_memo,
+        "modules.sd_sampler_step": load_source("modules.sd_sampler_step", "modules/sd_sampler_step.py"),
         "modules.openclaw_cache_epochs": module("modules.openclaw_cache_epochs"),
         "modules.openclaw_cuda_graphs": module("modules.openclaw_cuda_graphs"),
         "modules.openclaw_layout_folds": module("modules.openclaw_layout_folds", controlnet_decoder_join=lambda *_args: None),
