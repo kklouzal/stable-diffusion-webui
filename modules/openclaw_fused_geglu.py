@@ -23,6 +23,9 @@ test/test_openclaw_fused_geglu.py pins the generated PTX on CPU, checks that the
 ATen's own GELU kernels in libtorch_cuda (the sm_120 SASS that GB10 runs) and, on the GPU, compares every bf16 and fp16
 gate and multiplicand value against the eager path.
 
+The sgm feed-forward also runs in equal parts of its token rows (feed_forward): the projection's output, 8 times the
+size of its input, is read back by the kernel while it is still in the cache.
+
 Scope: CUDA bf16/fp16 tensors that do not need autograd (inference). Everything else, including the upcast-sampling
 path and CPU, runs the original forward. OPENCLAW_FUSED_GEGLU=0 (read once at import) restores the original forward
 everywhere.
@@ -36,7 +39,7 @@ import re
 import torch
 import torch.nn.functional as F
 
-from modules import devices, openclaw_env, openclaw_gb10_triton
+from modules import devices, openclaw_env, openclaw_gb10_triton, openclaw_nhwc_groupnorm, shared
 from modules.sd_hijack_utils import CondFunc
 
 ENABLED = openclaw_env.env_bool("OPENCLAW_FUSED_GEGLU", True)
@@ -134,6 +137,32 @@ def geglu_forward(orig_func, self, x):
     return x * F.gelu(gate)
 
 
+# Rows per part, and the widths it was measured for. cuBLAS chooses the GEMM kernel by the row count and at 128 rows or
+# fewer another one rounds differently, so the parts are equal: none has fewer rows than this. From 400 to 1,700 rows
+# every part matched the whole call bit for bit.
+_FEED_FORWARD_ROWS = 700
+_FEED_FORWARD_WIDTHS = (640, 1280)
+
+
+def _plain_bf16_linear(module) -> bool:
+    return type(module) is torch.nn.Linear and type(module.weight.data) is torch.Tensor and module.weight.dtype == torch.bfloat16
+
+
+def feed_forward(orig_func, self, x):
+    """sgm FeedForward.forward, a row-wise function, on equal parts of the rows."""
+    parts = x.shape[0] * x.shape[1] // _FEED_FORWARD_ROWS if x.dim() == 3 else 0
+    if (
+        parts < 2 or x.shape[2] not in _FEED_FORWARD_WIDTHS or x.dtype != torch.bfloat16 or not fusable(x) or torch.is_grad_enabled()
+        or len(self.net) != 3 or not _plain_bf16_linear(getattr(self.net[0], "proj", None)) or not _plain_bf16_linear(self.net[2])
+        or (self.net[1].training and self.net[1].p > 0) or getattr(shared.opts, "lora_functional", False)
+        or openclaw_nhwc_groupnorm.has_forward_hooks(self.net, *self.net, self.net[0].proj)
+        or not openclaw_gb10_triton.torch_build_supported() or not openclaw_gb10_triton.device_supported(x.device.index)
+    ):
+        return orig_func(self, x)
+    rows = x.view(-1, x.shape[2])
+    return torch.cat([orig_func(self, part) for part in rows.tensor_split(parts)]).view(x.shape)
+
+
 def geglu_cond(orig_func, self, x):
     # Upcast sampling runs GEGLU in float32 through its own CondFunc (sd_hijack_unet); leave that path untouched.
     return x.is_cuda and not devices.unet_needs_upcast
@@ -145,3 +174,4 @@ def install():
         return
     CondFunc('sgm.modules.attention.GEGLU.forward', geglu_forward, geglu_cond)
     CondFunc('ldm.modules.attention.GEGLU.forward', geglu_forward, geglu_cond)
+    CondFunc('sgm.modules.attention.FeedForward.forward', feed_forward, geglu_cond)

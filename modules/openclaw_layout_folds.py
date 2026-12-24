@@ -7,6 +7,9 @@ NCHW on the covered CUDA paths. The folds write each elementwise result in the l
   copies an NCHW input with input.contiguous(channels_last) first; on a channels_last input that is a no-op, so the conv
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
 - add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
+- conv_deferring_bias: ATen adds a cuDNN convolution's bias in a pass of its own over the whole output. The blocks take
+  the output without it, and the pass that reads the output next (add_for_group_norm, add_skip) adds it first, with the
+  same intermediate rounding.
 - controlnet_decoder_join: write the decoder skip sum into the same output layout as the stock concatenation.
 The folded ops keep the ATen values while writing the consumer's layout. For eligible BF16 tensors on the validated
 GB10 build, tiled SiLU and timestep-add kernels replace the strided writes with coalesced loads and stores.
@@ -33,7 +36,7 @@ import sgm.modules.diffusionmodules.model as sgm_vae
 import torch
 import torch.nn.functional as F
 
-from modules import openclaw_env, openclaw_gb10_triton, openclaw_nhwc_groupnorm as nhwc_group_norm, shared
+from modules import openclaw_env, openclaw_gb10_triton, openclaw_gn_transpose as gn_transpose, openclaw_nhwc_groupnorm as nhwc_group_norm, shared
 from modules.sd_hijack_utils import CondFunc
 
 ENV_NAME = "OPENCLAW_LAYOUT_FOLDS"
@@ -43,12 +46,14 @@ _CL = torch.channels_last
 _TORCH_SILU_FORWARD = torch.nn.SiLU.forward
 _SILU_BLOCK_C = 64
 _SILU_BLOCK_HW = 128
-_SILU_MIN_ELEMENTS = 2 * 320 * 128 * 128  # Smallest measured profitable shape.
-_SILU_MIN_PIXELS = 64 * 64  # Smallest spatial extent exercised by the integrated runs.
+# The kernels win from this many elements on (320 to 1280 channels, one and two rows); at half of it ATen does.
+_SILU_MIN_ELEMENTS = 1280 * 32 * 32
+_SILU_MIN_PIXELS = 24 * 24  # Smallest measured spatial extent above it.
 _ADD_TILE = 64
-_ADD_MIN_ELEMENTS = 2 * 1280 * 40 * 40  # Smallest screened add volume and spatial extent.
-_ADD_MIN_PIXELS = 40 * 40
-_DECODER_MIN_PIXELS = 40 * 40  # Smallest decoder shape included in native screening.
+_ADD_MIN_ELEMENTS = 1280 * 32 * 32
+_ADD_MIN_PIXELS = 24 * 24
+_CONV_FORWARD = torch.nn.Conv2d._conv_forward
+_DECODER_MIN_PIXELS = (40 * 40, 24 * 24)  # For one and two samples. One small NCHW sample is faster in ATen.
 
 
 @cache
@@ -90,7 +95,7 @@ def controlnet_decoder_join(left, skip, residual):
     pixels = rows * cols
     device = left.device
     if (
-        n not in (1, 2) or rows <= 1 or cols <= 1 or pixels < _DECODER_MIN_PIXELS
+        n not in (1, 2) or rows <= 1 or cols <= 1 or pixels < _DECODER_MIN_PIXELS[n - 1]
         or left_c not in (320, 640, 1280) or skip_c not in (320, 640, 1280)
         or skip.shape != (n, skip_c, rows, cols) or residual.shape != skip.shape
         or not left.is_cuda or skip.device != device or residual.device != device
@@ -152,30 +157,26 @@ def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
     return out
 
 
-def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor) -> torch.Tensor | None:
-    """Try a CUDA BF16 timestep add using the stock fold's dense NCHW destination."""
+def _tiled_add_grid(h: torch.Tensor, *others: torch.Tensor):
+    """The add kernels and their grid for a dense channels_last CUDA BF16 `h` and its dense BF16 addends, else None."""
     if (
-        not openclaw_gb10_triton.torch_build_supported() or type(h) is not torch.Tensor or type(other) is not torch.Tensor
-        or torch.is_grad_enabled() or h.ndim != 4 or h.numel() < _ADD_MIN_ELEMENTS
-        or not h.is_cuda or other.device != h.device or h.dtype != torch.bfloat16 or other.dtype != torch.bfloat16
-        or h.layout != torch.strided or other.layout != torch.strided or h.is_neg() or other.is_neg()
+        not openclaw_gb10_triton.torch_build_supported() or type(h) is not torch.Tensor
+        or torch.is_grad_enabled() or h.ndim != 4 or h.numel() < _ADD_MIN_ELEMENTS or not h.is_cuda
+        or any(type(t) not in (torch.Tensor, torch.nn.Parameter) or t.device != h.device or t.dtype != torch.bfloat16
+               or t.layout != torch.strided or t.is_neg() for t in (h, *others))
     ):
         return None
 
     n, c, rows, cols = h.shape
     pixels = rows * cols
-    if (
-        pixels < _ADD_MIN_PIXELS or c % _ADD_TILE
-        or h.stride() != (pixels * c, 1, cols * c, c)
-        or other.shape != (n, c, 1, 1) or other.stride() != (c, 1, 1, 1)
-    ):
+    if pixels < _ADD_MIN_PIXELS or c % _ADD_TILE or h.stride() != (pixels * c, 1, cols * c, c):
         return None
     grid = ((pixels + _ADD_TILE - 1) // _ADD_TILE, c // _ADD_TILE, n)
     if grid[0] >= 2**31 or grid[1] > 65535 or grid[2] > 65535:
         return None
     if any(
         t.data_ptr() % 16 or (t.storage_offset() + t.numel()) * t.element_size() > t.untyped_storage().nbytes()
-        for t in (h, other)
+        for t in (h, *others)
     ):
         return None
     if h.device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(h.device.index):
@@ -183,15 +184,79 @@ def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor) -> torch.Tensor 
     config = _layout_fold_kernels()
     if config is None:
         return None
+    return *config, grid
 
-    kernels, extern_libs = config
+
+def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor | None, bias: torch.Tensor | None = None) -> torch.Tensor | None:
+    """Try the CUDA BF16 bias and timestep adds (either can be absent) using the stock fold's dense NCHW destination."""
+    if other is not None and (other.ndim != 4 or other.shape != (*h.shape[:2], 1, 1) or other.stride() != (h.shape[1], 1, 1, 1)):
+        return None
+    ready = _tiled_add_grid(h, *(t for t in (other, bias) if t is not None))
+    if ready is None:
+        return None
+
+    kernels, extern_libs, grid = ready
+    _, c, rows, cols = h.shape
     # Allocating a new contiguous destination keeps it disjoint from both inputs and in the current stream's pool.
     out = torch.empty(h.shape, dtype=h.dtype, device=h.device)
     kernels.channels_last_add_to_nchw[grid](
-        h, other, out, c, pixels, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
+        h, h if bias is None else bias, h if other is None else other, out, c, rows * cols,
+        BIAS=bias is not None, EMBEDDING=other is not None, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
         extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
     )
     return out
+
+
+def _tiled_bias_and_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor) -> torch.Tensor | None:
+    """Try skip + (h + bias) for a dense skip operand of h's shape in either layout, which the result keeps."""
+    if skip.shape != h.shape or (skip_nhwc := _decoder_nhwc(skip)) is None:
+        return None
+    ready = _tiled_add_grid(h, skip, bias)
+    if ready is None:
+        return None
+
+    kernels, extern_libs, grid = ready
+    _, c, rows, cols = h.shape
+    out = torch.empty(h.shape, dtype=h.dtype, device=h.device, memory_format=_CL if skip_nhwc else torch.contiguous_format)
+    kernels.channels_last_bias_and_skip[grid](
+        h, bias, skip, out, c, rows * cols, SKIP_NCHW=not skip_nhwc, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
+        extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
+    )
+    return out
+
+
+def conv_deferring_bias(conv: torch.nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """conv(x) without its bias, and the bias that is still to be added; None where conv(x) is complete.
+
+    Only the innermost call loses the bias: the Lora extension's Conv2d patch (which can replace the bias) and circular
+    padding run. Hooks and functional LoRA read the finished output, so they keep the stock call."""
+    if (
+        type(conv) is not torch.nn.Conv2d or conv.bias is None or not x.is_cuda or x.dtype != torch.bfloat16
+        or conv.weight.dtype != torch.bfloat16 or conv.bias.dtype != torch.bfloat16 or not nhwc_group_norm.is_nhwc(conv.weight) or conv.out_channels % _ADD_TILE
+        or torch.is_grad_enabled() or getattr(shared.opts, "lora_functional", False)
+        or nhwc_group_norm.has_forward_hooks(conv) or "_conv_forward" in vars(conv) or torch.nn.Conv2d._conv_forward is not _CONV_FORWARD
+        or not openclaw_gb10_triton.torch_build_supported() or openclaw_gb10_triton.torch_dispatch_intercepted()
+    ):
+        return conv(x), None
+
+    deferred = None
+
+    def without_bias(x, weight, bias):
+        nonlocal deferred
+        deferred = bias
+        return _CONV_FORWARD(conv, x, weight, None)
+
+    conv.__dict__["_conv_forward"] = without_bias
+    try:
+        y = conv(x)
+    finally:
+        del conv.__dict__["_conv_forward"]
+    return y, deferred
+
+
+def _add_bias(h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """What ATen's convolution does with the bias."""
+    return h if bias is None else h.add_(bias.view(1, -1, 1, 1))
 
 
 def _gn_reads_nchw(x: torch.Tensor) -> bool:
@@ -218,21 +283,37 @@ def silu_for_conv(x: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
     return F.silu(x)
 
 
-def add_for_group_norm(h: torch.Tensor, other: torch.Tensor, norm: torch.nn.Module) -> torch.Tensor:
-    """h + other, written NCHW when GroupNorm `norm` (called next on it) reads an NCHW copy of a channels_last h."""
+def add_for_group_norm(h: torch.Tensor, other: torch.Tensor, norm: torch.nn.Module, bias: torch.Tensor | None = None) -> torch.Tensor:
+    """(h + bias) + other, written NCHW when GroupNorm `norm` (called next on it) reads an NCHW copy of a channels_last h."""
     if (
         isinstance(norm, torch.nn.GroupNorm)
         and nhwc_group_norm.is_nhwc(h)
         and _gn_reads_nchw(h)
     ):
         if openclaw_gb10_triton.torch_dispatch_intercepted():
-            return (h + other).contiguous()
-        tiled = _tiled_group_norm_add(h, other)
+            return (_add_bias(h, bias) + other).contiguous()
+        tiled = _tiled_group_norm_add(h, other, bias)
         if tiled is not None:
             return tiled
+        h = _add_bias(h, bias)
         if torch.broadcast_shapes(h.shape, other.shape) == h.shape:
             return torch.add(h, other, out=torch.empty(h.shape, dtype=torch.result_type(h, other), device=h.device))
-    return h + other
+        return h + other
+    return _add_bias(h, bias) + other
+
+
+def bias_for_group_norm(h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """h + bias for a GroupNorm that reads an NCHW copy of a channels_last h (modules/openclaw_gn_transpose.py makes it)."""
+    if bias is not None and gn_transpose.ENABLED and (tiled := _tiled_group_norm_add(h, None, bias)) is not None:
+        return tiled
+    return _add_bias(h, bias)
+
+
+def add_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """skip + (h + bias)"""
+    if bias is not None and (tiled := _tiled_bias_and_skip(skip, h, bias)) is not None:
+        return tiled
+    return skip + _add_bias(h, bias)
 
 
 def _plain_silu(module: torch.nn.Module) -> bool:
@@ -256,13 +337,13 @@ def sgm_resblock_forward(orig_func, self, x, emb):
         or nhwc_group_norm.has_forward_hooks(in_layers, out_layers, in_layers[1], out_layers[1])
     ):
         return orig_func(self, x, emb)
-    h = in_layers[2](silu_for_conv(in_layers[0](x), in_layers[2]))
+    h, bias = conv_deferring_bias(in_layers[2], silu_for_conv(in_layers[0](x), in_layers[2]))
     emb_out = self.emb_layers(emb).type(h.dtype)
     while len(emb_out.shape) < len(h.shape):
         emb_out = emb_out[..., None]
-    h = add_for_group_norm(h, emb_out, out_layers[0])
-    h = out_layers[3](out_layers[2](silu_for_conv(out_layers[0](h), out_layers[3])))
-    return self.skip_connection(x) + h
+    h = add_for_group_norm(h, emb_out, out_layers[0], bias)
+    h, bias = conv_deferring_bias(out_layers[3], out_layers[2](silu_for_conv(out_layers[0](h), out_layers[3])))
+    return add_skip(self.skip_connection(x), h, bias)
 
 
 def sgm_vae_resnet_block_forward(orig_func, self, x, temb, **kwargs):
@@ -271,11 +352,12 @@ def sgm_vae_resnet_block_forward(orig_func, self, x, temb, **kwargs):
     # sgm_vae.nonlinearity is read per call: sd_hijack.apply_optimizations swaps it.
     if kwargs or temb is not None or sgm_vae.nonlinearity is not F.silu or torch.is_grad_enabled() or not _inactive_dropout(self.dropout):
         return orig_func(self, x, temb, **kwargs)
-    h = self.conv1(silu_for_conv(self.norm1(x), self.conv1))
-    h = self.conv2(self.dropout(silu_for_conv(self.norm2(h), self.conv2)))
+    h, bias = conv_deferring_bias(self.conv1, silu_for_conv(self.norm1(x), self.conv1))
+    h = bias_for_group_norm(h, bias)
+    h, bias = conv_deferring_bias(self.conv2, self.dropout(silu_for_conv(self.norm2(h), self.conv2)))
     if self.in_channels != self.out_channels:
         x = self.conv_shortcut(x) if self.use_conv_shortcut else self.nin_shortcut(x)
-    return x + h
+    return add_skip(x, h, bias)
 
 
 def install():

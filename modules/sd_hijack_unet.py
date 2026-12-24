@@ -92,7 +92,7 @@ def spatial_transformer_forward(_, self, x: torch.Tensor, context=None):
     x = self.norm(x)
     if not self.use_linear:
         x = self.proj_in(x)
-    x = x.permute(0, 2, 3, 1).reshape(b, h * w, c)
+    x = gn_transpose.nchw_to_tokens(x)
     if self.use_linear:
         x = self.proj_in(x)
     for i, block in enumerate(self.transformer_blocks):
@@ -126,7 +126,7 @@ def sgm_spatial_transformer_forward(_, self, x, context=None):
     x = self.norm(x)
     if not self.use_linear:
         x = self.proj_in(x)
-    x = x.permute(0, 2, 3, 1).reshape(b, h * w, -1).contiguous()
+    x = gn_transpose.nchw_to_tokens(x)
     if self.use_linear:
         x = self.proj_in(x)
     for i, block in enumerate(self.transformer_blocks):
@@ -145,6 +145,25 @@ def sgm_spatial_transformer_forward(_, self, x, context=None):
     if not self.use_linear:
         x = self.proj_out(x)
     return x + x_in
+
+
+def upsample_forward(orig_func, self, x):
+    """UNet Upsample.forward without autocast's float32 round trip: nearest only copies values, and the convolution casts
+    them back to the dtype they came in. A channels_last convolution would copy its input to channels_last after the
+    upsampling, so x is copied before it, at a quarter of the size."""
+    kind = x.device.type
+    if (
+        self.dims != 2 or not self.use_conv or torch.is_grad_enabled() or devices.unet_needs_upcast
+        or not torch.is_autocast_enabled(kind) or x.dtype != torch.get_autocast_dtype(kind)
+    ):
+        return orig_func(self, x)
+    assert x.shape[1] == self.channels
+    # Functional LoRA also runs its own NCHW convolutions on this input.
+    if type(self.conv) is torch.nn.Conv2d and nhwc_group_norm.is_nhwc(self.conv.weight) and not getattr(shared.opts, "lora_functional", False):
+        x = x.contiguous(memory_format=torch.channels_last)
+    with torch.autocast(kind, enabled=False):
+        x = torch.nn.functional.interpolate(x, scale_factor=getattr(self, "scale_factor", 2), mode="nearest")
+    return self.conv(x)
 
 
 # bf16-native UNet norms. Under --precision autocast, CUDA autocast runs group_norm and layer_norm in fp32: every UNet
@@ -351,6 +370,8 @@ unet_needs_upcast = lambda *args, **kwargs: devices.unet_needs_upcast
 CondFunc('ldm.modules.diffusionmodules.openaimodel.timestep_embedding', timestep_embedding)
 CondFunc('ldm.modules.attention.SpatialTransformer.forward', spatial_transformer_forward)
 CondFunc('sgm.modules.attention.SpatialTransformer.forward', sgm_spatial_transformer_forward)
+CondFunc('ldm.modules.diffusionmodules.openaimodel.Upsample.forward', upsample_forward)
+CondFunc('sgm.modules.diffusionmodules.openaimodel.Upsample.forward', upsample_forward)
 
 if torch.cuda.is_available():
     CondFunc('ldm.modules.diffusionmodules.util.GroupNorm32.forward', lambda orig_func, self, *args, **kwargs: orig_func(self.float(), *args, **kwargs), unet_needs_upcast)

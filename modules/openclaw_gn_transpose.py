@@ -50,6 +50,26 @@ def _load_kernel():
 _KERNEL = _load_kernel() if ENABLED else None
 
 
+def nchw_to_tokens(x: torch.Tensor) -> torch.Tensor:
+    """x.permute(0, 2, 3, 1).reshape(b, h * w, c).contiguous() of an [N, C, H, W] tensor: the kernel with the roles of
+    channels and pixels exchanged when x is dense NCHW, ATen's copy (or view, for channels_last) otherwise. For one
+    sample ATen has a transpose of its own, which is faster."""
+    b, c, h, w = x.shape
+    pixels = h * w
+    if (
+        not ENABLED or b == 1 or type(x) is not torch.Tensor or not _on_cuda(x) or not x.is_contiguous() or is_nhwc(x) or not x.numel()
+        or x.dtype not in _DTYPES or x.is_neg() or (x.requires_grad and torch.is_grad_enabled())
+        or openclaw_gb10_triton.torch_dispatch_intercepted() or (x.is_cuda and x.device.index != torch.cuda.current_device())
+        or b > _MAX_GRID_YZ or -(-pixels // BLOCK_C) > _MAX_GRID_YZ
+    ):
+        return x.permute(0, 2, 3, 1).reshape(b, pixels, c).contiguous()
+    y = torch.empty((b, pixels, c), dtype=x.dtype, device=x.device)
+    _KERNEL[(-(-c // BLOCK_HW), -(-pixels // BLOCK_C), b)](
+        x, y, pixels, c, BLOCK_C=BLOCK_C, BLOCK_HW=BLOCK_HW, num_warps=NUM_WARPS, enable_fp_fusion=False,
+    )
+    return y
+
+
 def _on_cuda(x: torch.Tensor) -> bool:
     """The kernel's device requirement (one seam, so CPU tests can drive the wrapper through Triton's interpreter)."""
     return x.is_cuda
