@@ -64,6 +64,7 @@ def _patch_torchao_reload_path(monkeypatch, model, *, target_device="cpu", callb
     if not fresh_checkpoint_reload:
         monkeypatch.setattr(sd_models, "model_has_torchao_quantization", lambda _model: True)
     monkeypatch.setattr(sd_models, "selected_linear_coverage", lambda _backend: [])
+    monkeypatch.setattr(sd_models, "read_ahead", lambda _filename: None)
     monkeypatch.setattr(sd_models, "reuse_model_from_already_loaded", lambda sd_model, _info, _timer: sd_model)
     monkeypatch.setattr(sd_models, "get_checkpoint_state_dict", lambda _info, _timer: {"state_dict": "alternate"})
     monkeypatch.setattr(sd_models.sd_models_config, "find_checkpoint_config", lambda _state_dict, _info: checkpoint_config)
