@@ -4,7 +4,7 @@ import math
 from typing import Dict, Optional
 import torch
 import torch.nn as nn
-from einops import rearrange, repeat
+from einops import rearrange
 from modules.models.sd3.other_impls import attention, Mlp
 
 
@@ -50,9 +50,6 @@ class PatchEmbed(nn.Module):
 
 
 def modulate(x, shift, scale):
-    if shift is None:
-        return x * (1 + scale.unsqueeze(1))
-
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
@@ -131,18 +128,12 @@ def split_qkv(qkv, head_dim):
     return qkv[0], qkv[1], qkv[2]
 
 class SelfAttention(nn.Module):
-    ATTENTION_MODES = ("torch", "torch-hb", "math", "debug")
-
     def __init__(
         self,
         dim: int,
         num_heads: int = 8,
         qkv_bias: bool = False,
-        qk_scale: Optional[float] = None,
-        attn_mode: str = "torch",
         pre_only: bool = False,
-        qk_norm: Optional[str] = None,
-        rmsnorm: bool = False,
         dtype=None,
         device=None,
     ):
@@ -153,28 +144,14 @@ class SelfAttention(nn.Module):
         self.qkv = QkvLinear(dim, dim * 3, bias=qkv_bias, dtype=dtype, device=device)
         if not pre_only:
             self.proj = nn.Linear(dim, dim, dtype=dtype, device=device)
-        assert attn_mode in self.ATTENTION_MODES
-        self.attn_mode = attn_mode
         self.pre_only = pre_only
-
-        if qk_norm == "rms":
-            self.ln_q = RMSNorm(self.head_dim, elementwise_affine=True, eps=1.0e-6, dtype=dtype, device=device)
-            self.ln_k = RMSNorm(self.head_dim, elementwise_affine=True, eps=1.0e-6, dtype=dtype, device=device)
-        elif qk_norm == "ln":
-            self.ln_q = nn.LayerNorm(self.head_dim, elementwise_affine=True, eps=1.0e-6, dtype=dtype, device=device)
-            self.ln_k = nn.LayerNorm(self.head_dim, elementwise_affine=True, eps=1.0e-6, dtype=dtype, device=device)
-        elif qk_norm is None:
-            self.ln_q = nn.Identity()
-            self.ln_k = nn.Identity()
-        else:
-            raise ValueError(qk_norm)
 
     def pre_attention(self, x: torch.Tensor):
         B, L, C = x.shape
         qkv = self.qkv(x)
         q, k, v = split_qkv(qkv, self.head_dim)
-        q = self.ln_q(q).reshape(q.shape[0], q.shape[1], -1)
-        k = self.ln_k(k).reshape(q.shape[0], q.shape[1], -1)
+        q = q.reshape(q.shape[0], q.shape[1], -1)
+        k = k.reshape(q.shape[0], q.shape[1], -1)
         return (q, k, v)
 
     def post_attention(self, x: torch.Tensor) -> torch.Tensor:
@@ -182,161 +159,38 @@ class SelfAttention(nn.Module):
         x = self.proj(x)
         return x
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        (q, k, v) = self.pre_attention(x)
-        x = attention(q, k, v, self.num_heads)
-        x = self.post_attention(x)
-        return x
-
-
-class RMSNorm(torch.nn.Module):
-    def __init__(
-        self, dim: int, elementwise_affine: bool = False, eps: float = 1e-6, device=None, dtype=None
-    ):
-        """
-        Initialize the RMSNorm normalization layer.
-        Args:
-            dim (int): The dimension of the input tensor.
-            eps (float, optional): A small value added to the denominator for numerical stability. Default is 1e-6.
-        Attributes:
-            eps (float): A small value added to the denominator for numerical stability.
-            weight (nn.Parameter): Learnable scaling parameter.
-        """
-        super().__init__()
-        self.eps = eps
-        self.learnable_scale = elementwise_affine
-        if self.learnable_scale:
-            self.weight = nn.Parameter(torch.ones(dim, device=device, dtype=dtype))
-        else:
-            self.register_parameter("weight", None)
-
-    def _norm(self, x):
-        """
-        Apply the RMSNorm normalization to the input tensor.
-        Args:
-            x (torch.Tensor): The input tensor.
-        Returns:
-            torch.Tensor: The normalized tensor.
-        """
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        """
-        Forward pass through the RMSNorm layer.
-        Args:
-            x (torch.Tensor): The input tensor.
-        Returns:
-            torch.Tensor: The output tensor after applying RMSNorm.
-        """
-        x = self._norm(x)
-        if self.learnable_scale:
-            return x * self.weight.to(device=x.device, dtype=x.dtype)
-        else:
-            return x
-
-
-class SwiGLUFeedForward(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        hidden_dim: int,
-        multiple_of: int,
-        ffn_dim_multiplier: Optional[float] = None,
-    ):
-        """
-        Initialize the FeedForward module.
-
-        Args:
-            dim (int): Input dimension.
-            hidden_dim (int): Hidden dimension of the feedforward layer.
-            multiple_of (int): Value to ensure hidden dimension is a multiple of this value.
-            ffn_dim_multiplier (float, optional): Custom multiplier for hidden dimension. Defaults to None.
-
-        Attributes:
-            w1 (ColumnParallelLinear): Linear transformation for the first layer.
-            w2 (RowParallelLinear): Linear transformation for the second layer.
-            w3 (ColumnParallelLinear): Linear transformation for the third layer.
-
-        """
-        super().__init__()
-        hidden_dim = int(2 * hidden_dim / 3)
-        # custom dim factor multiplier
-        if ffn_dim_multiplier is not None:
-            hidden_dim = int(ffn_dim_multiplier * hidden_dim)
-        hidden_dim = multiple_of * ((hidden_dim + multiple_of - 1) // multiple_of)
-
-        self.w1 = nn.Linear(dim, hidden_dim, bias=False)
-        self.w2 = nn.Linear(hidden_dim, dim, bias=False)
-        self.w3 = nn.Linear(dim, hidden_dim, bias=False)
-
-    def forward(self, x):
-        return self.w2(nn.functional.silu(self.w1(x)) * self.w3(x))
-
 
 class DismantledBlock(nn.Module):
     """A DiT block with gated adaptive layer norm (adaLN) conditioning."""
-
-    ATTENTION_MODES = ("torch", "torch-hb", "math", "debug")
 
     def __init__(
         self,
         hidden_size: int,
         num_heads: int,
         mlp_ratio: float = 4.0,
-        attn_mode: str = "torch",
         qkv_bias: bool = False,
         pre_only: bool = False,
-        rmsnorm: bool = False,
-        scale_mod_only: bool = False,
-        swiglu: bool = False,
-        qk_norm: Optional[str] = None,
         dtype=None,
         device=None,
-        **block_kwargs,
     ):
         super().__init__()
-        assert attn_mode in self.ATTENTION_MODES
-        if not rmsnorm:
-            self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6, dtype=dtype, device=device)
-        else:
-            self.norm1 = RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.attn = SelfAttention(dim=hidden_size, num_heads=num_heads, qkv_bias=qkv_bias, attn_mode=attn_mode, pre_only=pre_only, qk_norm=qk_norm, rmsnorm=rmsnorm, dtype=dtype, device=device)
+        self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6, dtype=dtype, device=device)
+        self.attn = SelfAttention(dim=hidden_size, num_heads=num_heads, qkv_bias=qkv_bias, pre_only=pre_only, dtype=dtype, device=device)
         if not pre_only:
-            if not rmsnorm:
-                self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6, dtype=dtype, device=device)
-            else:
-                self.norm2 = RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        mlp_hidden_dim = int(hidden_size * mlp_ratio)
-        if not pre_only:
-            if not swiglu:
-                self.mlp = Mlp(in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=nn.GELU(approximate="tanh"), dtype=dtype, device=device)
-            else:
-                self.mlp = SwiGLUFeedForward(dim=hidden_size, hidden_dim=mlp_hidden_dim, multiple_of=256)
-        self.scale_mod_only = scale_mod_only
-        if not scale_mod_only:
-            n_mods = 6 if not pre_only else 2
-        else:
-            n_mods = 4 if not pre_only else 1
+            self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6, dtype=dtype, device=device)
+            self.mlp = Mlp(in_features=hidden_size, hidden_features=int(hidden_size * mlp_ratio), act_layer=nn.GELU(approximate="tanh"), dtype=dtype, device=device)
+        n_mods = 6 if not pre_only else 2
         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, n_mods * hidden_size, bias=True, dtype=dtype, device=device))
         self.pre_only = pre_only
 
     def pre_attention(self, x: torch.Tensor, c: torch.Tensor):
         assert x is not None, "pre_attention called with None input"
         if not self.pre_only:
-            if not self.scale_mod_only:
-                shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
-            else:
-                shift_msa = None
-                shift_mlp = None
-                scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(4, dim=1)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
             qkv = self.attn.pre_attention(modulate(self.norm1(x), shift_msa, scale_msa))
             return qkv, (x, gate_msa, shift_mlp, scale_mlp, gate_mlp)
         else:
-            if not self.scale_mod_only:
-                shift_msa, scale_msa = self.adaLN_modulation(c).chunk(2, dim=1)
-            else:
-                shift_msa = None
-                scale_msa = self.adaLN_modulation(c)
+            shift_msa, scale_msa = self.adaLN_modulation(c).chunk(2, dim=1)
             qkv = self.attn.pre_attention(modulate(self.norm1(x), shift_msa, scale_msa))
             return qkv, None
 
@@ -345,12 +199,6 @@ class DismantledBlock(nn.Module):
         x = x + gate_msa.unsqueeze(1) * self.attn.post_attention(attn)
         x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x
-
-    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        assert not self.pre_only
-        (q, k, v), intermediates = self.pre_attention(x, c)
-        attn = attention(q, k, v, self.attn.num_heads)
-        return self.post_attention(attn, *intermediates)
 
 
 def block_mixing(context, x, context_block, x_block, c):
@@ -381,9 +229,8 @@ class JointBlock(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
         pre_only = kwargs.pop("pre_only")
-        qk_norm = kwargs.pop("qk_norm", None)
-        self.context_block = DismantledBlock(*args, pre_only=pre_only, qk_norm=qk_norm, **kwargs)
-        self.x_block = DismantledBlock(*args, pre_only=False, qk_norm=qk_norm, **kwargs)
+        self.context_block = DismantledBlock(*args, pre_only=pre_only, **kwargs)
+        self.x_block = DismantledBlock(*args, pre_only=False, **kwargs)
 
     def forward(self, *args, **kwargs):
         return block_mixing(*args, context_block=self.context_block, x_block=self.x_block, **kwargs)
@@ -394,14 +241,10 @@ class FinalLayer(nn.Module):
     The final layer of DiT.
     """
 
-    def __init__(self, hidden_size: int, patch_size: int, out_channels: int, total_out_channels: Optional[int] = None, dtype=None, device=None):
+    def __init__(self, hidden_size: int, patch_size: int, out_channels: int, dtype=None, device=None):
         super().__init__()
         self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6, dtype=dtype, device=device)
-        self.linear = (
-            nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True, dtype=dtype, device=device)
-            if (total_out_channels is None)
-            else nn.Linear(hidden_size, total_out_channels, bias=True, dtype=dtype, device=device)
-        )
+        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True, dtype=dtype, device=device)
         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, 2 * hidden_size, bias=True, dtype=dtype, device=device))
 
     def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
@@ -421,33 +264,19 @@ class MMDiT(nn.Module):
         in_channels: int = 4,
         depth: int = 28,
         mlp_ratio: float = 4.0,
-        learn_sigma: bool = False,
         adm_in_channels: Optional[int] = None,
         context_embedder_config: Optional[Dict] = None,
-        register_length: int = 0,
-        attn_mode: str = "torch",
-        rmsnorm: bool = False,
-        scale_mod_only: bool = False,
-        swiglu: bool = False,
-        out_channels: Optional[int] = None,
-        pos_embed_scaling_factor: Optional[float] = None,
-        pos_embed_offset: Optional[float] = None,
         pos_embed_max_size: Optional[int] = None,
         num_patches = None,
-        qk_norm: Optional[str] = None,
         qkv_bias: bool = True,
         dtype = None,
         device = None,
     ):
         super().__init__()
         self.dtype = dtype
-        self.learn_sigma = learn_sigma
         self.in_channels = in_channels
-        default_out_channels = in_channels * 2 if learn_sigma else in_channels
-        self.out_channels = out_channels if out_channels is not None else default_out_channels
+        self.out_channels = in_channels
         self.patch_size = patch_size
-        self.pos_embed_scaling_factor = pos_embed_scaling_factor
-        self.pos_embed_offset = pos_embed_offset
         self.pos_embed_max_size = pos_embed_max_size
 
         # apply magic --> this defines a head_size of 64
@@ -468,10 +297,6 @@ class MMDiT(nn.Module):
             if context_embedder_config["target"] == "torch.nn.Linear":
                 self.context_embedder = nn.Linear(**context_embedder_config["params"], dtype=dtype, device=device)
 
-        self.register_length = register_length
-        if self.register_length > 0:
-            self.register = nn.Parameter(torch.randn(1, register_length, hidden_size, dtype=dtype, device=device))
-
         # num_patches = self.x_embedder.num_patches
         # Will use fixed sin-cos embedding:
         # just use a buffer already
@@ -485,7 +310,7 @@ class MMDiT(nn.Module):
 
         self.joint_blocks = nn.ModuleList(
             [
-                JointBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, attn_mode=attn_mode, pre_only=i == depth - 1, rmsnorm=rmsnorm, scale_mod_only=scale_mod_only, swiglu=swiglu, qk_norm=qk_norm, dtype=dtype, device=device)
+                JointBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, pre_only=i == depth - 1, dtype=dtype, device=device)
                 for i in range(depth)
             ]
         )
@@ -534,9 +359,6 @@ class MMDiT(nn.Module):
         return imgs
 
     def forward_core_with_concat(self, x: torch.Tensor, c_mod: torch.Tensor, context: Optional[torch.Tensor] = None) -> torch.Tensor:
-        if self.register_length > 0:
-            context = torch.cat((repeat(self.register, "1 ... -> b ...", b=x.shape[0]), context if context is not None else torch.Tensor([]).type_as(x)), 1)
-
         # context is B, L', D
         # x is B, L, D
         for block in self.joint_blocks:
