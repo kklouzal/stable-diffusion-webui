@@ -41,6 +41,7 @@ def model(monkeypatch):
         return x * DATA_STD ** 2 / (DATA_STD ** 2 + sigma.view(-1, 1, 1, 1) ** 2)
 
     monkeypatch.setattr(sd_samplers_kdiffusion.CFGDenoiserKDiffusion, "forward", forward)
+    monkeypatch.setattr(k_diffusion.sampling, "torch", torch)  # Sampler.initialize leaves a stand-in bound to its request's RNG here
     return sd_model
 
 

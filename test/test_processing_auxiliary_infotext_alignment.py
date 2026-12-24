@@ -148,6 +148,7 @@ def _run_loopback(monkeypatch, *, batch_count, loops, return_grid, grid_save=Fal
         p.script_args = (1, loops, 0.8, "Linear", "None")
         p.scripts = SimpleNamespace(selectable_scripts=[script], alwayson_scripts=[])
         p.sd_model = SimpleNamespace()
+        p.get_token_merging_ratio = lambda for_hr=False: 0.0
         monkeypatch.setattr(generation_last, "persist_snapshot", snapshots.append)
         monkeypatch.setattr(generation_last.shared, "state", state)
         processed = scripts.ScriptRunner.run(p.scripts, p, *p.script_args)

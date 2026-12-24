@@ -362,7 +362,7 @@ def on_app_started(callback, *, name=None):
 
 
 def on_before_reload(callback, *, name=None):
-    """register a function to be called just before the server reloads."""
+    """Accepted for extension compatibility; never called (the server restarts instead of reloading in place)."""
     add_callback_for_category('on_reload', callback, name=name)
 
 
@@ -466,8 +466,7 @@ def on_infotext_pasted(callback, *, name=None):
 
 
 def on_script_unloaded(callback, *, name=None):
-    """register a function to be called before the script is unloaded. Any hooks/hijacks/monkeying about that
-    the script did should be reverted here"""
+    """Accepted for extension compatibility; never called (scripts stay loaded until the process ends)."""
 
     add_callback_for_category('script_unloaded', callback, name=name)
 

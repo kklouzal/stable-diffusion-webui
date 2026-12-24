@@ -212,6 +212,16 @@ def test_png_saves_use_the_parallel_writer_unless_disabled(images, tmp_path, mon
     assert _decoded_png(tmp_path / "parallel.png")[3] == {"extra": "x", "parameters": text}
 
 
+def test_png_without_infotext_has_no_parameters_and_leaves_the_images_info_alone(images, tmp_path):
+    image = _random_rgb(40, 30)
+    image.info["note"] = "kept"
+    images.save_image_with_geninfo(image, None, str(tmp_path / "init.png"), existing_pnginfo=image.info)
+    images.save_image_with_geninfo(image, "Steps: 20", str(tmp_path / "image.png"), existing_pnginfo=image.info)
+    assert _decoded_png(tmp_path / "init.png")[3] == {"note": "kept"}
+    assert _decoded_png(tmp_path / "image.png")[3] == {"note": "kept", "parameters": "Steps: 20"}
+    assert image.info == {"note": "kept"}
+
+
 def test_png_writer_failures_and_uncovered_modes_save_with_pillow(images, tmp_path, monkeypatch):
     reports = []
     monkeypatch.setattr(images.errors, "report", lambda *args, **kwargs: reports.append(args))

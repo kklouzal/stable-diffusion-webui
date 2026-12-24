@@ -154,6 +154,39 @@ def test_output_does_not_depend_on_thread_count():
     assert len(outputs) == 1
 
 
+@pytest.mark.parametrize("piece_bytes", [None, 1])
+@pytest.mark.parametrize("image", [synthetic("RGB", 203, 151), synthetic("RGBA", 37, 23), synthetic("RGB", 1, 1), real("RGB"), real("RGBA")], ids=str)
+def test_fast_files_hold_the_same_pixels_and_chunks(image, piece_bytes, monkeypatch):
+    if piece_bytes is not None:
+        monkeypatch.setattr(png_writer, "_FAST_PIECE_BYTES", piece_bytes)  # one row per piece
+    fast = png_writer.encode_fast(image, text_info())
+
+    chunks, stream = split(fast)
+    assert chunks == split(pillow_png(image, text_info()))[0]
+    assert set(stream[::image.width * len(image.mode) + 1]) == {2}  # Up filter: this is not the Pillow fallback
+    with Image.open(io.BytesIO(fast)) as decoded:
+        assert (decoded.mode, decoded.tobytes()) == (image.mode, image.tobytes())
+    if cv2 is not None:
+        assert np.array_equal(cv2.imdecode(np.frombuffer(fast, np.uint8), cv2.IMREAD_UNCHANGED), cv2.imdecode(np.frombuffer(pillow_png(image), np.uint8), cv2.IMREAD_UNCHANGED))
+
+
+def test_fast_encoding_falls_back_to_pillow(monkeypatch):
+    """For what encode does not cover, and when it fails: the generated image must not be lost to its encoder."""
+    def pillow(image):
+        output = io.BytesIO()
+        image.save(output, format="PNG", pnginfo=text_info(), compress_level=1)
+        return output.getvalue()
+
+    gray, rgb = synthetic("RGB", 8, 8).convert("L"), synthetic("RGB", 8, 8)
+    assert png_writer.encode_fast(gray, text_info()) == pillow(gray)
+
+    def no_thread(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(png_writer, "ThreadPoolExecutor", no_thread)
+    assert png_writer.encode_fast(rgb, text_info()) == pillow(rgb)
+
+
 def uncovered_cases():
     rgb = synthetic("RGB", 8, 8)
     icc = rgb.copy()

@@ -79,6 +79,8 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                 p.lora_errors[name.translate(self.remove_symbols)] = f"{len(item.unmatched_keys)} unmatched keys"
         if p.lora_errors:
             p.extra_generation_params["Lora errors"] = ', '.join(f'{k}: {v}' for k, v in p.lora_errors.items())
+        else:
+            p.extra_generation_params.pop("Lora errors", None)  # an earlier batch's, which had other tags
 
         if shared.opts.lora_add_hashes_to_infotext:
             if not is_hr_pass or not hasattr(p, "lora_hashes"):
@@ -90,3 +92,5 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
 
             if p.lora_hashes:
                 p.extra_generation_params["Lora hashes"] = ', '.join(f'{k}: {v}' for k, v in p.lora_hashes.items())
+            else:
+                p.extra_generation_params.pop("Lora hashes", None)

@@ -76,6 +76,20 @@ def test_public_results_still_include_all_requested_auxiliary_images(tile_pipeli
     assert [im.getpixel((0, 0)) for im in result.images[::3]] == [(255, 0, 0), (255, 0, 0), (0, 0, 255)]
 
 
+def test_a_request_interrupted_before_its_first_image_returns_none(tile_pipeline):
+    """image_grid cannot lay out zero images: this raised ZeroDivisionError."""
+    processing, p, opts, state, batches, _ = tile_pipeline
+    state.interrupted = True
+    p.batch_size, p.do_not_save_grid, p.scripts = 1, False, None
+    opts.return_grid, opts.grid_only_if_multiple = True, False
+    assert processing.process_images(p).images == []
+
+    script = load_source("prompt_matrix_fixture", "scripts/prompt_matrix.py")
+    p.prompt = "a|b"
+    assert script.Script().run(p, False, False, "positive", "comma", 0).images == []
+    assert not batches
+
+
 @pytest.mark.parametrize("name", ["sd_upscale", "poor_mans_outpainting", "outpainting_mk_2"])
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_composition_uses_generated_samples_only(tile_pipeline, name, interrupt):

@@ -12,7 +12,6 @@ import datetime
 import uvicorn
 import ipaddress
 import requests
-from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from io import BytesIO
 from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
@@ -667,20 +666,17 @@ def processed_js_with_image_paths(processed, extra: dict | None = None):
     return json.dumps(data, default=lambda o: None)
 
 
-def encode_pil_to_base64(image, *, samples_format=None):
+def encode_pil_to_base64(image):
     with io.BytesIO() as output_bytes:
         if isinstance(image, str):
             return image
-        image_format = (samples_format or opts.samples_format).lower()
+        image_format = opts.samples_format.lower()
         if image_format == 'png':
-            use_metadata = False
             metadata = PngImagePlugin.PngInfo()
             for key, value in image.info.items():
                 if isinstance(key, str) and isinstance(value, str):
                     metadata.add_text(key, value)
-                    use_metadata = True
-            # PNG ignores jpeg_quality.
-            image.save(output_bytes, format="PNG", pnginfo=(metadata if use_metadata else None), compress_level=generation_last.API_PNG_COMPRESS_LEVEL)
+            output_bytes.write(png_writer.encode_fast(image, metadata))
 
         elif image_format in ("jpg", "jpeg", "webp"):
             if image.mode in ("RGBA", "P"):
@@ -698,75 +694,6 @@ def encode_pil_to_base64(image, *, samples_format=None):
         bytes_data = output_bytes.getvalue()
 
     return base64.b64encode(bytes_data)
-
-
-# One extra PNG stream per process. An encoder is joined before moving to the next
-# pair, bounding temporary compression state at one additional image across requests.
-_batch_png_slot = Lock()
-_native_image_encoder = encode_pil_to_base64
-_pillow_save = Image.Image.save
-_pillow_load = Image.Image.load
-
-
-def _ordinary_batch_png(image):
-    if (type(image) is not Image.Image or not vars(image).keys().isdisjoint(vars(Image.Image))
-            or image.mode != "RGB" or image.size != (1024, 1024)):
-        return False
-    # Lazy decoders, encoder overrides and custom metadata can run user code. Keep
-    # that work on its original request thread and in the original image order.
-    info = image.info
-    encoderinfo = vars(image).get("encoderinfo", {})
-    return (vars(image).get("_im") is not None and type(encoderinfo) is dict and not encoderinfo
-            and type(info) is dict and all(type(k) is str and k == "parameters" and type(v) is str
-                                           for k, v in info.items()))
-
-
-def _has_png_worker_capacity(generation_lock):
-    try:
-        if png_writer.available_threads() <= 1:
-            return False
-    except (AttributeError, OSError):
-        # This runtime cannot establish multiple CPUs in the request worker's affinity.
-        return False
-    # FIFO release hands the generation lock directly to a waiting request. Avoid
-    # competing with that denoiser; never hold its lock while encoding a response.
-    if not generation_lock.acquire(blocking=False):
-        return False
-    generation_lock.release()
-    return True
-
-
-def _encode_generation_images(images, generation_lock):
-    if (type(images) not in (list, tuple) or len(images) != 4 or opts.samples_format.lower() != "png" or encode_pil_to_base64 is not _native_image_encoder
-            or Image.Image.save is not _pillow_save or Image.Image.load is not _pillow_load
-            or Image.SAVE.get("PNG") is not PngImagePlugin._save or not _has_png_worker_capacity(generation_lock)
-            or not all(_ordinary_batch_png(image) for image in images)
-            or len({id(image) for image in images}) != len(images) or not _batch_png_slot.acquire(blocking=False)):
-        return list(map(encode_pil_to_base64, images))
-    try:
-        encode = functools.partial(encode_pil_to_base64, samples_format="png")
-        encoded = []
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            # Start the thread before submitting image work. A thread limit can
-            # reject worker admission while the ordinary serial encoder remains usable.
-            try:
-                worker.submit(lambda: None).result()
-            except RuntimeError:
-                return list(map(encode, images))
-            for index in range(0, len(images) - 1, 2):
-                second = worker.submit(encode, images[index + 1])
-                try:
-                    first = encode(images[index])
-                except BaseException as first_error:
-                    try:
-                        second.result()
-                    except BaseException as second_error:
-                        raise first_error from second_error
-                    raise
-                encoded.extend((first, second.result()))
-        return encoded
-    finally:
-        _batch_png_slot.release()
 
 
 def api_middleware(app: FastAPI):
@@ -1297,6 +1224,9 @@ class Api:
 
     @decode_inline_images_once
     def text2imgapi(self, txt2imgreq: models.StableDiffusionTxt2ImgProcessingAPI):
+        if txt2imgreq.firstpass_image:  # a field of the processing class that only a decoded image fits
+            raise HTTPException(status_code=422, detail="firstpass_image is not supported; send the image to img2img")
+
         task_id = txt2imgreq.force_task_id or create_task_id("txt2img")
 
         script_runner = scripts.scripts_txt2img
@@ -1310,7 +1240,7 @@ class Api:
 
         processed = self._run_generation_task(task_id, "txt2img", args, script_runner, selectable_scripts, script_args, script_arg_ranges)
 
-        b64images = _encode_generation_images(processed.images, self.queue_lock) if send_images else []
+        b64images = [encode_pil_to_base64(image) for image in processed.images] if send_images else []
 
         return models.TextToImageResponse(images=b64images, parameters=_response_parameters(txt2imgreq, include_images=False), info=processed_js_with_image_paths(processed))
 
@@ -1354,7 +1284,7 @@ class Api:
         processed = self._run_generation_task(task_id, "img2img", args, script_runner, selectable_scripts, script_args, script_arg_ranges, configure=configure)
 
         api_after_process = time.perf_counter()
-        b64images = _encode_generation_images(processed.images, self.queue_lock) if send_images else []
+        b64images = [encode_pil_to_base64(image) for image in processed.images] if send_images else []
         api_after_encode = time.perf_counter()
         openclaw_api_timings = {
             "openclaw_api_decode_init_seconds": round(api_after_decode - api_timing_start, 3),

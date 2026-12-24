@@ -40,6 +40,23 @@ def adapter_request(lora_networks, monkeypatch):
     return networks, layer, request
 
 
+def test_a_batch_without_loras_does_not_list_the_previous_batchs(adapter_request, tmp_path):
+    networks, _layer, _request = adapter_request
+    _save(tmp_path / "one.safetensors", 1.0)
+    networks.available_networks.update(_catalog(networks, tmp_path / "one.safetensors"))
+    from extra_networks_lora import ExtraNetworkLora
+    activate, p = ExtraNetworkLora().activate, SimpleNamespace(extra_generation_params={"First": 1})
+
+    activate(p, [extra_networks.ExtraNetworkParams(items=["one", "1.0"])])
+    p.extra_generation_params["Last"] = 2
+    p.extra_generation_params["Lora errors"] = "one: 1 unmatched keys"
+    activate(p, [extra_networks.ExtraNetworkParams(items=["one", "0.5"])])
+    assert list(p.extra_generation_params) == ["First", "Lora hashes", "Last"]
+
+    activate(p, [])
+    assert p.extra_generation_params == {"First": 1, "Last": 2}
+
+
 def _save(path, weight, *, metadata=None, shape=(2, 2)):
     save_file({f"{LAYER}.diff": torch.full(shape, weight, dtype=torch.float32)}, str(path), metadata=metadata)
 

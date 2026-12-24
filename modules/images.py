@@ -593,13 +593,13 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
     image_format = Image.registered_extensions()[extension]
 
     if extension.lower() == '.png':
-        existing_pnginfo = existing_pnginfo or {}
         if opts.enable_pnginfo:
-            existing_pnginfo[pnginfo_section_name] = geninfo
+            existing_pnginfo = dict(existing_pnginfo or {})  # the caller's, often an image's info
+            if geninfo is not None:
+                existing_pnginfo[pnginfo_section_name] = geninfo
 
-        if opts.enable_pnginfo:
             pnginfo_data = PngImagePlugin.PngInfo()
-            for k, v in (existing_pnginfo or {}).items():
+            for k, v in existing_pnginfo.items():
                 pnginfo_data.add_text(k, str(v))
         else:
             pnginfo_data = None
@@ -920,7 +920,7 @@ def pixel_fingerprint(image):
         image.size,
         (getattr(image.palette, "mode", None), bytes(palette)) if palette is not None else None,
         image.info.get("transparency"),
-        hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest(),
+        hashlib.sha256(image.tobytes()).hexdigest(),
     )
 
 

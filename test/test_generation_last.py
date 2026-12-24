@@ -10,6 +10,7 @@ from unittest.mock import patch
 from pathlib import Path
 from PIL import Image
 
+from modules import png_writer
 from test.helpers import module, stub_modules, stubbed_generation_last
 
 
@@ -49,6 +50,7 @@ class StableDiffusionProcessingTxt2Img:
         self.subseed = -1
         self.token_merging_ratio = 0.0
         self.token_merging_ratio_hr = 0.0
+        self.get_token_merging_ratio = lambda for_hr=False: (for_hr and self.token_merging_ratio_hr) or self.token_merging_ratio
         self.enable_hr = True
         self.hr_scale = 2.0
         self.hr_upscaler = "Latent"
@@ -372,6 +374,20 @@ class GenerationLastTests(unittest.TestCase):
         self.assertEqual(settings["token_merging_ratio_img2img"], 0.35)
         self.assertNotIn("api_token", settings)
 
+    def test_inpaint_settings_that_change_pixels_are_captured(self):
+        p = StableDiffusionProcessingImg2Img()
+        p.inpainting_fill, p.mask_round = 1, False
+        parameters = self.module.build_snapshot(p, self.processed)["parameters"]
+        self.assertEqual((parameters["inpainting_fill"], parameters["mask_round"]), (1, False))
+
+    def test_token_merging_records_the_ratios_that_ran(self):
+        """An API request sets them through override_settings and leaves the attributes at 0."""
+        p = StableDiffusionProcessingTxt2Img()
+        p.override_settings = {"token_merging_ratio": 0.3, "token_merging_ratio_hr": 0.4}
+        p.get_token_merging_ratio = lambda for_hr=False: 0.4 if for_hr else 0.3
+        settings = self.module.build_snapshot(p, self.processed)["parameters"]["override_settings"]
+        self.assertEqual((settings["token_merging_ratio"], settings["token_merging_ratio_hr"]), (0.3, 0.4))
+
     def test_inline_api_images_are_retained_without_network_or_path_reads(self):
         import base64
         import io
@@ -670,7 +686,7 @@ class GenerationLastTests(unittest.TestCase):
         import io
         image = Image.frombytes("RGB", (128, 128), bytes((x * 2 + y) % 256 for y in range(128) for x in range(128) for _ in range(3)))
         rgba = image.convert("RGBA")
-        fast = base64.b64encode(self._png(rgba, compress_level=1)).decode("ascii")
+        fast = base64.b64encode(png_writer.encode_fast(rgba)).decode("ascii")
         default = base64.b64encode(self._png(rgba)).decode("ascii")
         self.assertGreater(len(fast), len(default))
 

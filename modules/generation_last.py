@@ -12,7 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from modules import paths, persistent_artifact_cache, scripts, shared
+from modules import paths, persistent_artifact_cache, png_writer, scripts, shared
 
 
 SCHEMA_VERSION = 3
@@ -147,10 +147,6 @@ def _is_controlnet_unit(value: Any) -> bool:
     return type(value).__name__ == "ControlNetUnit"
 
 
-# zlib level of the PNGs the API returns (api.encode_pil_to_base64) and snapshots retain: lossless like the default
-# level 6 but ~5x faster on large images for ~18% more bytes.
-API_PNG_COMPRESS_LEVEL = 1
-_PNG_DEFAULT_LEVEL = -1  # Pillow/zlib default (level 6), the historical encoding
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # Chunks that define decoded pixels/mode/transparency, plus the ICC profile that
 # the RGBA re-encode also keeps (Pillow writes info["icc_profile"]).
@@ -253,19 +249,19 @@ def _decode_inline_image_once(value: str, keep_png: bool, decoded_inline: dict, 
     return decoded_inline[key]
 
 
-def _encode_api_png(value: Any, source: str | None, compress_level: int, keep_inline_png: bool, decoded_inline: dict) -> str:
+def _encode_api_png(value: Any, source: str | None, compact: bool, decoded_inline: dict) -> str:
     """Return PNG base64 for a PIL/numpy/inline-base64 input.
 
     source is the API request's inline data that decoded to the PIL image value.
-    With keep_inline_png, an eligible inline PNG (source, or value itself) is
-    retained; otherwise the decoded pixels are encoded as RGBA at compress_level.
+    An eligible inline PNG (source, or value itself) is retained, and other pixels are
+    encoded as RGBA for speed; compact encodes all of them at Pillow's default level.
     decoded_inline memoizes inline-data decodes across one snapshot.
     """
     from PIL import Image
     import base64
     import io
 
-    if source is not None and keep_inline_png:
+    if source is not None and not compact:
         try:
             retained, _ = _decode_inline_image_once(source, True, decoded_inline, api_decoded=True)
         except Exception:
@@ -275,13 +271,16 @@ def _encode_api_png(value: Any, source: str | None, compress_level: int, keep_in
         if retained is not None:
             return retained
     elif isinstance(value, str):
-        retained, value = _decode_inline_image_once(value, keep_inline_png, decoded_inline)
+        retained, value = _decode_inline_image_once(value, not compact, decoded_inline)
         if retained is not None:
             return retained
     if not isinstance(value, Image.Image):
         value = Image.fromarray(value)
+    value = value.convert("RGBA")
+    if not compact:
+        return base64.b64encode(png_writer.encode_fast(value)).decode("ascii")
     with io.BytesIO() as output:
-        value.convert("RGBA").save(output, format="PNG", compress_level=compress_level)
+        value.save(output, format="PNG")
         return base64.b64encode(output.getvalue()).decode("ascii")
 
 
@@ -302,16 +301,15 @@ def _image_to_api_base64(value: Any, limitations: list[str], path: str, budget: 
     encoded_inputs = budget.setdefault("encoded", {})
     decoded_inline = budget.setdefault("decoded_inline", {})
     key = value if isinstance(value, str) else id(value)
-    # The kept inline PNG or a zlib level 1 re-encode comes first; only when that
-    # does not fit the remaining budget is the historical encoding (RGBA re-encode
-    # at the default level) tried, so nothing it retained is newly omitted.
-    for compress_level, keep_inline_png in ((API_PNG_COMPRESS_LEVEL, True), (_PNG_DEFAULT_LEVEL, False)):
-        if (key, compress_level) not in encoded_inputs:
+    # The kept inline PNG or a fast re-encode comes first; only when that does not
+    # fit the remaining budget is the smaller, slower encoding tried.
+    for compact in (False, True):
+        if (key, compact) not in encoded_inputs:
             try:
-                encoded_inputs[key, compress_level] = (value, _encode_api_png(value, source, compress_level, keep_inline_png, decoded_inline))
+                encoded_inputs[key, compact] = (value, _encode_api_png(value, source, compact, decoded_inline))
             except Exception:
-                encoded_inputs[key, compress_level] = (value, None)
-        encoded = encoded_inputs[key, compress_level][1]
+                encoded_inputs[key, compact] = (value, None)
+        encoded = encoded_inputs[key, compact][1]
         if encoded is None or (len(encoded) <= _MAX_IMAGE_BYTES and budget["images"] + len(encoded) <= _MAX_IMAGE_TOTAL_BYTES):
             break
     if encoded is None:
@@ -476,7 +474,7 @@ def _build_parameters(p, processed, *, retain_assets: bool):
         "s_churn", "s_tmax", "s_tmin", "s_noise", "refiner_checkpoint", "refiner_switch_at",
         "disable_extra_networks", "resize_mode", "image_cfg_scale", "initial_noise_multiplier",
         "mask_blur", "mask_blur_x", "mask_blur_y", "inpainting_mask_invert",
-        "inpaint_full_res", "inpaint_full_res_padding",
+        "inpaint_full_res", "inpaint_full_res_padding", "inpainting_fill", "mask_round",
     )
     for field in common_fields:
         _copy_parameter(parameters, p, field, limitations)
@@ -516,9 +514,10 @@ def _build_parameters(p, processed, *, retain_assets: bool):
     if checkpoint["vae_name"]:
         override_settings["sd_vae"] = checkpoint["vae_name"]
     # These are A1111 options rather than txt2img request fields, so replay them
-    # through the documented override_settings channel.
-    for field in ("token_merging_ratio", "token_merging_ratio_hr"):
-        value = _safe_json(_value(p, field, 0), limitations, f"parameters.override_settings.{field}")
+    # through the documented override_settings channel: the ratios that ran, from whichever
+    # of the request and the options (still overridden here) set them.
+    for field, for_hr in (("token_merging_ratio", False), ("token_merging_ratio_hr", True)):
+        value = _safe_json(p.get_token_merging_ratio(for_hr=for_hr), limitations, f"parameters.override_settings.{field}")
         if value is not _OMIT:
             override_settings[field] = value
     clip_skip = getattr(p, "clip_skip", getattr(shared.opts, "CLIP_stop_at_last_layers", None))
