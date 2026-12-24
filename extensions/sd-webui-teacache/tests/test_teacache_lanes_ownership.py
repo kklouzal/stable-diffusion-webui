@@ -155,7 +155,7 @@ def test_changed_deeper_weights_refresh_even_when_lane_inputs_are_unchanged(teac
 
 
 def test_every_lane_is_bounded_by_max_consecutive_and_lanes_stay_coherent(teacache):
-    """PAG's hidden pass replays the main call's inputs as its own lane: both lanes must refresh together."""
+    """Calls of one step with the same inputs are lanes of their own, and they must refresh together."""
     unet = FakeUNet()
     _patch(teacache, unet)
     session = teacache.TeaCacheSession(threshold=1.0, max_consecutive=2, start=0.0, end=1.0, steps=10)
@@ -166,8 +166,8 @@ def test_every_lane_is_bounded_by_max_consecutive_and_lanes_stay_coherent(teacac
 
     for step in range(7):
         _begin_step(teacache, step)
-        unet.forward(x, timesteps=timesteps, context=context, y=y)  # lane 0: main pass
-        unet.forward(x, timesteps=timesteps, context=context, y=y)  # lane 1: PAG-style replay
+        unet.forward(x, timesteps=timesteps, context=context, y=y)
+        unet.forward(x, timesteps=timesteps, context=context, y=y)
 
     refreshed = {lane: [step for step, call_lane in unet.deep_calls if call_lane == lane] for lane in (0, 1)}
     # Refresh, two hits, refresh, ... for each lane. With the former shared lane-0 counter, lane 1 checked a
@@ -230,58 +230,108 @@ def _memo_fixture(teacache):
     return unet, session
 
 
-def _main_and_hidden(teacache, unet, use_memo, step, change=lambda: None, replay_rows=None):
+def _main_and_hidden(teacache, unet, step, change=lambda: None, hidden_rows=1, context=0.0):
+    """One denoiser step under PAG; ``hidden_rows=0`` leaves PAG's pass out. Returns both passes' outputs."""
     row_memo = teacache.sd_unet_row_memo
     x, timesteps, y = _inputs()
-    context = torch.zeros(2, 3, 8)
-    kwargs = dict(timesteps=timesteps, context=context, y=y)
-    plain_middle = unet.middle_block
+    x = x * (1 - step / 64)
+    kwargs = dict(timesteps=timesteps, context=torch.full((2, 3, 8), context), y=y)
     _begin_step(teacache, step)
     with torch.inference_mode():
-        if use_memo:
-            memo = row_memo.MainPassMemo(n_cond=1)
-            rec = memo.add_call(x, timesteps, {"crossattn": context, "vector": y})
-            with row_memo.recording(rec):
-                main = unet.forward(x, **kwargs)
-            rec.seal()
-        else:
+        memo = row_memo.MainPassMemo(n_cond=1)
+        rec = memo.add_call(x, timesteps, {"crossattn": kwargs["context"], "vector": y})
+        with row_memo.recording(rec):
             main = unet.forward(x, **kwargs)
-
-        unet.middle_block = lambda h, emb, ctx: h * 3.0
+        rec.seal()
+        if not hidden_rows:
+            return main, None
+        plain_middle, unet.middle_block = unet.middle_block, _perturbed_middle_block
         try:
             change()
-            if use_memo:
-                with row_memo.replaying(rec, replay_rows or rec.rows):
-                    if replay_rows is None:
-                        hidden = unet.forward(x, **kwargs)
-                    else:
-                        hidden = unet.forward(x[:replay_rows], **{k: v[:replay_rows] for k, v in kwargs.items()})
-            else:
-                hidden = unet.forward(x, **kwargs)
+            with row_memo.replaying(rec, hidden_rows):
+                hidden = unet.forward(x[:hidden_rows], **{key: value[:hidden_rows] for key, value in kwargs.items()})
         finally:
             unet.middle_block = plain_middle
     return main, hidden
 
 
+def _perturbed_middle_block(h, emb, ctx):
+    return h * 3.0
+
+
+def _hidden_reference(unet, step):
+    x, timesteps, y = _inputs()
+    plain_middle, unet.middle_block = unet.middle_block, _perturbed_middle_block
+    try:
+        return unet.reference(x[:1] * (1 - step / 64), timesteps=timesteps[:1], context=torch.zeros(1, 3, 8), y=y[:1])
+    finally:
+        unet.middle_block = plain_middle
+
+
+def _encoder_calls(unet):
+    counts = [block.calls for block in unet.input_blocks]
+    for block in unet.input_blocks:
+        block.calls = 0
+    return counts
+
+
 @pytest.mark.parametrize("main_hit", [False, True])
-def test_pag_reuses_only_the_encoder_prefix_that_teacache_actually_ran(teacache, main_hit):
-    outputs = []
-    counts = []
-    for use_memo in (False, True):
-        unet, session = _memo_fixture(teacache)
-        if main_hit:
-            _main_and_hidden(teacache, unet, use_memo=False, step=0)
-            session.consecutive_hits[session.lane] = 1  # force the hidden lane to refresh
-        original_counts = [block.calls for block in unet.input_blocks]
-        outputs.append(_main_and_hidden(teacache, unet, use_memo, step=1))
-        counts.append([block.calls - before for block, before in zip(unet.input_blocks, original_counts)])
-
-    assert all(torch.equal(reference, candidate) for reference, candidate in zip(*outputs))
-    assert counts[0] == ([2, 2, 1] if main_hit else [2, 2, 2])
-    assert counts[1] == [1, 1, 1]
+def test_a_computed_hidden_pass_runs_only_the_encoder_blocks_the_main_pass_did_not(teacache, main_hit):
+    unet, _ = _memo_fixture(teacache)
+    if main_hit:
+        _main_and_hidden(teacache, unet, step=0, hidden_rows=0)
+        _encoder_calls(unet)
+    _, hidden = _main_and_hidden(teacache, unet, step=1)
+    assert _encoder_calls(unet) == [1, 1, 1]  # the last block by the hidden pass if the main one was a cache hit
+    assert torch.equal(hidden, _hidden_reference(unet, step=1))
 
 
-@pytest.mark.parametrize("guard", ["epoch", "hook", "hypertile", "lowvram", "partial_replay"])
+def test_the_hidden_pass_uses_its_cache_when_the_main_pass_does(teacache):
+    """One of them cached and the other computed is a difference PAG would scale up."""
+    unet, session = _memo_fixture(teacache)
+    session.max_consecutive = 2
+    decisions = []
+    for step in range(7):
+        unet.deep_calls.clear()
+        main_deep = []
+        _main_and_hidden(teacache, unet, step, change=lambda: main_deep.append(len(unet.deep_calls)))
+        hidden_lane = session.lane
+        assert hidden_lane[0] == "hidden"
+        decisions.append((main_deep[0] == 0, session.use_cache))
+    assert decisions == [(False, False), (True, True), (True, True)] * 2 + [(False, False)]
+    assert len(session.residuals) == 2
+
+
+def test_a_hidden_residual_is_dropped_when_its_main_lane_is_computed_without_it(teacache):
+    """PAG can leave steps out. What it computed before a refresh of the main pass is older than the main residual."""
+    unet, session = _memo_fixture(teacache)
+    _main_and_hidden(teacache, unet, step=0)
+    _main_and_hidden(teacache, unet, step=1, hidden_rows=0)  # hit
+    _main_and_hidden(teacache, unet, step=2, hidden_rows=0)  # computed: at most one hit in a row
+    _, hidden = _main_and_hidden(teacache, unet, step=3)  # hit
+    assert not session.use_cache
+    assert torch.equal(hidden, _hidden_reference(unet, step=3))
+    assert len(session.residuals) == 1  # not stored either: it is newer than the main residual
+
+
+def test_hidden_passes_after_alternating_batches_keep_to_their_main_lane(teacache):
+    """NGMS alternates between batches with and without the negative prompt; the hidden pass has one row in both."""
+    unet, session = _memo_fixture(teacache)
+    session.max_consecutive = 0
+    for step in range(4):
+        _main_and_hidden(teacache, unet, step)
+        x, timesteps, y = _inputs()
+        with torch.inference_mode():
+            row_memo = teacache.sd_unet_row_memo
+            rec = row_memo.MainPassMemo(n_cond=1).add_call(x[:1], timesteps[:1], {"crossattn": torch.zeros(1, 3, 8), "vector": y[:1]})
+            for context in (row_memo.recording(rec), row_memo.replaying(rec, 1)):
+                with context:
+                    unet.forward(x[:1], timesteps=timesteps[:1], context=torch.zeros(1, 3, 8), y=y[:1])
+    assert len(session.residuals) == 4
+    assert {lane[1] for lane in session.residuals if lane[0] == "hidden"} == {lane for lane in session.residuals if lane[0] != "hidden"}
+
+
+@pytest.mark.parametrize("guard", ["epoch", "hook", "hypertile", "lowvram"])
 def test_teacache_encoder_replay_falls_back_for_unsafe_scope(teacache, monkeypatch, guard):
     unet, _ = _memo_fixture(teacache)
     changes = {
@@ -289,16 +339,12 @@ def test_teacache_encoder_replay_falls_back_for_unsafe_scope(teacache, monkeypat
         "hook": lambda: unet.input_blocks[-1].register_forward_hook(lambda *_: None),
         "hypertile": lambda: setattr(teacache.shared.sd_model.model, "__webui_hypertile_enabled", True),
         "lowvram": lambda: setattr(teacache.shared.sd_model, "lowvram", True),
-        "partial_replay": lambda: None,
     }
     if guard == "epoch":
         epochs = [0]
         monkeypatch.setattr(teacache.openclaw_cache_epochs, "epoch_subset", lambda _: tuple(epochs))
         changes["epoch"] = lambda: epochs.append(1)
-    _main_and_hidden(
-        teacache, unet, use_memo=True, step=0, change=changes[guard],
-        replay_rows=1 if guard == "partial_replay" else None,
-    )
+    _main_and_hidden(teacache, unet, step=0, change=changes[guard])
     assert [block.calls for block in unet.input_blocks] == [2, 2, 2]
 
 

@@ -211,7 +211,7 @@ class TeaCacheSession:
         # NGMS skips the uncond on every other step, so call 0 alternates between the cond+uncond batch and the
         # cond-only batch and its signature never equalled the cached one. With the signature in the key, each
         # layout keeps its own lane (refreshed from the last step that ran it), and same-signature calls within a
-        # step (PAG's identical-input replay) stay separate lanes in call order.
+        # step stay separate lanes in call order. PAG's hidden pass has a lane per main lane; see follow().
         self.lane: tuple = ()
         self.signature_calls: dict[tuple, int] = {}
         self.residuals: dict[tuple, torch.Tensor] = {}
@@ -223,7 +223,7 @@ class TeaCacheSession:
         self._coefficient_tensors: dict[tuple[str, torch.dtype], torch.Tensor] = {}
         # Consecutive cache hits per lane: every lane decides on its own distance, so max_consecutive must bound
         # each lane's staleness. A shared lane-0 counter, advanced or reset by lane 0 before later lanes checked
-        # it, put those lanes (e.g. PAG's identical-input replay) out of refresh phase with lane 0.
+        # it, put those lanes out of refresh phase with lane 0.
         self.consecutive_hits: dict[tuple, int] = {}
         self.use_cache = True
         self._unet = None
@@ -319,7 +319,16 @@ class TeaCacheSession:
         self.current_step = self.initial_step + sampler_step
         self.signature_calls.clear()
 
-    # The methods below act on the lane chosen by the last update_condition call.
+    def follow(self, main_lane: tuple, main_hit: bool):
+        """Choose the lane of PAG's hidden pass over the prompt rows of a main call, which decided for both.
+
+        PAG multiplies the difference of the two outputs, so a cached one next to a computed one shows in the image.
+        A hidden residual exists only while it is from the step of its main lane's residual.
+        """
+        self.lane = ("hidden", main_lane)
+        self.use_cache = main_hit and self.lane in self.residuals
+
+    # The methods below act on the lane chosen by the last update_condition or follow call.
     def current_residual(self) -> Optional[torch.Tensor]:
         if not self.use_cache:
             return None
@@ -336,6 +345,7 @@ class TeaCacheSession:
     ):
         residual = residual.detach()
         self.residuals[self.lane] = residual.clone()
+        self.residuals.pop(("hidden", self.lane), None)
         # Copies: the producer may reuse or edit its conditioning buffers after this call returns.
         self.residual_conditioning[self.lane] = tuple(
             None if value is None else value.detach().clone() for value in (context, y)
@@ -519,11 +529,9 @@ def _patched_forward_inner(
         return _call_original_forward(self, x, timesteps=timesteps, context=context, y=y, **kwargs)
 
     slot = sd_unet_row_memo.claim()
-    # TeaCache's existing PAG lanes use whole calls. Partial replay changes the
-    # residual-distance average and can change which inference path runs.
     record = sd_unet_row_memo.can_record(slot, x)
-    replay = slot is not None and slot.replay and slot.rows == slot.rec.rows and slot.rec.prefix is not None
-    precision = _encoder_memo_precision(self, x) if record or replay else None
+    replay = slot is not None and slot.replay
+    precision = _encoder_memo_precision(self, x) if record or (replay and slot.rec.prefix is not None) else None
     prefix = None
     if replay and precision is not None:
         cache.refresh_dependencies(self)
@@ -532,11 +540,13 @@ def _patched_forward_inner(
 
     encoded = None
     if prefix is not None:
+        def rows(tensor):
+            return sd_unet_row_memo.rows_of(tensor, prefix.rows, slot.rows)
+
         encoded = prefix.state
-        hs = list(encoded["first_skips"])
+        hs = [rows(skip) for skip in encoded["first_skips"]]
         h = hs[-1]
-        emb = encoded["emb"]
-        first_block_residual = encoded["first_block_residual"]
+        emb = rows(encoded["emb"])
     else:
         t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False)
         emb = self.time_embed(t_emb)
@@ -548,16 +558,18 @@ def _patched_forward_inner(
         h = self.input_blocks[1](first_skip, emb, context)
         hs = [first_skip, h]
         cache.refresh_dependencies(self)
-        first_block_residual = h - first_skip
         if record and precision is not None:
-            encoded = dict(emb=emb, first_skips=tuple(hs), first_block_residual=first_block_residual, tail_skips=None)
+            encoded = dict(emb=emb, first_skips=tuple(hs), tail_skips=None)
             owner = (self, cache, cache._dependency_epochs, precision)
             sd_unet_row_memo.attach_prefix(slot, sd_unet_row_memo.Prefix(owner, x, context, y, encoded))
 
-    # Main and hidden paths always make independent cache decisions. A main
-    # cache hit only ran the first two blocks, while a full refresh ran all.
-    signature = _call_signature(h, timesteps, context, y)
-    cache.update_condition(first_block_residual, signature, context, y)
+    if replay:
+        main_lane, main_hit = slot.rec.decision
+        cache.follow(main_lane, main_hit)
+    else:
+        cache.update_condition(h - hs[0], _call_signature(h, timesteps, context, y), context, y)
+        if slot is not None:
+            slot.rec.decision = (cache.lane, cache.use_cache)
     cached_residual = cache.current_residual()
     if cached_residual is not None:
         h = h + cached_residual
@@ -565,7 +577,7 @@ def _patched_forward_inner(
         original_h = h
         try:
             if prefix is not None and encoded["tail_skips"] is not None:
-                hs.extend(encoded["tail_skips"])
+                hs.extend(rows(skip) for skip in encoded["tail_skips"])
                 h = hs[-1]
             else:
                 for module in self.input_blocks[2:]:
@@ -581,7 +593,10 @@ def _patched_forward_inner(
             cache.reset_current_distance(original_h)
             raise
 
-        cache.store_current_residual(h - original_h, context, y)
+        if not replay:
+            cache.store_current_residual(h - original_h, context, y)
+        elif not main_hit:
+            cache.store_current_residual(h - original_h)
 
     h = h.to(dtype=x.dtype)
 

@@ -37,7 +37,7 @@ import torch
 class CallRecord:
     """One main-pass ``run_inner_model`` call: rows ``[start, start + rows)`` of the step's CFG batch."""
 
-    __slots__ = ("start", "rows", "cond_rows", "x", "sigma", "cond", "row_subset_ok", "prefix", "_sealed")
+    __slots__ = ("start", "rows", "cond_rows", "x", "sigma", "cond", "row_subset_ok", "prefix", "decision", "_sealed")
 
     def __init__(self, start: int, x: torch.Tensor, sigma: torch.Tensor, cond, cond_rows: int = 0):
         self.start = start
@@ -50,6 +50,7 @@ class CallRecord:
         # all rows, caches sized by the first call), so a replay must evaluate every row of the call.
         self.row_subset_ok = True
         self.prefix: Prefix | None = None
+        self.decision = None  # what a caching producer decided for this call; its replay has to decide the same
         self._sealed = None
 
     def _input_tensors(self):

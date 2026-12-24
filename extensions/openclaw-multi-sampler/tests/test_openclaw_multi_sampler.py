@@ -272,7 +272,7 @@ def test_scheduler_stage_split_rebases_rising_handoff_in_log_sigma(multi):
 
 @pytest.mark.parametrize("second,rebased", [(0.4469, True), (0.445, True), (0.43, False)])
 def test_scheduler_stage_split_rebases_a_first_step_that_almost_stands_still(multi, second, rebased):
-    """Later multistep SDE steps scale the first one's noise by the inverse of its length ("Multi: oi2" at 10 steps)."""
+    """Later multistep SDE steps scale the first one's noise by the inverse of its length."""
     own = torch.tensor([1.1, second, 0.1692, 0.029, 0.0])
     stage = multi._splice_handoff_sigma(own, torch.tensor(0.4469))
 

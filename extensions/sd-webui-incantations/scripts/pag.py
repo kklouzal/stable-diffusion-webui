@@ -65,7 +65,7 @@ def cond_batch_size(cond):
         return tensor.shape[0]
 
 
-def pag_cond_rows_x_out(inner_model, memo, preserve_call_sequence, whole_calls=False):
+def pag_cond_rows_x_out(inner_model, memo, preserve_call_sequence):
         """Run PAG's perturbed pass on the cond rows of the recorded main-pass calls.
 
         Every PAG input row is an exact duplicate of a main-pass row and the
@@ -73,9 +73,8 @@ def pag_cond_rows_x_out(inner_model, memo, preserve_call_sequence, whole_calls=F
         each recorded call is replayed with its own inputs, limited to its
         leading cond rows, in the main pass's order and chunking. A call whose
         rows are coupled (``row_subset_ok`` cleared by the UNet forward that
-        ran it) is replayed whole, as is every call when ``whole_calls`` is
-        set. Calls holding only uncond rows are skipped unless the call
-        sequence must be preserved: hypertile draws its tile layout per UNet
+        ran it) is replayed whole. Calls holding only uncond rows are skipped
+        unless the call sequence must be preserved: hypertile draws its tile layout per UNet
         call, and row-coupled calls may draw from the global RNG, so those
         replays keep the previous one-call-per-main-call behavior and discard
         the uncond output. The UNet forward serving a replay may reuse what it
@@ -85,7 +84,7 @@ def pag_cond_rows_x_out(inner_model, memo, preserve_call_sequence, whole_calls=F
         covered = 0
         for rec in memo.calls:
                 cond_rows = rec.cond_rows
-                whole = whole_calls or not rec.row_subset_ok
+                whole = not rec.row_subset_ok
                 if cond_rows == 0 and not whole and not preserve_call_sequence:
                         continue
                 rows = cond_rows if cond_rows and not whole else rec.rows
@@ -357,10 +356,6 @@ class PAGExtensionScript(UIWrapper):
                 memo = sd_unet_row_memo.disarm(self.recorded_denoiser())
                 if memo is None:
                         raise RuntimeError("PAG: the main denoiser pass of this step was not recorded")
-                # TeaCache keeps per-call-lane state (cached residuals, a refresh distance averaged over all
-                # rows of the lane): its PAG lane must keep seeing the whole calls it saw before.
-                unet = getattr(getattr(shared.sd_model, 'model', None), 'diffusion_model', None)
-                whole_calls = bool(getattr(unet, '_teacache_patched', False))
 
                 seg_saved_state = []
                 try:
@@ -378,7 +373,6 @@ class PAGExtensionScript(UIWrapper):
                                         params.inner_model,
                                         memo,
                                         preserve_call_sequence=sd_unet_row_memo.hypertile_unet_enabled(getattr(shared.sd_model, 'model', None)),
-                                        whole_calls=whole_calls,
                                 )
                 finally:
                         memo.clear()
