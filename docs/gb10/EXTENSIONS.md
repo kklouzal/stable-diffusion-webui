@@ -92,6 +92,7 @@ What the patches do:
   - `override_settings` apply once around all tiles, so an `sd_vae` override no longer reloads the VAE twice per tile.
   - A pass that runs no tile (interrupted, or a single tile row or column) keeps the infotext and does not repeat the
     image.
+  - The infotext names the redraw mode when it is not linear and, with a seams pass, both passes' settings.
 - **`patch-ultimate-upscale-subcanvas.py`** processes every tile at the size of its crop region:
   - The padding grows by 0-7 px to reach a multiple of 8, so tiles are no longer resampled down and back up and the
     band-pass seam is no longer stretched.
@@ -113,11 +114,11 @@ What the patches do:
 
 The Ultimate Upscale patchers apply exact blocks to upstream Coyote-A master `2322caa`, the Detail Daemon patcher to
 upstream muerrilla master `1947999`. Each patcher accepts the
-original text or its already-patched text, and fails the deploy on anything else. A patcher whose blocks changed
-since deploy10 also upgrades the deploy10 text in place (`patchlib` `previous`: the target is reverted to upstream,
-proven by a round trip, and patched again); `--check` reports such a target as outdated. The `PREVIOUS`/`DEPLOY10`
-blocks can be deleted once every host runs this release. run.sh rehearses every patcher on a scratch copy before it
-stops production.
+original text or its already-patched text, and fails the deploy on anything else. A patcher whose blocks changed since
+the deployed release also upgrades that release's text in place (`patchlib` `previous`: the target is reverted to
+upstream, proven by a round trip, and patched again); `--check` reports such a target as outdated. Its `PREVIOUS`
+blocks can be deleted once every host runs the newer release. run.sh rehearses every patcher on a scratch copy before
+it stops production.
 
 Candidates for adoption as owned source:
 

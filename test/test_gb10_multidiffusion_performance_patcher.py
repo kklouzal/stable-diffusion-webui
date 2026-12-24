@@ -2,8 +2,8 @@
 
 The extension is not part of the fork. These tests copy the installed checkout (the host deploy root, or the same
 checkout where run.sh mounts it inside a webui container) and skip when neither is present. The installed checkout
-may already be patched, by this release or by the previous one (PREVIOUS), so the fixture reverses every block to its
-upstream text and asserts the patcher turns that into the bytes it leaves or makes in the installed copy. The shared fail-closed engine itself is tested in test_gb10_patchlib.py.
+may already be patched, so the fixture reverses every block to its upstream text and asserts the patcher turns that into
+the bytes it leaves or makes in the installed copy. The shared fail-closed engine itself is tested in test_gb10_patchlib.py.
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def snapshot(root: Path) -> dict[str, bytes]:
 
 
 def unpatched(source: str, relative: str) -> str:
-    for block in [*reversed(PATCHER_MODULE.BLOCKS[relative]), *reversed(PATCHER_MODULE.PREVIOUS.get(relative, []))]:
+    for block in reversed(PATCHER_MODULE.BLOCKS[relative]):
         source = source.replace(block.patched, block.original)
     return source
 
@@ -77,7 +77,7 @@ def copy_multidiffusion(target: Path) -> Path:
         (target / relative).write_bytes(unpatched(installed[relative].decode("utf-8"), relative).encode("utf-8"))
     if snapshot(target) != installed:
         # The derived tree is only a valid upstream stand-in if the patcher turns it into the bytes it leaves (or makes)
-        # in the installed copy: current targets unchanged, previous-release and new targets upgraded.
+        # in the installed copy.
         probe = run_patcher_on_copy(target, target.parent / f"{target.name}-roundtrip")
         assert probe == run_patcher_on_copy(INSTALLED_MD, target.parent / f"{target.name}-upgraded")
     return target
@@ -143,26 +143,6 @@ def test_patcher_is_idempotent_and_check_mode_verifies(tmp_path: Path):
         for block in PATCHER_MODULE.BLOCKS[relative]:
             assert source.count(block.patched) == 1 and block.original not in source
     assert patched[UTILS].decode("utf-8").count(TERMINAL_HELPER) == 1
-
-
-def test_patcher_upgrades_the_previous_release(tmp_path: Path):
-    fresh = copy_multidiffusion(tmp_path / "fresh")
-    run_patcher(fresh)
-    expected = snapshot(fresh)
-    root = copy_targets(fresh, tmp_path / "md")
-    for relative, blocks in PATCHER_MODULE.PREVIOUS.items():
-        text = unpatched((root / relative).read_text(encoding="utf-8"), relative)
-        for block in blocks:
-            text = text.replace(block.original, block.patched)
-        (root / relative).write_text(text, encoding="utf-8")
-    previous = snapshot(root)
-    assert previous != expected
-
-    result = run_patcher(root, "--check", check=False)
-    assert result.returncode != 0 and "MultiDiffusion patch outdated" in result.stderr
-    assert snapshot(root) == previous
-    assert run_patcher(root).stdout.count("Patched MultiDiffusion changes") == len(PATCHER_MODULE.PREVIOUS)
-    assert snapshot(root) == expected
 
 
 def test_patcher_fails_closed_without_writing_anything(tmp_path: Path):
@@ -250,7 +230,7 @@ def test_patched_tile_origins_pin_only_the_terminal_origin(tmp_path: Path):
     utils = root / UTILS
 
     assert multidiffusion_origins(utils, extent=555, tile=64, overlap=16)[-3:] == [401, 446, 491]
-    # 2048 px SDXL, tile 96, overlap 48: upstream's even spacing (deploy10 stepped by 48: [0, 48, 96, 144, 160]).
+    # 2048 px SDXL, tile 96, overlap 48: upstream's even spacing (steps of 48 would give [0, 48, 96, 144, 160]).
     assert multidiffusion_origins(utils, extent=256, tile=96, overlap=48) == [0, 40, 80, 120, 160]
     # A tile spanning the extent is one origin, also when init_grid_bbox's clamp leaves overlap == extent (upstream:
     # ZeroDivisionError).

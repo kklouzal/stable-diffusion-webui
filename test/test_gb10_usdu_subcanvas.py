@@ -40,14 +40,14 @@ PATCHER_MODULE = load_source("gb10_patch_ultimate_upscale_subcanvas", PATCHER, {
 def usdu_source(tmp_path: Path) -> Path:
     """The installed script as run.sh hands it to this patcher: lifecycle-patched (whichever release), sub-canvas not.
 
-    The installed sub-canvas release (this one or deploy10) is reverted exactly; the upgrade from deploy10 is tested
-    in test_gb10_tiled_extension_patchers.py.
+    An installed sub-canvas patch is reverted exactly.
     """
     if INSTALLED_UU is None:
         pytest.skip(f"installed Ultimate Upscale fixture missing: {EXTENSION}")
     text = (INSTALLED_UU / "scripts" / "ultimate-upscale.py").read_text(encoding="utf-8")
     if PATCHER_MODULE.MARKER in text:
-        text = next(filter(None, (PATCHLIB._revert_previous(text, blocks) for blocks in (PATCHER_MODULE.BLOCKS, PATCHER_MODULE.DEPLOY10))))
+        text = PATCHLIB._revert_previous(text, PATCHER_MODULE.BLOCKS)
+        assert text is not None
     target = tmp_path / EXTENSION / "scripts" / "ultimate-upscale.py"
     target.parent.mkdir(parents=True)
     target.write_bytes(text.encode("utf-8"))

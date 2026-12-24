@@ -44,9 +44,9 @@ def run_patcher(patcher: Path, target: Path, *extra: str, check: bool = True) ->
 
 
 def upstream_text(installed: str) -> str:
-    """The installed script with each patcher's current or deploy10 release reverted (exactly, see patchlib)."""
+    """The installed script with each patcher's current or previous release reverted (exactly, see patchlib)."""
     text = installed
-    for releases in ((SUBCANVAS_MODULE.BLOCKS, SUBCANVAS_MODULE.DEPLOY10), (UU_MODULE.BLOCKS, UU_MODULE.DEPLOY10)):
+    for releases in ((SUBCANVAS_MODULE.BLOCKS,), (UU_MODULE.BLOCKS, UU_MODULE.PREVIOUS)):
         for blocks in releases:
             reverted = PATCHLIB._revert_previous(text, blocks)
             if reverted is not None:
@@ -93,20 +93,17 @@ def test_patchers_turn_upstream_and_the_installed_release_into_the_same_bytes(ul
         run_patcher(patcher, upgraded)
     assert upgraded.read_bytes() == both
 
-    deploy10 = tmp_path / "deploy10.py"
-    deploy10.write_bytes(upstream_text(installed.decode("utf-8")).encode("utf-8"))
-    for blocks in (UU_MODULE.DEPLOY10, SUBCANVAS_MODULE.DEPLOY10):
-        text = deploy10.read_text(encoding="utf-8")
-        for block in blocks:
-            text = text.replace(block.original, block.patched)
-        deploy10.write_text(text, encoding="utf-8")
-    assert installed in (upstream, deploy10.read_bytes(), both)  # a fresh install, the deploy10 release or this one
+    text = upstream.decode("utf-8")
+    for block in (*UU_MODULE.PREVIOUS, *SUBCANVAS_MODULE.BLOCKS):
+        text = text.replace(block.original, block.patched)
+    assert installed in (upstream, text.encode("utf-8"), both)  # a fresh install, the previous release or this one
+    previous = tmp_path / "previous.py"
+    previous.write_bytes(text.encode("utf-8"))
+    outdated = run_patcher(UU_PATCHER, previous, "--check", check=False)
+    assert outdated.returncode != 0 and "patch outdated" in outdated.stderr
     for patcher in (UU_PATCHER, SUBCANVAS_PATCHER):
-        outdated = run_patcher(patcher, deploy10, "--check", check=False)
-        assert outdated.returncode != 0 and "patch outdated" in outdated.stderr
-    for patcher in (UU_PATCHER, SUBCANVAS_PATCHER):
-        run_patcher(patcher, deploy10)
-    assert deploy10.read_bytes() == both
+        run_patcher(patcher, previous)
+    assert previous.read_bytes() == both
 
 
 def test_lifecycle_patcher_rejects_source_drift_without_writing(ultimate_copy: Path, tmp_path: Path):
@@ -270,6 +267,24 @@ def test_seams_pass_reports_its_image_and_infotext_only_when_it_ran_a_tile(patch
     assert len(upscaler.result_images) == (2 if seams_tiles else 1)
     assert upscaler.image is upscaler.result_images[-1]
     assert upscaler.initial_info == f"tile {recorder.tiles}"
+
+
+def test_infotext_names_the_settings_of_both_passes(patched_script: Path):
+    prefix = "Ultimate SD upscale "
+
+    def reported(redraw, seams):
+        usdu = load_usdu(patched_script, _State(), _Processing())
+        upscaler = make_usdu(usdu, redraw=redraw, seams=seams)
+        upscaler.p.denoising_strength, upscaler.upscaler = 0.2, types.SimpleNamespace(name="ESRGAN")
+        upscaler.add_extra_info()
+        return {key.removeprefix(prefix): value for key, value in upscaler.p.extra_generation_params.items()}
+
+    usual = {"upscaler": "ESRGAN", "tile_width": 64, "tile_height": 64, "mask_blur": 4, "padding": 8}
+    seams = {"seams_fix_denoise": 0.35, "seams_fix_width": 16, "seams_fix_mask_blur": 4, "seams_fix_padding": 8}
+    assert reported(0, 0) == usual
+    assert reported(1, 0) == {**usual, "redraw_mode": "CHESS"}
+    assert reported(0, 2) == {**usual, "redraw_denoise": 0.2, "seams_fix_type": "HALF_TILE", **seams}
+    assert reported(2, 3) == {**usual, "redraw_mode": "NONE", "seams_fix_type": "HALF_TILE_PLUS_INTERSECTIONS", **seams}
 
 
 def test_upstream_blanks_the_infotext_and_duplicates_the_image_when_no_seams_tile_runs(ultimate_copy: Path):

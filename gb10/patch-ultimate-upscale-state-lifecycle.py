@@ -13,7 +13,9 @@ Exact ORIGINAL -> PATCHED text blocks on gb10/patchlib.py's contract; ORIGINAL i
 - A redraw pass that ran no tile (interrupted) raised UnboundLocalError on `processed`; a seams pass that ran no tile
   (a single tile row or column, or interrupted) blanked the infotext and appended the unchanged image a second
   time; the intersections pass dropped the half-tile pass's infotext when it ran no corner tile.
-The deploy10 release (the former AST re-indent, marker OPENCLAW_ULTIMATE_UPSCALE_STATE_FINALLY_V2) is upgraded.
+- The infotext names the redraw mode when it is not linear and, with a seams pass, the settings of both passes: the
+  final image's infotext is that of its last tile, so the seams pass's denoising strength and mask blur stood for the
+  redraw's, and the rest appeared nowhere.
 Runs before patch-ultimate-upscale-subcanvas.py; neither patcher's blocks overlap the other's.
 """
 from __future__ import annotations
@@ -105,37 +107,33 @@ BLOCKS = [
         "        half_tile_info = self.initial_info\n        self.init_draw(p)\n"
         "        self.initial_info = half_tile_info  # kept when no intersection tile runs\n",
     ),
+    Block(
+        "reported tile settings",
+        '''        self.p.extra_generation_params["Ultimate SD upscale padding"] = self.redraw.padding
+
+''',
+        '''        self.p.extra_generation_params["Ultimate SD upscale padding"] = self.redraw.padding
+        if self.redraw.mode != USDUMode.LINEAR:
+            self.p.extra_generation_params["Ultimate SD upscale redraw_mode"] = self.redraw.mode.name
+        if self.seams_fix.enabled:
+            if self.redraw.enabled:
+                self.p.extra_generation_params["Ultimate SD upscale redraw_denoise"] = self.p.denoising_strength
+            self.p.extra_generation_params["Ultimate SD upscale seams_fix_type"] = self.seams_fix.mode.name
+            for setting in ("denoise", "width", "mask_blur", "padding"):
+                self.p.extra_generation_params[f"Ultimate SD upscale seams_fix_{setting}"] = getattr(self.seams_fix, setting)
+
+''',
+    ),
 ]
 
-# deploy10: the former AST patch re-indented process() into try/finally around the nested begin/end.
-DEPLOY10 = [Block("process", PROCESS, '''    def process(self):
-        state.begin()
-        try:
-            # OPENCLAW_ULTIMATE_UPSCALE_STATE_FINALLY_V2: one begin owns one end.
-            self.calc_jobs_count()
-            self.result_images = []
-            if self.redraw.enabled:
-                self.image = self.redraw.start(self.p, self.image, self.rows, self.cols)
-                self.initial_info = self.redraw.initial_info
-            self.result_images.append(self.image)
-            if self.redraw.save:
-                self.save_image()
-
-            if self.seams_fix.enabled:
-                self.image = self.seams_fix.start(self.p, self.image, self.rows, self.cols)
-                self.initial_info = self.seams_fix.initial_info
-                self.result_images.append(self.image)
-                if self.seams_fix.save:
-                    self.save_image()
-        finally:
-            state.end()
-''')]
+# The release deployed before the tile settings were reported.
+PREVIOUS = [block for block in BLOCKS if block.name != "reported tile settings"]
 
 
 def main() -> int:
     args = parse_cli(__doc__.splitlines()[0])
     target = args.path / TARGET_RELATIVE if args.path.is_dir() else args.path
-    if apply_blocks({target: BLOCKS}, label=LABEL, check=args.check, previous={target: DEPLOY10}):
+    if apply_blocks({target: BLOCKS}, label=LABEL, check=args.check, previous={target: PREVIOUS}):
         print(f"Patched Ultimate Upscale state lifecycle: {target}")
     else:
         print(f"Ultimate Upscale lifecycle verified: {target}")
