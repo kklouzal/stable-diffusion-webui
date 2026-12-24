@@ -18,7 +18,7 @@ def split_pic(image, inverse_xy, width, height, overlap_ratio):
         image = image.resize((to_w, h))
 
     split_count = math.ceil((h - to_h * overlap_ratio) / (to_h * (1.0 - overlap_ratio)))
-    y_step = (h - to_h) / (split_count - 1)
+    y_step = (h - to_h) / max(split_count - 1, 1)  # one piece when the image is only just oversized
     for i in range(split_count):
         y = int(y_step * i)
         if inverse_xy:

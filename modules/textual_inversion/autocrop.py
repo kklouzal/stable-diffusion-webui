@@ -1,9 +1,9 @@
 import cv2
-import requests
 import os
 import numpy as np
 from PIL import ImageDraw
 from modules import paths_internal
+from modules.util import load_file_from_url
 
 GREEN = "#0F0"
 BLUE = "#00F"
@@ -13,20 +13,9 @@ RED = "#F00"
 def crop_image(im, settings):
     """ Intelligently crop an image to the subject matter """
 
-    scale_by = 1
-    if is_landscape(im.width, im.height):
-        scale_by = settings.crop_height / im.height
-    elif is_portrait(im.width, im.height):
-        scale_by = settings.crop_width / im.width
-    elif is_square(im.width, im.height):
-        if is_square(settings.crop_width, settings.crop_height):
-            scale_by = settings.crop_width / im.width
-        elif is_landscape(settings.crop_width, settings.crop_height):
-            scale_by = settings.crop_width / im.width
-        elif is_portrait(settings.crop_width, settings.crop_height):
-            scale_by = settings.crop_height / im.height
-
-    im = im.resize((int(im.width * scale_by), int(im.height * scale_by)))
+    # The smallest size that covers the crop on both axes; the division can round down below the crop size.
+    scale_by = max(settings.crop_width / im.width, settings.crop_height / im.height)
+    im = im.resize((max(int(im.width * scale_by), settings.crop_width), max(int(im.height * scale_by), settings.crop_height)))
     im_debug = im.copy()
 
     focus = focal_point(im_debug, settings)
@@ -64,8 +53,6 @@ def crop_image(im, settings):
         rect[3] -= 1
         d.rectangle(rect, outline=GREEN)
         results.append(im_debug)
-        if settings.desktop_view_image:
-            im_debug.show()
 
     return results
 
@@ -148,7 +135,7 @@ def image_face_points(im, settings):
             0.3,  # nms threshold
             5000  # keep top k before nms
         )
-        faces = detector.detect(np.array(im))
+        faces = detector.detect(cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2BGR))
         results = []
         if faces[1] is not None:
             for face in faces[1]:
@@ -166,8 +153,7 @@ def image_face_points(im, settings):
                 )
         return results
     else:
-        np_im = np.array(im)
-        gray = cv2.cvtColor(np_im, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2GRAY)
 
         tries = [
             [f'{cv2.data.haarcascades}haarcascade_eye.xml', 0.01],
@@ -284,31 +270,12 @@ def poi_average(pois, settings):
     return PointOfInterest(avg_x, avg_y)
 
 
-def is_landscape(w, h):
-    return w > h
-
-
-def is_portrait(w, h):
-    return h > w
-
-
-def is_square(w, h):
-    return w == h
-
-
 model_dir_opencv = os.path.join(paths_internal.models_path, 'opencv')
-model_file_path = os.path.join(model_dir_opencv, 'face_detection_yunet_2023mar.onnx')
 model_url = 'https://github.com/opencv/opencv_zoo/blob/b6e370b10f641879a87890d44e42173077154a05/models/face_detection_yunet/face_detection_yunet_2023mar.onnx?raw=true'
 
 
 def download_and_cache_models():
-    if not os.path.exists(model_file_path):
-        os.makedirs(model_dir_opencv, exist_ok=True)
-        print(f"downloading face detection model from '{model_url}' to '{model_file_path}'")
-        response = requests.get(model_url)
-        with open(model_file_path, "wb") as f:
-            f.write(response.content)
-    return model_file_path
+    return load_file_from_url(model_url, model_dir=model_dir_opencv, file_name='face_detection_yunet_2023mar.onnx')
 
 
 class PointOfInterest:
@@ -335,5 +302,4 @@ class Settings:
         self.entropy_points_weight = entropy_points_weight
         self.face_points_weight = face_points_weight
         self.annotate_image = annotate_image
-        self.desktop_view_image = False
         self.dnn_model_path = dnn_model_path

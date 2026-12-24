@@ -134,8 +134,9 @@ class StyleDatabase:
                     if not row or row["name"].startswith("#"):
                         continue
                     # Support loading old CSV format with "name, text"-columns
-                    prompt = row["prompt"] if "prompt" in row else row["text"]
-                    negative_prompt = row.get("negative_prompt", "")
+                    # A row with fewer fields than the header has None for the missing ones.
+                    prompt = (row["prompt"] if "prompt" in row else row["text"]) or ""
+                    negative_prompt = row.get("negative_prompt") or ""
                     # Add style to database
                     self.styles[row["name"]] = PromptStyle(
                         row["name"], prompt, negative_prompt, str(path)

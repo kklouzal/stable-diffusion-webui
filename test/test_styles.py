@@ -32,3 +32,12 @@ def test_wildcard_styles_path_without_a_match_defaults_to_styles_csv(tmp_path):
 
     assert db.paths[0] == tmp_path / "styles.csv"
     assert db.styles == {}
+
+
+def test_a_style_row_shorter_than_the_header_has_empty_prompts(tmp_path):
+    (tmp_path / "styles.csv").write_text("name,prompt,negative_prompt\nshort,cinematic\nbare\n", encoding="utf-8")
+
+    db = StyleDatabase([str(tmp_path / "styles.csv")])
+
+    assert db.apply_styles_to_prompt("a cat", ["short", "bare"]) == "a cat, cinematic"
+    assert db.apply_negative_styles_to_prompt("blurry", ["short", "bare"]) == "blurry"
