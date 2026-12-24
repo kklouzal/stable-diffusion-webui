@@ -186,18 +186,20 @@ def test_a_chain_does_not_amplify_noise_at_a_handoff(model):
     assert latent.std().item() == pytest.approx(DATA_STD, rel=0.15)
 
 
-@pytest.mark.parametrize("steps", [20, 24, 40])
-def test_restart_hands_over_at_the_last_sigma_it_was_given(model, steps):
+@pytest.mark.parametrize(("schedule", "steps"), [(40, 20), (40, 24), (40, 40), (80, 20)])
+def test_restart_hands_over_at_the_last_sigma_it_was_given(model, schedule, steps):
     """As a chain stage it used to denoise to 0, leaving the next stage no noise to remove."""
-    sigmas = k_diffusion.sampling.get_sigmas_karras(40, 0.03, 14.6)[:steps + 1]
+    sigmas = k_diffusion.sampling.get_sigmas_karras(schedule, 0.03, 14.6)[:steps + 1]
     generator = torch.Generator().manual_seed(1)
     x = torch.randn(2, 4, 32, 32, generator=generator) * (DATA_STD ** 2 + sigmas[0] ** 2) ** 0.5
 
     def denoiser(x, sigma, **kwargs):
         return x * DATA_STD ** 2 / (DATA_STD ** 2 + sigma.view(-1, 1, 1, 1) ** 2)
 
-    out = sd_samplers_extra.restart_sampler(denoiser, x, sigmas, disable=True)
+    ran = []
+    out = sd_samplers_extra.restart_sampler(denoiser, x, sigmas, callback=ran.append, disable=True)
 
+    assert len(ran) == steps  # also where the handover comes before the restart interval (schedule 80)
     assert out.std().item() == pytest.approx((DATA_STD ** 2 + sigmas[-1].item() ** 2) ** 0.5, rel=0.05)
 
 

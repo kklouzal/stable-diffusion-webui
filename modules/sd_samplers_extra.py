@@ -100,6 +100,7 @@ def restart_sampler(model, x, sigmas, extra_args=None, callback=None, disable=No
 
     steps = sigmas.shape[0] - 1
     if restart_list is None:
+        restart_list = {}
         if steps >= 20:
             restart_steps = 9
             restart_times = 1
@@ -108,12 +109,14 @@ def restart_sampler(model, x, sigmas, extra_args=None, callback=None, disable=No
                 restart_times = 2
             main_steps = steps - restart_steps * restart_times
             if sigmas[-1] > 0:  # a multi-sampler stage that hands over at this sigma: end there, not at 0
-                sigmas = get_sigmas_karras(main_steps + 1, sigmas[-1].item(), sigmas[0].item(), device=sigmas.device)[:-1]
+                main_sigmas = get_sigmas_karras(main_steps + 1, sigmas[-1].item(), sigmas[0].item(), device=sigmas.device)[:-1]
+                restarts = int(torch.argmin(abs(main_sigmas - 2))) < main_steps
             else:
-                sigmas = get_sigmas_karras(main_steps, sigmas[-2].item(), sigmas[0].item(), device=sigmas.device)
-            restart_list = {0.1: [restart_steps + 1, restart_times, 2]}
-        else:
-            restart_list = {}
+                main_sigmas = get_sigmas_karras(main_steps, sigmas[-2].item(), sigmas[0].item(), device=sigmas.device)
+                restarts = True
+            if restarts:  # a stage that hands over before the restart interval keeps the steps it was given
+                sigmas = main_sigmas
+                restart_list = {0.1: [restart_steps + 1, restart_times, 2]}
 
     restart_list = {int(torch.argmin(abs(sigmas - key), dim=0)): value for key, value in restart_list.items()}
 
