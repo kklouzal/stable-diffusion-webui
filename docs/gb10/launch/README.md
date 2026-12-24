@@ -85,7 +85,7 @@ Environment overrides:
 | `OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX` | `4` | VAE decode graph cache size |
 | `OPENCLAW_GN_FAST_TRANSPOSE` | `1` | Use the tiled, bit-exact NHWC -> NCHW copy for eligible CUDA GroupNorm inputs and retain their NCHW reduction. A value of `0` passes the input through to ATen, which can select a different layout and reduction on NGC 26.11. |
 | `OPENCLAW_LAYOUT_FOLDS` | `1` | elementwise ops write the layout their consumer reads, saving its copy (`modules/openclaw_layout_folds.py`; same default in the code, `0` disables) |
-| `OPENCLAW_WARMUP` | `generation-last` | after startup, replay the last generation once in the background so the first production request is warm (`off` disables; the image default is `off`). See [Startup warm-up](#startup-warm-up) |
+| `OPENCLAW_WARMUP` | `generation-last` | after startup, replay the last generation in the background, once per common size, so the first production requests are warm (`off` disables; the image default is `off`). See [Startup warm-up](#startup-warm-up) |
 | `OPENCLAW_FUSED_GEGLU` | unset (on) | `0` restores the unfused GEGLU feed-forward (`modules/openclaw_fused_geglu.py`; same output) |
 | `OPENCLAW_NHWC_GROUPNORM` | unset (off) | `1` turns the parked NHWC GroupNorm kernels on. Leave it off: see [STATUS.md](../STATUS.md#parked-work) |
 | `OPENCLAW_GENERATION_PROFILE_CACHE_MAX` | unset (`16`) | sigma schedules kept per process |
@@ -178,9 +178,9 @@ The script generates no images.
 After a (re)start the first production img2img took about 100 s instead of 13 s: cuDNN/cuBLAS first use and autotuning
 per shape, ControlNet and annotator loads, LoRA loads and merges, CUDA graph captures. With
 `OPENCLAW_WARMUP=generation-last` (run.sh's default; the code default is `off`), the server replays the last completed
-generation (`/sdapi/v1/generation/last`, see [generation-last-api.md](../generation-last-api.md)) once, in a background
-thread started after the API is set up (`modules/openclaw_warmup.py`). It holds the generation lock like any
-generation, so requests arriving meanwhile wait for it; `/sdapi/v1/progress` answers throughout and shows the task id
+generation (`/sdapi/v1/generation/last`, see [generation-last-api.md](../generation-last-api.md)) once per size, in a
+background thread started after the API is set up (`modules/openclaw_warmup.py`). It holds the generation lock like any
+generation and releases it between the sizes, so a request arriving meanwhile waits for one replay at most; `/sdapi/v1/progress` answers throughout and shows the task id
 `openclaw-warmup`. Any other value of `OPENCLAW_WARMUP` stops the server at startup.
 
 What is replayed: the stored request (sampler, scheduler, steps, CFG, denoising, seed, init image, ControlNet units
@@ -188,7 +188,8 @@ and images, every always-on script's arguments, override settings), with:
 - the prompt `warm-up` followed by the stored LoRA tags (the snapshot keeps no prompt text), an empty negative prompt
   and no styles. A prompt longer than one 75-token chunk has a longer conditioning, so shape-keyed work (UNet CUDA
   graphs) may still be done by the first real request.
-- img2img at the init image's size; txt2img at 1024x1024 without the hires pass (the snapshot keeps no size).
+- the sizes 1024x1024 and 1280x1280, after the init image's own size for img2img; no hires pass (the snapshot keeps no
+  size).
 
 The warm-up writes nothing: no images (`save_images` off; `save_init_img` and ControlNet's detected-map autosave
 overridden off; Multi-Sampler snapshots off), no generation-last record, and no option change (its override settings

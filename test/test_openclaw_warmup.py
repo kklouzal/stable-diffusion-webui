@@ -1,4 +1,4 @@
-"""modules/openclaw_warmup.py: the startup warm-up replays the last generation once, under queue_lock, without saving
+"""modules/openclaw_warmup.py: the startup warm-up replays the last generation once per size, under queue_lock, without saving
 anything, without persisted option changes and without recording itself in generation_last."""
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def test_img2img_request_replays_the_snapshot_without_outputs_and_restores_setti
         assert request[key] == snapshot["parameters"][key]
 
 
-def test_txt2img_request_uses_the_fixed_size_without_hires():
+def test_txt2img_request_starts_at_the_first_common_size_without_hires():
     tabname, request = openclaw_warmup.build_request(_snapshot("txt2img", enable_hr=True), _opts(labels=("save_init_img",)))
     assert tabname == "txt2img"
     assert (request["width"], request["height"], request["enable_hr"]) == (1024, 1024, False)
@@ -139,7 +139,7 @@ def test_run_holds_queue_lock_and_marks_the_processing_object_captured(fresh_sta
     api = _api(events)
     openclaw_warmup.run(api, load_snapshot=_snapshot)
 
-    (_, tabname, model, default_args, update, extra_pop), (_, task_id, _, p) = events
+    (_, tabname, model, default_args, update, extra_pop), (_, task_id, _, p) = events[:2]
     assert tabname == "img2img" and task_id == openclaw_warmup.TASK_ID
     assert model.save_images is False and model.send_images is False and model.override_settings_restore_afterwards is True
     assert model.prompt == "warm-up <lora:alpha:0.5> <lora:beta>" and (model.width, model.height) == (96, 64)
@@ -153,11 +153,21 @@ def test_run_holds_queue_lock_and_marks_the_processing_object_captured(fresh_sta
     assert status["state"] == "succeeded" and status["error"] is None
     assert status["started_at"] and status["finished_at"] and status["seconds"] >= 0
     assert status["request"]["generation_type"] == "img2img" and status["request"]["lora_tags"] == 2
+    # Then the sizes most requests have.
+    assert [(event[2].width, event[2].height) for event in events[2::2]] == [(1024, 1024), (1280, 1280)]
     assert api.queue_lock._owner is None  # released
 
 
-def test_a_waiting_request_runs_after_the_warmup(fresh_status):
-    """A request arriving during the warm-up waits on queue_lock and runs once it is released."""
+@pytest.mark.parametrize("snapshot", [_snapshot("txt2img"), _snapshot(init_images=[_png(1280, 1280)])], ids=["txt2img", "img2img-1280"])
+def test_each_size_runs_once(fresh_status, snapshot):
+    events = []
+    openclaw_warmup.run(_api(events), load_snapshot=lambda: snapshot)
+    sizes = [(event[2].width, event[2].height) for event in events[::2]]
+    assert sorted(sizes) == [(1024, 1024), (1280, 1280)] and sizes[0][0] == (1024 if snapshot["generation_type"] == "txt2img" else 1280)
+
+
+def test_a_waiting_request_runs_before_the_next_size(fresh_status):
+    """A request arriving during the warm-up waits on queue_lock for the running size only."""
     events = []
     api = _api(events)
     entered = threading.Event()
@@ -185,7 +195,7 @@ def test_a_waiting_request_runs_after_the_warmup(fresh_status):
     release.set()
     warmup.join(10)
     waiting.join(10)
-    assert [event[0] for event in events] == ["prepare", "task", "request"]
+    assert [event[0] for event in events] == ["prepare", "task", "request", *["prepare", "task"] * 2]
     assert openclaw_warmup.status()["state"] == "succeeded"
 
 
@@ -199,7 +209,7 @@ def test_a_failed_warmup_is_reported_with_its_traceback_and_releases_the_lock(fr
     openclaw_warmup.run(api, load_snapshot=_snapshot)
 
     status = openclaw_warmup.status()
-    assert status["state"] == "failed" and error in status["error"]
+    assert status["state"] == "failed" and error in status["error"] and len(events) == 2  # the other sizes do not run
     assert status["finished_at"] and status["seconds"] is not None
     stderr = capsys.readouterr().err
     assert "*** OpenClaw warm-up failed after" in stderr and "Traceback" in stderr and error.split(": ", 1)[-1] in stderr
@@ -304,7 +314,8 @@ def test_the_real_api_generation_path_gets_a_saveless_restoring_uncaptured_reque
 
     def process_images(p):
         assert api.queue_lock._owner == threading.get_ident()
-        seen.update(task=progress.current_task, p=p)
+        seen.setdefault("task", progress.current_task)
+        seen.setdefault("p", p)
         return SimpleNamespace(images=["image"])
 
     monkeypatch.setattr(api_module, "process_images", process_images)
@@ -316,7 +327,7 @@ def test_the_real_api_generation_path_gets_a_saveless_restoring_uncaptured_reque
 
     assert openclaw_warmup.status()["state"] == "succeeded", openclaw_warmup.status()
     p = seen["p"]
-    assert seen["task"] == openclaw_warmup.TASK_ID and setups == [False]  # set up as an API request
+    assert seen["task"] == openclaw_warmup.TASK_ID and setups == [False] * 3  # set up as an API request, once per size
     assert p.do_not_save_samples and p.do_not_save_grid
     assert p.override_settings_restore_afterwards is True
     assert p.override_settings["save_init_img"] is False and p.override_settings["CLIP_stop_at_last_layers"] == 2

@@ -25,7 +25,7 @@ OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX="${OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX:-4}"
 # code defaults (1), passed explicitly so a deploy states them and a caller can turn either off with 0.
 OPENCLAW_GN_FAST_TRANSPOSE="${OPENCLAW_GN_FAST_TRANSPOSE:-1}"
 OPENCLAW_LAYOUT_FOLDS="${OPENCLAW_LAYOUT_FOLDS:-1}"
-# Startup warm-up: replay the last generation once before production traffic (modules/openclaw_warmup.py); "off" disables.
+# Startup warm-up: replay the last generation at the common sizes before production traffic (modules/openclaw_warmup.py); "off" disables.
 OPENCLAW_WARMUP="${OPENCLAW_WARMUP:-generation-last}"
 OPENCLAW_COMPILE_CACHE_ROOT="${OPENCLAW_COMPILE_CACHE_ROOT:-${HOST_ROOT}/Caches/compile}"
 # Expandable segments: same speed and pixel-identical output, 3.3 GB lower reserved peak on the img2img workload

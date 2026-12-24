@@ -1,18 +1,19 @@
-"""Opt-in startup warm-up: replay the last completed generation once, in-process, before production traffic.
+"""Opt-in startup warm-up: replay the last completed generation in-process, once per size, before production traffic.
 
 After a (re)start the first production request pays one-time costs (cuDNN/cuBLAS first use and autotuning per shape,
 ControlNet model and annotator loads, LoRA loads and merges, CUDA graph captures). With OPENCLAW_WARMUP set to
 `generation-last`, a background thread started from the app_started callbacks takes queue_lock (the FIFO lock every
-generation takes) and runs the request recorded by modules/generation_last.py once; requests arriving meanwhile wait on
-queue_lock like behind any other generation. The API itself, /sdapi/v1/progress included, serves during the warm-up.
+generation takes) and runs the request recorded by modules/generation_last.py once per size, releasing the lock in between;
+requests arriving meanwhile wait on queue_lock like behind any other generation. The API itself, /sdapi/v1/progress
+included, serves during the warm-up.
 
 What is replayed (build_request): the snapshot's prior-task `parameters` (sampler, scheduler, steps, CFG, denoising,
 seed, init image, ControlNet units with their images, every always-on script's arguments, override_settings), with:
 - prompt: NEUTRAL_PROMPT followed by the snapshot's `lora_tags` (the snapshot keeps no prompt text); negative prompt
   empty, styles cleared. A real prompt longer than one 75-token chunk has a longer conditioning, so shapes keyed on
   the context length (UNet CUDA graphs) can still be captured by the first real request.
-- size: img2img uses the first init image's size; txt2img uses 1024x1024 with the hires pass off (the snapshot keeps
-  no size, see docs/gb10/generation-last-api.md).
+- size: COMMON_SIZES, after the first init image's size for img2img; txt2img runs with the hires pass off (the
+  snapshot keeps no size, see docs/gb10/generation-last-api.md).
 - no outputs: save_images/send_images off, the init-image and ControlNet detected-map autosave options overridden
   off, OpenClaw Multi-Sampler snapshots off, override_settings restored afterwards, and the processing object marked
   as already captured so generation_last never records the warm-up. The request runs through the API path, which
@@ -39,7 +40,7 @@ ENV = "OPENCLAW_WARMUP"
 MODES = ("off", "generation-last")
 TASK_ID = "openclaw-warmup"
 NEUTRAL_PROMPT = "warm-up"
-TXT2IMG_SIZE = 1024
+COMMON_SIZES = ((1024, 1024), (1280, 1280))
 MULTI_SAMPLER_TITLE = "openclaw multi-sampler"
 # Options that write files even when a request does not save images; the warm-up overrides each one off.
 OUTPUT_OPTIONS = ("save_init_img", "control_net_detectmap_autosaving")
@@ -107,7 +108,7 @@ def build_request(snapshot: dict[str, Any] | None, opts) -> tuple[str, dict[str,
         request["width"], request["height"] = _image_size(request["init_images"][0])
         request["include_init_images"] = False
     else:
-        request["width"] = request["height"] = TXT2IMG_SIZE
+        request["width"], request["height"] = COMMON_SIZES[0]
         request["enable_hr"] = False
     request["save_images"] = False
     request["send_images"] = False
@@ -172,8 +173,9 @@ def _generate(api, tabname: str, request: dict[str, Any]):
 
 
 def run(api, load_snapshot=None) -> None:
-    """One warm-up, on the calling thread: build the request, then hold queue_lock while it runs. Always leaves a final
-    state (succeeded, skipped or failed); raises only a BaseException that is not an Exception, after recording it."""
+    """One warm-up, on the calling thread: build the request, then hold queue_lock while each size runs. Always leaves a
+    final state (succeeded, skipped or failed; the first failure ends it); raises only a BaseException that is not an
+    Exception, after recording it. `seconds` counts the generations, not the waits for the lock."""
     from modules import errors, generation_last, shared
 
     tabname = request = None
@@ -192,29 +194,33 @@ def run(api, load_snapshot=None) -> None:
             raise
         return
 
-    with api.queue_lock:
-        started = time.perf_counter()
-        _set_status(state="running", started_at=_utc_now())
-        print(f"OpenClaw warm-up: replaying the last {tabname} generation ({request['width']}x{request['height']}, {request.get('steps')} steps)")
-        try:
-            processed = _generate(api, tabname, request)
-            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "stopping_generation", False):
-                raise RuntimeError("the warm-up generation was interrupted")
-            if not getattr(processed, "images", None):
-                raise RuntimeError("the warm-up generation returned no images")
-        except BaseException as error:
-            # Every failure ends the `running` state (GET /sdapi/v1/openclaw/warmup and the deploy smoke test wait
-            # for a final one); only an Exception is absorbed, a BaseException (KeyboardInterrupt, SystemExit, a
-            # thread-killing exception) propagates once it is recorded.
-            seconds = round(time.perf_counter() - started, 3)
-            errors.report(f"OpenClaw warm-up failed after {seconds} s replaying the last {tabname} generation (request: {status()['request']})", exc_info=True)
-            _set_status(state="failed", error=f"{type(error).__name__}: {error}", finished_at=_utc_now(), seconds=seconds)
-            if not isinstance(error, Exception):
-                raise
-            return
-        seconds = round(time.perf_counter() - started, 3)
-        _set_status(state="succeeded", finished_at=_utc_now(), seconds=seconds)
-        print(f"OpenClaw warm-up finished in {seconds} s")
+    seconds = 0.0
+    for width, height in dict.fromkeys(((request["width"], request["height"]), *COMMON_SIZES)):
+        request.update(width=width, height=height)
+        with api.queue_lock:
+            started = time.perf_counter()
+            _set_status(state="running", started_at=status()["started_at"] or _utc_now(), request=_request_summary(tabname, request, snapshot))
+            print(f"OpenClaw warm-up: replaying the last {tabname} generation ({width}x{height}, {request.get('steps')} steps)")
+            try:
+                processed = _generate(api, tabname, copy.deepcopy(request))
+                if getattr(shared.state, "interrupted", False) or getattr(shared.state, "stopping_generation", False):
+                    raise RuntimeError("the warm-up generation was interrupted")
+                if not getattr(processed, "images", None):
+                    raise RuntimeError("the warm-up generation returned no images")
+            except BaseException as error:
+                # Every failure ends the `running` state (GET /sdapi/v1/openclaw/warmup and the deploy smoke test wait
+                # for a final one); only an Exception is absorbed, a BaseException (KeyboardInterrupt, SystemExit, a
+                # thread-killing exception) propagates once it is recorded.
+                seconds = round(seconds + time.perf_counter() - started, 3)
+                errors.report(f"OpenClaw warm-up failed after {seconds} s replaying the last {tabname} generation (request: {status()['request']})", exc_info=True)
+                _set_status(state="failed", error=f"{type(error).__name__}: {error}", finished_at=_utc_now(), seconds=seconds)
+                if not isinstance(error, Exception):
+                    raise
+                return
+            seconds += time.perf_counter() - started
+    seconds = round(seconds, 3)
+    _set_status(state="succeeded", finished_at=_utc_now(), seconds=seconds)
+    print(f"OpenClaw warm-up finished in {seconds} s")
 
 
 def start(api) -> threading.Thread:
