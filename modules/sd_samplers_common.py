@@ -202,10 +202,10 @@ def apply_refiner(cfg_denoiser, sigma=None):
         try:
             sigmas = cpu_sigmas(cfg_denoiser.inner_model)
         except AttributeError:  # for samplers that don't use sigmas (DDIM) sigma is actually the timestep
-            timestep = torch.max(sigma).to(dtype=int)
+            timestep, count = torch.max(sigma).to(dtype=int), 1000
         else:
-            timestep = torch.argmin(torch.abs(sigmas - torch.max(sigma).to(devices.cpu)))
-        completed_ratio = (999 - timestep) / 1000
+            timestep, count = torch.argmin(torch.abs(sigmas - torch.max(sigma).to(devices.cpu))), len(sigmas)  # LCM's table has 50 entries
+        completed_ratio = (count - 1 - timestep) / count
 
     refiner_switch_at = cfg_denoiser.p.refiner_switch_at
     refiner_checkpoint_info = cfg_denoiser.p.refiner_checkpoint_info

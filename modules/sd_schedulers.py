@@ -109,16 +109,12 @@ def simple_scheduler(n, sigma_min, sigma_max, inner_model, device):
     return _append_zero(sigmas[indices])
 
 
-def normal_scheduler(n, sigma_min, sigma_max, inner_model, device, sgm=False, floor=False):
+def normal_scheduler(n, sigma_min, sigma_max, inner_model, device):
     n = _validate_step_count(n)
     start = inner_model.sigma_to_t(_as_sigma(sigma_max, device))
     end = inner_model.sigma_to_t(_as_sigma(sigma_min, device))
 
-    if sgm:
-        timesteps = torch.linspace(start, end, n + 1, device=device)[:-1]
-    else:
-        timesteps = torch.linspace(start, end, n, device=device)
-
+    timesteps = torch.linspace(start, end, n, device=device)
     return _append_zero(_sigmas_from_timesteps(inner_model, timesteps, device))
 
 

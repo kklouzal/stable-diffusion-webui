@@ -201,16 +201,26 @@ def _validate_stage_sigmas(sigmas: Any, start: int, end: int, sampler_name: str,
         raise ValueError(f"Sampler stage {label}@{start}-{end} sigmas rise; adjust the switch points or schedulers")
 
 
-def _splice_handoff_sigma(stage_sigmas: torch.Tensor, handoff: torch.Tensor) -> torch.Tensor:
-    """Start a later chain stage at the previous stage's final sigma without making sigma rise.
+def _near_flat_first_step(sigmas: torch.Tensor) -> bool:
+    """Whether the first step is under 3% of the second one's log-sigma length. The multistep SDE samplers scale the
+    change between their first two denoised images by the inverse of that ratio, and the change includes the noise the
+    first step added: the shorter the first step, the more noise they amplify into the latent (a flat one is 0 / 0)."""
+    if len(sigmas) < 3 or not bool((sigmas[:3] > 0).all()):
+        return bool(len(sigmas) >= 2 and sigmas[0] > 0 and sigmas[0] == sigmas[1])
+    first, second = (sigmas[:2] / sigmas[1:3]).log()
+    return bool(first < 0.03 * second)
 
-    Overwriting only the first sigma is kept whenever the result does not rise, so chains that already
+
+def _splice_handoff_sigma(stage_sigmas: torch.Tensor, handoff: torch.Tensor) -> torch.Tensor:
+    """Start a later chain stage at the previous stage's final sigma without making sigma rise or stand still.
+
+    Overwriting only the first sigma is kept whenever that leaves a real first step, so chains that already
     worked stay bit-identical. Otherwise the stage's own spacing is rebased in log-sigma so that it starts at the handoff
     sigma: it keeps its own final positive sigma when the handoff is above it, and otherwise is scaled down as a whole.
     """
     spliced = stage_sigmas.clone()
     spliced[0] = handoff
-    if not bool((spliced[1:] > spliced[:-1]).any()) or not bool(handoff > 0):
+    if not bool((spliced[1:] > spliced[:-1]).any() or _near_flat_first_step(spliced)) or not bool(handoff > 0):
         return spliced
     source = stage_sigmas[stage_sigmas > 0]
     log_source = source.log()
@@ -435,12 +445,6 @@ class MultiKDiffusionSampler(sd_samplers_kdiffusion.KDiffusionSampler):
             kwargs["eta"] = self.eta
         if "n" in params:
             kwargs["n"] = stage_steps
-        if "sigma_min" in params:
-            positive_sigmas = sigmas[sigmas > 0]
-            kwargs["sigma_min"] = positive_sigmas[-1] if len(positive_sigmas) else sigmas[-1]
-            kwargs["sigma_max"] = sigmas[0]
-        if "sigma_sched" in params:
-            kwargs["sigma_sched"] = sigmas
         if "sigmas" in params:
             kwargs["sigmas"] = sigmas
         if config.options.get("brownian_noise", False):

@@ -26,6 +26,11 @@ def parse_version(text):
 def backcompat(d):
     """Checks infotext Version field, and enables backwards compatibility options according to it."""
 
+    # Written under these names until 2026-12, which no option reads back.
+    for old, new in (("Beta schedule alpha", "Beta scheduler alpha"), ("Beta schedule beta", "Beta scheduler beta")):
+        if old in d:
+            d.setdefault(new, d.pop(old))
+
     if not shared.opts.auto_backcompat:
         return
 

@@ -95,10 +95,9 @@ def get_hr_sampler_and_scheduler(d: dict):
 
     sampler, scheduler = get_sampler_and_scheduler(sampler, scheduler)
 
-    sampler = sampler if sampler != d.get("Sampler") else "Use same sampler"
-    scheduler = scheduler if scheduler != d.get("Schedule type") else "Use same scheduler"
-
-    return sampler, scheduler
+    # None: the hires pass uses the first pass's sampler. The scheduler is always named, because the first pass's
+    # field may read "Automatic" for its sampler's own default, which is another schedule under a different sampler.
+    return (sampler if sampler != d.get("Sampler") else None), scheduler
 
 
 def get_hr_sampler_from_infotext(d: dict):
@@ -122,11 +121,13 @@ def get_sampler_and_scheduler(sampler_name, scheduler_name, *, convert_automatic
 @functools.lru_cache(maxsize=256)
 def _resolve_sampler_and_scheduler(sampler_name, scheduler_name, convert_automatic, strict, _generation):
     default_sampler = samplers[0]
+    if strict and scheduler_name and scheduler_name not in sd_schedulers.schedulers_map:
+        raise ValueError(f"Scheduler not found: {scheduler_name}")
     found_scheduler = sd_schedulers.schedulers_map.get(scheduler_name, sd_schedulers.schedulers[0])
 
     name = sampler_name or default_sampler.name
 
-    for scheduler in sd_schedulers.schedulers:
+    for scheduler in sd_schedulers.schedulers if name not in all_samplers_map else ():
         name_options = [scheduler.label, scheduler.name, *(scheduler.aliases or [])]
 
         for name_option in name_options:

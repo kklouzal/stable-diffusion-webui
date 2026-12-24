@@ -269,6 +269,22 @@ def test_scheduler_stage_split_rebases_rising_handoff_in_log_sigma(multi):
     torch.testing.assert_close(stage, torch.tensor([0.1011, 0.0812, 0.0654, 0.0435, 0.029, 0.0]), atol=2e-4, rtol=0)
 
 
+@pytest.mark.parametrize("second,rebased", [(0.4469, True), (0.445, True), (0.43, False)])
+def test_scheduler_stage_split_rebases_a_first_step_that_almost_stands_still(multi, second, rebased):
+    """Later multistep SDE steps scale the first one's noise by the inverse of its length ("Multi: oi2" at 10 steps)."""
+    own = torch.tensor([1.1, second, 0.1692, 0.029, 0.0])
+    stage = multi._splice_handoff_sigma(own, torch.tensor(0.4469))
+
+    assert float(stage[0]) == float(torch.tensor(0.4469))
+    assert float(stage[-1]) == 0.0
+    if rebased:
+        first, following = (stage[:2] / stage[1:3]).log()
+        assert float(first / following) > 0.5
+        assert float(stage[-2]) == pytest.approx(0.029, abs=5e-7)
+    else:
+        assert torch.equal(stage[1:], own[1:])
+
+
 def test_stage_sigma_validation_rejects_rising_or_non_finite_sigmas(multi):
     with pytest.raises(ValueError, match="rise"):
         multi._validate_stage_sigmas(torch.tensor([0.0, 0.5, 0.0]), 0, 2, "Euler", None)

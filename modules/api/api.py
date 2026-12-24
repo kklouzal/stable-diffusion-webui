@@ -1220,12 +1220,21 @@ class Api:
         _validate_override_settings(request.override_settings, shared.opts)
 
         selectable_scripts, selectable_script_idx = self.get_selectable_script(request.script_name, script_runner)
+        hires = {}
         try:
             sampler, scheduler = sd_samplers.get_sampler_and_scheduler(request.sampler_name or request.sampler_index, request.scheduler, strict=True)
+            if getattr(request, "enable_hr", False) and (request.hr_sampler_name or request.hr_scheduler):
+                # Unresolvable names would only fail, or silently run another schedule, after the whole first pass.
+                hr_sampler, hr_scheduler = sd_samplers.get_sampler_and_scheduler(request.hr_sampler_name or sampler, request.hr_scheduler, strict=True)
+                if request.hr_sampler_name:
+                    hires["hr_sampler_name"] = hr_sampler
+                if not request.hr_scheduler and hr_scheduler != "Automatic":
+                    hires["hr_scheduler"] = hr_scheduler
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         populate_update = {
+            **hires,
             "sampler_name": validate_sampler_name(sampler),
             "do_not_save_samples": not request.save_images,
             "do_not_save_grid": not request.save_images,

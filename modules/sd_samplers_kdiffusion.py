@@ -175,8 +175,8 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
                 sigmas_kwargs['inner_model'] = self.model_wrap
 
             if scheduler.label == 'Beta':
-                p.extra_generation_params["Beta schedule alpha"] = opts.beta_dist_alpha
-                p.extra_generation_params["Beta schedule beta"] = opts.beta_dist_beta
+                p.extra_generation_params["Beta scheduler alpha"] = opts.beta_dist_alpha
+                p.extra_generation_params["Beta scheduler beta"] = opts.beta_dist_beta
 
         elif p.is_hr_pass and p.extra_generation_params.get("Schedule type"):
             # The hires pass runs on the model's own schedule (its sampler has no default scheduler). Unrecorded, the
@@ -244,15 +244,8 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         extra_params_kwargs = self.initialize(p)
         parameters = inspect.signature(self.func).parameters
 
-        if 'sigma_min' in parameters:
-            ## last sigma is zero which isn't allowed by DPM Fast & Adaptive so taking value before last
-            extra_params_kwargs['sigma_min'] = sigma_sched[-2]
-        if 'sigma_max' in parameters:
-            extra_params_kwargs['sigma_max'] = sigma_sched[0]
         if 'n' in parameters:
             extra_params_kwargs['n'] = len(sigma_sched) - 1
-        if 'sigma_sched' in parameters:
-            extra_params_kwargs['sigma_sched'] = sigma_sched
         if 'sigmas' in parameters:
             extra_params_kwargs['sigmas'] = sigma_sched
 
@@ -267,7 +260,7 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         self.last_latent = x
         self.set_sampler_extra_args(p, conditioning, unconditional_conditioning, image_conditioning)
 
-        samples = self.launch_sampling(t_enc + 1, lambda: self.func(self.model_wrap_cfg, xi, extra_args=self.sampler_extra_args, disable=shared.cmd_opts.disable_console_progressbars, callback=self.callback_state, **extra_params_kwargs))
+        samples = self.launch_sampling(len(sigma_sched) - 1, lambda: self.func(self.model_wrap_cfg, xi, extra_args=self.sampler_extra_args, disable=shared.cmd_opts.disable_console_progressbars, callback=self.callback_state, **extra_params_kwargs))
 
         self.add_infotext(p)
 
@@ -294,11 +287,6 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         if 'n' in parameters:
             extra_params_kwargs['n'] = steps
 
-        if 'sigma_min' in parameters:
-            model_sigmas = sd_samplers_common.cpu_sigmas(self.model_wrap)
-            extra_params_kwargs['sigma_min'] = model_sigmas[0].item()
-            extra_params_kwargs['sigma_max'] = model_sigmas[-1].item()
-
         if 'sigmas' in parameters:
             extra_params_kwargs['sigmas'] = sigmas
 
@@ -312,7 +300,9 @@ class KDiffusionSampler(sd_samplers_common.Sampler):
         self.last_latent = x
         self.set_sampler_extra_args(p, conditioning, unconditional_conditioning, image_conditioning)
 
-        samples = self.launch_sampling(steps, lambda: self.func(self.model_wrap_cfg, x, extra_args=self.sampler_extra_args, disable=shared.cmd_opts.disable_console_progressbars, callback=self.callback_state, **extra_params_kwargs))
+        # The DDIM schedule has more transitions than steps when 1000 is not divisible by them (15 -> 16); DPM fast runs n.
+        transitions = extra_params_kwargs.get('n', len(sigmas) - 1)
+        samples = self.launch_sampling(transitions, lambda: self.func(self.model_wrap_cfg, x, extra_args=self.sampler_extra_args, disable=shared.cmd_opts.disable_console_progressbars, callback=self.callback_state, **extra_params_kwargs))
 
         self.add_infotext(p)
 
