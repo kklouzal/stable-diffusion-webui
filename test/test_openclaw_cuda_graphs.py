@@ -6,13 +6,14 @@ import sys
 import threading
 import types
 import unittest
+from collections import OrderedDict
 from unittest import mock
 
 import torch
 
 import modules
 from modules import openclaw_cuda_graphs
-from test.helpers import load_source, module, stub_modules
+from test.helpers import EveryKeyWarm, load_source, module, stub_modules
 
 shared_stub = module("modules.shared", opts=types.SimpleNamespace(batch_cond_uncond=True), sd_model=None)
 
@@ -237,7 +238,7 @@ class CudaGraphCacheSizeTests(GraphTestCase):
         self.assertEqual(openclaw_cuda_graphs._CACHE, {})
 
 
-    def test_first_capture_returns_graph_replay_after_single_side_stream_warmup(self):
+    def test_first_call_is_the_warmup_and_the_second_returns_the_replayed_capture(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA is required for capture return-equivalence test")
 
@@ -251,10 +252,11 @@ class CudaGraphCacheSizeTests(GraphTestCase):
             return x_arg + calls[-1]
 
         with torch.no_grad():  # graphs are inference-only: with grad enabled run() falls back to one eager call
+            warm = openclaw_cuda_graphs.run(fn, x, x, cond={"x": x})
+            self.assertEqual((calls, warm.item(), openclaw_cuda_graphs.status()["captures"]), ([1], 1.0, 0))
             out = openclaw_cuda_graphs.run(fn, x, x, cond={"x": x})
 
-        # One side-stream warm-up (+1), then the capture (+2) whose replay is returned; no extra eager warm.
-        self.assertEqual(calls, [1, 2])
+        self.assertEqual(calls, [1, 2])  # every call ran once
         self.assertTrue(torch.equal(out.cpu(), torch.full((1,), 2.0)))
         status = openclaw_cuda_graphs.status()
         self.assertEqual((status["captures"], status["failures"], status["fallbacks"]), (1, 0, 0))
@@ -277,7 +279,7 @@ class CudaGraphCacheSizeTests(GraphTestCase):
         with mock.patch.object(torch.cuda, "is_available", return_value=True), \
              mock.patch.object(torch, "is_tensor", side_effect=lambda x: x is value), \
              mock.patch.object(graphs, "on_default_stream", side_effect=lambda device: (reached_stream_check.set() or True)), \
-             mock.patch.object(torch.cuda, "Stream", side_effect=AssertionError("disabled graphs must not capture")):
+             mock.patch.object(torch.cuda, "graph", side_effect=AssertionError("disabled graphs must not capture")):
             with graphs._RUNTIME_LOCK:
                 worker = threading.Thread(target=run)
                 worker.start()
@@ -561,14 +563,6 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
             def replay(self):
                 pass
 
-        class Stream:
-            def wait_stream(self, stream):
-                pass
-
-        class CurrentStream:
-            def wait_stream(self, stream):
-                pass
-
         class GraphContext:
             def __enter__(self):
                 return None
@@ -576,39 +570,33 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
             def __exit__(self, *args):
                 return False
 
-        class StreamContext(GraphContext):
-            pass
-
         execute_calls = []
 
         def execute(model, static_input):
             execute_calls.append(static_input)
-            return static_input.value * 3 if len(execute_calls) % 2 == 1 else Output(static_input)
+            return static_input.value * 3 if static_input is source else Output(static_input)
 
         patches = (
             mock.patch.object(self.graphs, "_bypass_reason", return_value=None),
             mock.patch.object(self.graphs, "_key", return_value=key),
             mock.patch.object(self.graphs, "_execute", side_effect=execute),
-            mock.patch.object(self.graphs.torch.cuda, "Stream", return_value=Stream()),
-            mock.patch.object(self.graphs.torch.cuda, "current_stream", return_value=CurrentStream()),
-            mock.patch.object(self.graphs.torch.cuda, "stream", return_value=StreamContext()),
             mock.patch.object(self.graphs.torch.cuda, "CUDAGraph", return_value=Graph()),
             mock.patch.object(self.graphs.torch.cuda, "graph", return_value=GraphContext()),
             mock.patch.object(self.graphs.torch.cuda, "synchronize"),
             mock.patch.object(self.graphs.torch.cuda, "graph_pool_handle", return_value=("pool",)),
         )
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9]:
-            cold = self.graphs.run(object(), source)
-            source.value = 4.0
-            hit = self.graphs.run(object(), source)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            results = []
+            for value in (2.0, 3.0, 4.0):  # warm-up, capture, hit
+                source.value = value
+                results.append(self.graphs.run(object(), source))
             self.graphs.invalidate("forced_clean")
-            clean = self.graphs.run(object(), source)
+            results.append(self.graphs.run(object(), source))
 
-        self.assertEqual(cold, 6.0)
-        self.assertEqual(hit, 12.0)
-        self.assertEqual(clean, 12.0)
-        self.assertEqual(self.graphs.status()["captures"], 2)
-        self.assertEqual(self.graphs.status()["replays"], 1)
+        self.assertEqual(results, [6.0, 9.0, 12.0, 12.0])
+        self.assertEqual(len(execute_calls), 3)
+        status = self.graphs.status()
+        self.assertEqual((status["warmups"], status["captures"], status["replays"]), (2, 1, 1))
 
     def test_capture_failure_is_atomic_and_failed_keys_are_bounded(self):
         self.graphs.set_enabled(True, clear_cache=True)
@@ -619,7 +607,7 @@ class OpenClawVaeDecodeGraphTests(GraphTestCase):
                 for index in range(4):
                     fake = types.SimpleNamespace(stride=lambda: (1,), device="cuda:0")
                     fake.detach = fake.clone = lambda value=fake: value
-                    with mock.patch.object(self.graphs, "_key", return_value=("failed", index)), mock.patch.object(self.graphs.torch.cuda, "Stream", side_effect=RuntimeError("capture failed")):
+                    with mock.patch.object(self.graphs, "_key", return_value=("failed", index)):
                         self.assertIsNone(self.graphs.run(object(), fake))
             status = self.graphs.status()
             self.assertEqual(status["cache_size"], 0)
@@ -844,7 +832,7 @@ class FakeCudaTensor:
 
 
 class CudaGraphCaptureContractTests(GraphTestCase):
-    """Capture path with faked CUDA objects: one warm-up, shared pool, LRU, entry ownership (G2, G3, BUG-G1)."""
+    """Capture path with faked CUDA objects: warm-up, shared pool, LRU, entry ownership (G2, G3, BUG-G1)."""
 
     def setUp(self):
         self.previous_max = openclaw_cuda_graphs._MAX_CACHE_SIZE
@@ -875,14 +863,11 @@ class CudaGraphCaptureContractTests(GraphTestCase):
             self.pools.append(("pool", len(self.pools)))
             return self.pools[-1]
 
-        stream = types.SimpleNamespace(wait_stream=lambda other: None)
         self.patches = [
+            mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS", EveryKeyWarm()),
             mock.patch.object(openclaw_cuda_graphs.torch.cuda, "is_available", return_value=True),
             mock.patch.object(openclaw_cuda_graphs, "on_default_stream", return_value=True),
             mock.patch.object(openclaw_cuda_graphs.torch, "is_tensor", side_effect=lambda v: isinstance(v, FakeCudaTensor) or real_is_tensor(v)),
-            mock.patch.object(openclaw_cuda_graphs.torch.cuda, "Stream", return_value=stream),
-            mock.patch.object(openclaw_cuda_graphs.torch.cuda, "current_stream", return_value=stream),
-            mock.patch.object(openclaw_cuda_graphs.torch.cuda, "stream", return_value=Context()),
             mock.patch.object(openclaw_cuda_graphs.torch.cuda, "CUDAGraph", side_effect=Graph),
             mock.patch.object(openclaw_cuda_graphs.torch.cuda, "graph", side_effect=graph),
             mock.patch.object(openclaw_cuda_graphs.torch.cuda, "graph_pool_handle", side_effect=pool_handle),
@@ -917,17 +902,40 @@ class CudaGraphCaptureContractTests(GraphTestCase):
         with mock.patch.object(openclaw_cuda_graphs, "_graph_denoiser_bypass_reason", return_value=None):
             return openclaw_cuda_graphs.run(fn, x, FakeCudaTensor(), cond={"c": FakeCudaTensor()}, denoiser=unmasked_denoiser(self.model))
 
-    def test_new_key_runs_one_warmup_then_capture_and_returns_replay(self):
+    def test_new_key_runs_once_as_it_is_then_captures_and_returns_the_replay(self):
         calls = []
         fn = self.make_fn(calls)
-        out = self.run_shape(fn, (1,))
-        self.assertEqual(len(calls), 2)  # side-stream warm-up + capture; no extra eager run
+        with mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS", OrderedDict()):
+            self.assertEqual(self.run_shape(fn, (1,)).value, 1.0)
+            self.assertEqual((len(calls), self.graph_calls), (1, []))
+            out = self.run_shape(fn, (1,))
+        self.assertEqual(len(calls), 2)
         self.assertEqual(out.value, 1.0)
         entry = next(iter(openclaw_cuda_graphs._CACHE.values()))
         self.assertEqual(entry["graph"].replays, 1)
         self.run_shape(fn, (1,))
         self.assertEqual(len(calls), 2)  # hit: replay only
         self.assertEqual(entry["graph"].replays, 2)
+
+    def test_a_failing_first_call_leaves_its_key_cold(self):
+        fn = self.make_fn([])
+        forward = fn.forward
+        fn.forward = mock.Mock(side_effect=RuntimeError("out of memory"))
+        with mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS", OrderedDict()):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                self.run_shape(fn, (1,))
+            self.assertEqual(openclaw_cuda_graphs._WARM_KEYS, {})
+            fn.forward = forward
+            self.assertEqual(self.run_shape(fn, (1,)).value, 1.0)
+        status = openclaw_cuda_graphs.status()
+        self.assertEqual((status["warmups"], status["captures"], status["failures"]), (1, 0, 0))
+
+    def test_warm_keys_are_bounded(self):
+        fn = self.make_fn([])
+        with mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS", OrderedDict()), mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS_MAX", 2):
+            for size in range(1, 5):
+                self.run_shape(fn, (size,))
+            self.assertEqual([key[1][1] for key in openclaw_cuda_graphs._WARM_KEYS], [(3,), (4,)])
 
     def test_entry_owns_wrapper_and_schedule_tensors(self):
         fn = self.make_fn([])
@@ -1149,8 +1157,7 @@ class CudaGraphSharedPoolDeviceTests(GraphTestCase):
                         out = openclaw_cuda_graphs.run(fn, x, sigma, cond)
                         self.assertTrue(torch.equal(out, fn(x, sigma, cond)), (step, size))
             status = openclaw_cuda_graphs.status()
-            self.assertEqual(status["captures"], 2)
-            self.assertEqual(status["replays"], 6)
+            self.assertEqual((status["warmups"], status["captures"], status["replays"]), (2, 2, 4))
             self.assertEqual(status["failures"], 0)
         finally:
             openclaw_cuda_graphs._MAX_CACHE_SIZE = previous_max
@@ -1287,12 +1294,9 @@ class VaeDecodeGraphSafetyTests(GraphTestCase):
             item.device = "cuda:0"
             return item
 
-        stream = types.SimpleNamespace(wait_stream=lambda other: None)
         with mock.patch.object(self.graphs, "_bypass_reason", return_value=None), \
+             mock.patch.object(self.graphs, "_WARM_KEYS", EveryKeyWarm()), \
              mock.patch.object(self.graphs, "_execute", side_effect=lambda model, static: static), \
-             mock.patch.object(self.graphs.torch.cuda, "Stream", return_value=stream), \
-             mock.patch.object(self.graphs.torch.cuda, "current_stream", return_value=stream), \
-             mock.patch.object(self.graphs.torch.cuda, "stream", return_value=Context()), \
              mock.patch.object(self.graphs.torch.cuda, "CUDAGraph", return_value=types.SimpleNamespace(replay=lambda: None)), \
              mock.patch.object(self.graphs.torch.cuda, "graph", side_effect=lambda graph, pool=None: graph_pools.append(pool) or Context()), \
              mock.patch.object(self.graphs.torch.cuda, "graph_pool_handle", side_effect=lambda: pools.append(object()) or pools[-1]), \

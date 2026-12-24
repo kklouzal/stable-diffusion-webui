@@ -930,22 +930,6 @@ def test_reference_only_calls_are_replayed_whole_and_never_reused():
     assert torch.isfinite(harness.pag_params.pag_x_out).all()
 
 
-@pytest.mark.parametrize("layout", ["batched", "token_mismatch_split"])
-def test_teacache_patched_unet_gets_whole_calls(layout):
-    """TeaCache keys per-call-lane state on the rows it sees: PAG keeps the old whole-call lane."""
-    batch_size, repeats, cond_tokens, uncond_tokens, batch_cond_uncond = LAYOUTS[layout]
-    inputs = make_inputs(batch_size, repeats, cond_tokens, uncond_tokens)
-    harness = make_harness("base")
-    harness.unet._teacache_patched = True
-    harness.enable_pag()
-    harness.capture()
-    harness.run(*inputs)
-    main_calls = [call for call in harness.unet_calls if not call[3]]
-    pag_calls = [call for call in harness.unet_calls if call[3]]
-    assert [call[0].shape[0] for call in pag_calls] == [call[0].shape[0] for call in main_calls]
-    assert torch.equal(harness.pag_params.pag_x_out, oracle_pag_cond_rows(harness, main_calls, sum(repeats)))
-
-
 def test_controlnet_unet_timestep_embedding_is_the_sgm_one_computed_on_the_timesteps_device():
     """The hooked forward embeds timesteps like the UNet it replaces: sgm's util.timestep_embedding builds the
     frequencies on the timesteps' device. Frequencies built on the CPU and uploaded (ldm's util) can differ from

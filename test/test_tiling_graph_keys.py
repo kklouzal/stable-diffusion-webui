@@ -12,12 +12,12 @@ from unittest import mock
 import pytest
 import torch
 
-from test.helpers import init_shared
+from test.helpers import EveryKeyWarm, init_shared
 
 shared = init_shared()
 
 from modules import sd_models  # noqa: E402  (imports sd_hijack in the order webui startup does)
-from modules import openclaw_cuda_graphs, openclaw_vae_decode_graphs, sd_hijack  # noqa: E402
+from modules import devices, openclaw_cuda_graphs, openclaw_vae_decode_graphs, sd_hijack, sd_hijack_unet  # noqa: E402
 
 
 class TinyModel(torch.nn.Module):
@@ -100,12 +100,9 @@ def _fake_cuda_capture(graphs):
         def __exit__(self, *args):
             return False
 
-    stream = SimpleNamespace(wait_stream=lambda other: None)
     cuda = graphs.torch.cuda
     with mock.patch.object(graphs, "_bypass_reason", return_value=None), \
-         mock.patch.object(cuda, "Stream", return_value=stream), \
-         mock.patch.object(cuda, "current_stream", return_value=stream), \
-         mock.patch.object(cuda, "stream", return_value=Context()), \
+         mock.patch.object(graphs, "_WARM_KEYS", EveryKeyWarm()), \
          mock.patch.object(cuda, "CUDAGraph", side_effect=lambda: SimpleNamespace(replay=lambda: None)), \
          mock.patch.object(cuda, "graph", side_effect=lambda graph, pool=None: Context()), \
          mock.patch.object(cuda, "graph_pool_handle", side_effect=object), \
@@ -147,6 +144,7 @@ def test_vae_graph_preserves_eager_decode_layout(monkeypatch):
     graphs = openclaw_vae_decode_graphs
     enabled = graphs.status()["enabled"]
     monkeypatch.setattr(graphs, "_CACHE_MAX", 2)
+    monkeypatch.setattr(graphs, "_WARM_KEYS", EveryKeyWarm())
     monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
     monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
     graphs.set_enabled(True, clear_cache=True)
@@ -184,6 +182,7 @@ def test_unet_replay_uses_captured_model_and_autocast_dtype(monkeypatch):
     graphs = openclaw_cuda_graphs
     enabled = graphs.status()["enabled"]
     monkeypatch.setattr(graphs, "_MAX_CACHE_SIZE", 4)
+    monkeypatch.setattr(graphs, "_WARM_KEYS", EveryKeyWarm())
     graphs.set_enabled(True, clear=True)
     try:
         a, b = Wrapper(0.25), Wrapper(0.75)
@@ -205,6 +204,93 @@ def test_unet_replay_uses_captured_model_and_autocast_dtype(monkeypatch):
         graphs.set_enabled(enabled, clear=True)
 
 
+class CastingWrapper(torch.nn.Module):
+    """A denoiser whose apply_model is the one of the application: it replaces the entries of the cond dict."""
+
+    def forward(self, x, sigma, cond):
+        def unet(_self, x, t, cond):
+            return x + cond["crossattn"].mean(dim=1) + cond["c_concat"][0]
+
+        return sd_hijack_unet.apply_model(unet, None, x, sigma, cond)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="UNet graph capture requires CUDA")
+def test_a_unet_graph_keeps_the_inputs_apply_model_casts(monkeypatch):
+    """A replay reads the conditioning it is given, not what is left in the memory of a dropped input."""
+    monkeypatch.setattr(devices, "dtype_unet", torch.bfloat16)
+    monkeypatch.setattr(devices, "autocast", contextlib.nullcontext)
+    graphs = openclaw_cuda_graphs
+    enabled = graphs.status()["enabled"]
+    graphs.set_enabled(True, clear=True)
+    fn = CastingWrapper()
+    x, sigma = torch.zeros(2, 8, device="cuda"), torch.ones(2, device="cuda")
+
+    def cond(value):
+        return {"crossattn": torch.full((2, 4, 8), value, device="cuda"), "c_concat": [torch.full((2, 8), value / 2, device="cuda")]}
+
+    try:
+        with torch.inference_mode():
+            for value in (1.0, 2.0, 3.0, 4.0):  # eager, capture, replays
+                assert torch.equal(graphs.run(fn, x, sigma, cond(value)), fn(x, sigma, cond(value)))
+        entry, = graphs._CACHE.values()
+        assert entry["cond"]["crossattn"].dtype == entry["cond"]["c_concat"][0].dtype == torch.float32
+        status = graphs.status()
+        assert (status["warmups"], status["captures"], status["replays"], status["failures"]) == (1, 1, 2, 0)
+    finally:
+        graphs.set_enabled(enabled, clear=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="graph capture requires CUDA")
+@pytest.mark.parametrize("cache", ["unet", "vae"])
+def test_a_failed_first_replay_does_not_stop_later_captures(monkeypatch, cache):
+    """PyTorch refuses to capture into a pool whose graphs are all gone while memory of it is in use (a cuBLAS
+    workspace, for example), and it leaves the thread on the capture stream then."""
+    replay, fails = torch.cuda.CUDAGraph.replay, [True]
+
+    def fail_once(graph):
+        if fails:
+            fails.pop()
+            raise RuntimeError("replay failed")
+        return replay(graph)
+
+    class KeepingModel(TinyModel):
+        lowvram = False
+        kept = ()
+
+        def decode_first_stage(self, x):
+            self.kept = (*self.kept, x + 1)
+            return self.kept[-1] * 2
+
+        def forward(self, x, sigma, cond):
+            return self.decode_first_stage(x)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", fail_once)
+    graphs = openclaw_cuda_graphs if cache == "unet" else openclaw_vae_decode_graphs
+    enabled = graphs.status()["enabled"]
+    monkeypatch.setattr(graphs, "_WARM_KEYS", EveryKeyWarm())
+    model = KeepingModel().cuda()
+    monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
+    monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
+
+    def run(x):
+        if cache == "unet":
+            return graphs.run(model, x, torch.ones(1, device="cuda"), {})
+        return graphs.run(model, x)
+
+    clear = {"clear" if cache == "unet" else "clear_cache": True}
+    graphs.set_enabled(True, **clear)
+    before = graphs.status()
+    try:
+        with torch.no_grad():
+            for size in (8, 16):
+                run(torch.ones(1, 4, size, size, device="cuda"))
+                assert torch.cuda.current_stream() == torch.cuda.default_stream()
+        after = graphs.status()
+        assert (after["failures"] - before["failures"], after["cache_size"]) == (1, 1), after
+    finally:
+        graphs.set_enabled(enabled, **clear)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="VAE graph capture requires CUDA")
 def test_vae_replay_respects_decoder_autocast_and_scale(monkeypatch):
     class AutoCastModel(TinyModel):
@@ -221,6 +307,7 @@ def test_vae_replay_respects_decoder_autocast_and_scale(monkeypatch):
     graphs = openclaw_vae_decode_graphs
     enabled = graphs.status()["enabled"]
     monkeypatch.setattr(graphs, "_CACHE_MAX", 4)
+    monkeypatch.setattr(graphs, "_WARM_KEYS", EveryKeyWarm())
     monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
     monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
     graphs.set_enabled(True, clear_cache=True)

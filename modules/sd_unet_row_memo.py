@@ -225,7 +225,7 @@ class Slot:
         self.rec = rec
         self.rows = rows
         self.replay = replay
-        # The stream the recorded call started on; tensors made on another stream (CUDA-graph warm-up) are never kept.
+        # The stream the recorded call started on; tensors made on another stream are never kept.
         self.stream = torch.cuda.current_stream(rec.x.device) if rec.x.is_cuda else None
         self.claimed = False
 
@@ -268,8 +268,7 @@ def can_record(slot: Slot | None, x: torch.Tensor) -> bool:
     """Whether the producer holding ``slot`` may keep tensors of this call for a replay.
 
     Only eager inference calls of rows the consumer needs, on the stream the recorded call started on and
-    outside CUDA-graph capture: graph warm-up runs on a side stream and capture allocates from the graph's
-    private pool, neither of which may outlive the call.
+    outside CUDA-graph capture, which allocates from the graph's private pool.
     """
     if slot is None or slot.replay or slot.rec.cond_rows == 0 or torch.is_grad_enabled():
         return False

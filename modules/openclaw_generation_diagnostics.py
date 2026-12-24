@@ -9,7 +9,7 @@ from modules import openclaw_cuda_graphs, openclaw_generation_profile
 
 _LAST_GENERATION_DIAGNOSTICS: dict[str, Any] | None = None
 
-_CUDA_GRAPH_COUNTERS = ("captures", "replays", "fallbacks", "bypasses", "failures")
+_CUDA_GRAPH_COUNTERS = ("warmups", "captures", "replays", "fallbacks", "bypasses", "failures")
 _OPENCLAW_PARAM_PREFIXES = (
     "PAG ",
     "SEG ",

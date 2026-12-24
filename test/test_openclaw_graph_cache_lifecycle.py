@@ -1,5 +1,5 @@
-"""UNet and VAE decode CUDA graph caches on a CPU host, with the CUDA calls faked: the first request returns the
-replayed capture, the VAE capture synchronizes once before publication and never on replay, and a manual reset clears
+"""UNet and VAE decode CUDA graph caches on a CPU host, with the CUDA calls faked: the first request runs as it is, the
+second returns the replayed capture, the VAE capture synchronizes once before publication and never on replay, and a manual reset clears
 retained state without touching enablement, cumulative counters or lifecycle epochs."""
 
 from collections import OrderedDict
@@ -46,16 +46,12 @@ class _DeviceValue:
 
 def _fake_cuda(monkeypatch, cuda, events, replay):
     """Fake the CUDA stream/graph API; a graph replay runs replay()."""
-    stream = SimpleNamespace(wait_stream=lambda other: None)
 
     class Graph:
         def replay(self):
             events.append("replay")
             replay()
 
-    monkeypatch.setattr(cuda, "Stream", lambda *args, **kwargs: stream)
-    monkeypatch.setattr(cuda, "current_stream", lambda *args, **kwargs: stream)
-    monkeypatch.setattr(cuda, "stream", lambda _stream: _Context(events, "side stream"))
     monkeypatch.setattr(cuda, "CUDAGraph", Graph)
     monkeypatch.setattr(cuda, "graph", lambda graph, pool=None: _Context(events, "capture"))
     monkeypatch.setattr(cuda, "graph_pool_handle", lambda: ("pool",))
@@ -68,6 +64,7 @@ def vae_graphs(monkeypatch):
     monkeypatch.setattr(graphs, "_ENABLED", False)
     monkeypatch.setattr(graphs, "_CACHE", OrderedDict())
     monkeypatch.setattr(graphs, "_FAILED_KEYS", OrderedDict())
+    monkeypatch.setattr(graphs, "_WARM_KEYS", OrderedDict())
     monkeypatch.setattr(graphs, "_COUNTERS", dict.fromkeys(graphs._COUNTERS, 0))
     monkeypatch.setattr(graphs, "_BYPASS_REASONS", {})
     monkeypatch.setattr(graphs, "_INVALIDATION_REASONS", {})
@@ -75,17 +72,18 @@ def vae_graphs(monkeypatch):
     return graphs
 
 
-def test_vae_graph_first_request_returns_the_replayed_capture_and_synchronizes_only_before_publish(vae_graphs, monkeypatch):
+def test_vae_graph_second_request_returns_the_replayed_capture_and_synchronizes_only_before_publish(vae_graphs, monkeypatch):
     graphs = vae_graphs
     graphs.set_enabled(True)
     events, captured = [], {}
     key = ("vae", "key")
+    warm = _DeviceValue(events, "latent-0")
 
     def execute(model, static_input):
         events.append("execute")
-        if "input" not in captured:  # the side-stream warm-up
-            captured["input"] = static_input
+        if static_input is warm:
             return _DeviceValue(events, "warm-up output")
+        captured["input"] = static_input
         captured["output"] = _DeviceValue(events, "capture-time output")  # not computed until a replay
         return captured["output"]
 
@@ -98,11 +96,14 @@ def test_vae_graph_first_request_returns_the_replayed_capture_and_synchronizes_o
     monkeypatch.setattr(graphs, "_key", lambda model, x: key)
     monkeypatch.setattr(graphs, "_execute", execute)
 
+    assert graphs.run(object(), warm).value == "warm-up output"
+    assert events == ["execute"]  # the request's own decode, on its own stream
+
+    events.clear()
     first = graphs.run(object(), _DeviceValue(events, "latent-1"))
     assert first.value == "decoded:latent-1" and first is not captured["output"]
     assert events == [
         "clone",  # static input
-        "enter side stream", "execute", "exit side stream",
         "enter capture", "execute", "exit capture",
         ("synchronize", False),  # one barrier, before the entry is published
         "replay", "clone",
@@ -113,7 +114,7 @@ def test_vae_graph_first_request_returns_the_replayed_capture_and_synchronizes_o
     assert hit.value == "decoded:latent-2"
     assert events == ["copy", "replay", "clone"]  # no device barrier on a replay
     status = graphs.status()
-    assert (status["captures"], status["replays"], status["cache_size"]) == (1, 1, 1)
+    assert (status["warmups"], status["captures"], status["replays"], status["cache_size"]) == (1, 1, 1, 1)
 
 
 def test_vae_graph_first_replay_failure_retires_the_entry(vae_graphs, monkeypatch):
@@ -132,6 +133,7 @@ def test_vae_graph_first_replay_failure_retires_the_entry(vae_graphs, monkeypatc
 
     model = object()
     latent = _DeviceValue(events, "latent")
+    assert graphs.run(model, latent) is latent  # the warm-up
     assert graphs.run(model, latent) is None
     assert graphs.run(model, latent) is None
     assert events.count("replay") == 1
@@ -168,18 +170,19 @@ def without_autograd():
         yield
 
 
-def test_unet_graph_first_request_returns_the_replayed_capture(monkeypatch, without_autograd):
+def test_unet_graph_second_call_returns_the_replayed_capture(monkeypatch, without_autograd):
     from modules import openclaw_cuda_graphs as graphs
 
     torch = graphs.torch
     real_is_tensor = torch.is_tensor
     events, captured = [], {}
+    warm = _DeviceValue(events, "latent-0")
 
     def fn(x, sigma, cond=None):
         events.append("forward")
-        if "x" not in captured:  # the side-stream warm-up
-            captured["x"] = x
+        if x is warm:
             return _DeviceValue(events, "warm-up output")
+        captured["x"] = x
         captured["out"] = _DeviceValue(events, "capture-time output")  # not computed until a replay
         return captured["out"]
 
@@ -197,9 +200,11 @@ def test_unet_graph_first_request_returns_the_replayed_capture(monkeypatch, with
     enabled = graphs._ENABLED
     graphs.set_enabled(True, clear=True)
     try:
+        assert graphs.run(fn, warm, _DeviceValue(events, "sigma"), {}).value == "warm-up output"
+        assert events == ["forward"]
         first = graphs.run(fn, _DeviceValue(events, "latent-1"), _DeviceValue(events, "sigma"), {})
         assert first.value == "denoised:latent-1" and first is not captured["out"]
-        assert events.count("forward") == 2  # one warm-up, one capture: no eager run is returned
+        assert events.count("forward") == 2  # no call is computed twice
         assert events[-2:] == ["replay", "clone"]
         status = graphs.status()
         assert (status["captures"], status["replays"], status["bypasses"], status["fallbacks"]) == (1, 0, 0, 0)
@@ -237,8 +242,8 @@ def test_unet_graph_first_replay_failure_retires_the_entry(monkeypatch, without_
     graphs.set_enabled(True, clear=True)
     try:
         latent, sigma = _DeviceValue(events, "latent"), _DeviceValue(events, "sigma")
-        assert graphs.run(fn, latent, sigma, {}) is latent
-        assert graphs.run(fn, latent, sigma, {}) is latent
+        for _ in range(3):  # the warm-up, the failing capture, the failed key
+            assert graphs.run(fn, latent, sigma, {}) is latent
         assert events.count("replay") == 1
         assert (graphs.status()["cache_size"], graphs.status()["failures"]) == (0, 1)
     finally:

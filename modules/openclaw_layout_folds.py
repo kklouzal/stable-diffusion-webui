@@ -149,7 +149,7 @@ def _tiled_silu(x: torch.Tensor) -> torch.Tensor | None:
 
     kernels, extern_libs = config
     out = torch.empty_like(x, memory_format=_CL)
-    # Both graph paths warm this dispatch on a side stream before recording the same input layout.
+    # Both graph caches run a key once before they capture it, so this dispatch is compiled by then.
     kernels.nchw_to_channels_last_silu[grid](
         x, out, c, pixels, BLOCK_C=_SILU_BLOCK_C, BLOCK_HW=_SILU_BLOCK_HW, num_warps=8,
         extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,

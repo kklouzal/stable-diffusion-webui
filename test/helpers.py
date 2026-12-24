@@ -17,6 +17,7 @@ import contextlib
 import importlib.util
 import sys
 import types
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -220,3 +221,10 @@ def patch_lora_parser(monkeypatch, networks, parse):
         return net
 
     monkeypatch.setattr(networks, "load_network", load)
+
+
+class EveryKeyWarm(OrderedDict):
+    """Stands in for a CUDA graph cache's warm keys in tests of what follows a key's first call: capture at once."""
+
+    def __contains__(self, key):
+        return True

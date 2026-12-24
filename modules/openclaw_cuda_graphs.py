@@ -23,6 +23,9 @@ _LOCK = threading.RLock()
 _RUNTIME_LOCK = threading.RLock()
 _STATS: dict[str, Any] = {}  # filled by _reset_stats() below
 _FAILED_KEYS: set[tuple[Any, ...]] = set()
+# Keys that ran once without a graph, oldest first; see run().
+_WARM_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
+_WARM_KEYS_MAX = 64
 _LIFECYCLE_STATE: dict[str, Any] = {}
 _MISSING = object()
 # One memory pool shared by every denoiser graph capture (allocated lazily, dropped with the cache).
@@ -41,6 +44,7 @@ _MAX_CACHE_SIZE = openclaw_env.env_int("OPENCLAW_CUDA_GRAPH_CACHE_MAX", 8, minim
 
 def _reset_stats() -> None:
     _STATS.update({
+        "warmups": 0,
         "captures": 0,
         "replays": 0,
         "fallbacks": 0,
@@ -109,10 +113,17 @@ def _clear_cache_locked() -> bool:
     had_state = bool(_CACHE or _FAILED_KEYS)
     _CACHE.clear()
     _FAILED_KEYS.clear()
+    _WARM_KEYS.clear()
     _SCHEDULE_TOKENS.clear()
     # Every graph that captured into the shared pool is gone; the next capture starts a fresh pool.
     _GRAPH_POOL = None
     return had_state
+
+
+def remember_warm_key(warm_keys: OrderedDict[tuple[Any, ...], None], key: tuple[Any, ...]) -> None:
+    warm_keys[key] = None
+    if len(warm_keys) > _WARM_KEYS_MAX:
+        warm_keys.popitem(last=False)
 
 
 def _record_invalidation_locked(reason: str, details: Any | None) -> None:
@@ -211,6 +222,15 @@ def _clone_static(value: Any, *, preserve_input_layout: bool = False) -> Any:
         return [_clone_static(item, preserve_input_layout=preserve_input_layout) for item in value]
     if isinstance(value, tuple):
         return tuple(_clone_static(item, preserve_input_layout=preserve_input_layout) for item in value)
+    return value
+
+
+def _own_containers(value: Any) -> Any:
+    """The same tensors in new dicts and lists, for a callee that replaces the entries of what it receives."""
+    if isinstance(value, dict):
+        return {key: _own_containers(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_own_containers(item) for item in value)
     return value
 
 
@@ -577,6 +597,7 @@ def _record_fallback_locked(key: tuple[Any, ...]) -> None:
 
 
 def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: Any | None = None):
+    global _GRAPH_POOL
     if not _ENABLED:
         return fn(x, sigma, cond=cond)
     bypass_reason = _graph_denoiser_bypass_reason(denoiser, fn)
@@ -625,20 +646,24 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
             return entry["out"].clone()
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
+        if key not in _WARM_KEYS:
+            # A capture must not record lazy CUDA state (library handles, kernel loading, allocator growth). The key's
+            # first call, run as it is, is the warm-up: a key used once costs nothing, and no call is computed twice.
+            out = fn(x, sigma, cond=cond)
+            with _LOCK:
+                remember_warm_key(_WARM_KEYS, key)
+                _STATS["warmups"] += 1
+                _STATS["last_key"] = repr(key)
+            return out
         try:
             static_x = _clone_static(x, preserve_input_layout=True)
             static_sigma = _clone_static(sigma, preserve_input_layout=True)
             static_cond = _clone_static(cond, preserve_input_layout=True)
-            # The one warm-up a capture needs: run on a side stream so lazy CUDA state (library handles and
-            # workspaces, kernel loading, allocator growth) is initialized outside the capture.
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                fn(static_x, static_sigma, cond=static_cond)
-            torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=_graph_pool()):
-                static_out = fn(static_x, static_sigma, cond=static_cond)
+                # sd_hijack_unet.apply_model puts the UNet-dtype casts into the dict it gets. The graph reads the
+                # tensors before the cast, so the entry has to keep them.
+                static_out = fn(static_x, static_sigma, cond=_own_containers(static_cond))
             entry = {
                 "graph": graph,
                 # The replay reads the wrapper's schedule tensors at their captured addresses; keep the wrapper
@@ -659,10 +684,7 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
                 publish_graph_cache_size()
                 _STATS["last_error"] = None
                 _STATS["last_key"] = repr(key)
-            # The capture execution can include one-time backend/autotune
-            # transitions. Replay once with the same static inputs and return that
-            # output so the first request has the same graph-replay semantics as
-            # every cache hit.
+            # Capturing records the kernels without running them.
             graph.replay()
             return _clone_static(static_out)
         except _UnsupportedInputLayout:
@@ -673,6 +695,8 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
             with _LOCK:
                 if _CACHE.pop(key, None) is not None:
                     publish_graph_cache_size()
+                if not _CACHE:
+                    _GRAPH_POOL = None  # no graph holds the pool any more, and PyTorch refuses to capture into it again
                 _STATS["failures"] += 1
                 _FAILED_KEYS.add(key)
                 openclaw_cache_epochs.observe("E11", "reject", reason="capture_failed", semantic_key=key)

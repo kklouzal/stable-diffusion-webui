@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from modules import openclaw_cache_epochs, openclaw_env
-from modules.openclaw_cuda_graphs import instance_overrides, on_default_stream, publish_graph_cache_size
+from modules.openclaw_cuda_graphs import instance_overrides, on_default_stream, publish_graph_cache_size, remember_warm_key
 from modules.sd_unet_row_memo import tensor_version
 
 # Read once at import (T2): an invalid value fails startup instead of being logged and ignored.
@@ -34,7 +34,8 @@ _LOCK = threading.RLock()
 _EXECUTION_LOCK = threading.RLock()
 _CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _FAILED_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
-_COUNTERS = {"captures": 0, "replays": 0, "bypasses": 0, "failures": 0, "invalidations": 0, "evictions": 0}
+_WARM_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # keys decoded once without a graph; see run()
+_COUNTERS = {"warmups": 0, "captures": 0, "replays": 0, "bypasses": 0, "failures": 0, "invalidations": 0, "evictions": 0}
 _BYPASS_REASONS: dict[str, int] = {}
 _INVALIDATION_REASONS: dict[str, int] = {}
 _LAST_ERROR: str | None = None
@@ -58,6 +59,7 @@ def _clear_cache_locked() -> bool:
     had_state = bool(_CACHE or _FAILED_KEYS)
     _CACHE.clear()
     _FAILED_KEYS.clear()
+    _WARM_KEYS.clear()
     _GRAPH_POOL = None
     return had_state
 
@@ -319,7 +321,7 @@ def _evict_locked() -> None:
 
 
 def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
-    global _LAST_ERROR, _LAST_KEY
+    global _GRAPH_POOL, _LAST_ERROR, _LAST_KEY
     with _EXECUTION_LOCK:
         reason = _bypass_reason(model, x, approximation)
         if reason is not None:
@@ -361,6 +363,13 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
         try:
+            if key not in _WARM_KEYS:
+                # As in the UNet graphs: the key's first decode is the warm-up its capture needs.
+                output = _execute(model, x)
+                with _LOCK:
+                    remember_warm_key(_WARM_KEYS, key)
+                    _COUNTERS["warmups"] += 1
+                return output
             static_input = x.detach().clone()
             if static_input.stride() != x.stride():
                 # clone() preserves dense layouts such as NCHW and channels-last. Let eager decode handle layouts
@@ -368,11 +377,6 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
                 with _LOCK:
                     _observe_bypass("unsupported_input_layout")
                 return None
-            stream = torch.cuda.Stream(device=x.device)
-            stream.wait_stream(torch.cuda.current_stream(x.device))
-            with torch.cuda.stream(stream):
-                _execute(model, static_input)
-            torch.cuda.current_stream(x.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=_graph_pool()):
                 static_output = _execute(model, static_input)
@@ -394,9 +398,7 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
                 _LAST_ERROR = None
                 openclaw_cache_epochs.observe("E11", "publish", reason="published", semantic_key=key)
                 publish_graph_cache_size()
-            # The capture execution can include one-time backend/autotune
-            # transitions. Replay once with the same static input and return that
-            # output so misses and hits have identical graph-replay semantics.
+            # Capturing records the kernels without running them.
             graph.replay()
             # Replay and clone are enqueued on the caller's current stream; the
             # returned tensor carries the normal CUDA stream dependency without
@@ -407,6 +409,8 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
                 # First replay or its output clone can fail after capture installed the entry. Retire it before
                 # latching the failure so nothing can replay it on a subsequent call.
                 _CACHE.pop(key, None)
+                if not _CACHE:
+                    _GRAPH_POOL = None  # as in the UNet graphs: an empty pool cannot be captured into again
                 _remember_failed_key_locked(key)
                 _COUNTERS["failures"] += 1
                 _LAST_ERROR = "".join(traceback.format_exception_only(type(exc), exc)).strip()
