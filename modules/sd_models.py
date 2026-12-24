@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import enum
+import typing
 
 import torch
 import re
@@ -30,14 +31,36 @@ checkpoints_loaded = collections.OrderedDict()
 
 
 class _CheckpointStateDict(dict):
-    """Checkpoint tensors with the file revision they came from."""
+    """Checkpoint tensors with the file revision they came from. mapped: they are pages of the file, not copies of it."""
 
-    def __init__(self, tensors, source_file_key):
+    def __init__(self, tensors, source_file_key, mapped=False):
         super().__init__(tensors)
         self.source_file_key = source_file_key
+        self.mapped = mapped
 
     def copy(self):
-        return _CheckpointStateDict(self, self.source_file_key)
+        return _CheckpointStateDict(self, self.source_file_key, self.mapped)
+
+
+class CheckpointWeights(typing.NamedTuple):
+    """The mapped checkpoint tensors of one UNet layer, by parameter name."""
+    filename: str
+    file_key: tuple
+    tensors: dict
+
+
+def remember_unet_checkpoint_weights(model, state_dict, filename):
+    """Leave each UNet layer the checkpoint tensors it is about to be loaded from: the Lora extension merges into them
+    instead of into weights that were already rounded to devices.dtype. A mapping costs address space, not memory, so
+    only a checkpoint that is mapped is remembered. None as state_dict forgets the previous checkpoint's."""
+    prefix = "model.diffusion_model."
+    for name, module in model.model.diffusion_model.named_modules():
+        module.__dict__.pop("checkpoint_weights", None)
+        if state_dict is None:
+            continue
+        tensors = {field: state_dict[key] for field in ("weight", "bias") if (key := f"{prefix}{name}.{field}") in state_dict}
+        if tensors:
+            module.checkpoint_weights = CheckpointWeights(filename, state_dict.source_file_key, tensors)
 
 
 def _state_dict_cache_key(checkpoint_info, file_key):
@@ -339,11 +362,28 @@ def read_state_dict(checkpoint_file, print_global_state=False, map_location=None
     return sd
 
 
+def read_ahead(filename):
+    """Fetch a checkpoint into the page cache while the load consumes its mapping. The page faults of a cold mapping read
+    128 KB at a time and wait for each. Advisory: pages that are cached already cost nothing."""
+    block = 128 * 1024  # the kernel's default read-ahead window; it cuts longer requests down to it
+
+    def request_blocks():
+        with open(filename, "rb") as file:
+            for offset in range(0, os.path.getsize(filename), block):
+                os.posix_fadvise(file.fileno(), offset, block, os.POSIX_FADV_WILLNEED)
+
+    threading.Thread(target=request_blocks, name="checkpoint-read-ahead", daemon=True).start()
+
+
 def _read_checkpoint_state_dict(filename, file_key):
+    mapped = filename.lower().endswith(".safetensors") and not shared.opts.disable_mmap_load_safetensors
+    if mapped and hasattr(os, "posix_fadvise"):
+        read_ahead(filename)
     state_dict = read_state_dict(filename)
     if cache.file_cache_key(filename) != file_key:
         raise RuntimeError(f"Checkpoint source changed while reading weights: {filename}")
-    return _CheckpointStateDict(state_dict, file_key if file_key[1] is not None else None)
+    mapped = mapped and all(tensor.device.type == "cpu" for tensor in state_dict.values())
+    return _CheckpointStateDict(state_dict, file_key if file_key[1] is not None else None, mapped)
 
 
 def get_checkpoint_state_dict(checkpoint_info: CheckpointInfo, timer):
@@ -729,6 +769,9 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
         # Before the load: copy_ into the lower-precision parameters a model loaded under another policy kept (or
         # model.half() above) would round the checkpoint's weights.
         getattr(model, name).float()
+    # A model that held fp8 weights is loaded in fp16 (above), so its weights are not one rounding of the checkpoint's.
+    mapped = getattr(state_dict, "mapped", False) and source_file_key is not None and not devices.fp8
+    remember_unet_checkpoint_weights(model, state_dict if mapped else None, checkpoint_info.filename)
     model.load_state_dict(state_dict, strict=False)
     timer.record("apply weights to model")
 
@@ -1260,6 +1303,7 @@ def send_model_to_trash(m):
         for module in m.modules():
             module.__dict__.pop("network_weights_backup", None)
             module.__dict__.pop("network_bias_backup", None)
+            module.__dict__.pop("checkpoint_weights", None)
         if model_has_torchao_quantization(m):
             # TorchAO tensor subclasses are not safe on the generic Module.to(meta)
             # trash path. The caller is discarding the tree, so just drop references

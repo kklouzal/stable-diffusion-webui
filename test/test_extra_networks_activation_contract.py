@@ -223,7 +223,7 @@ def test_interleaved_lora_aliases_keep_the_lexical_ia3_weight_and_duplicates(reg
     # IA3 acts on W after the first additive adapter. All operations here
     # are exactly representable, so reordering cannot hide behind rounding.
     with torch.no_grad():
-        merged, bias = networks.network_merge_loaded_deltas(layer, key)
+        merged, bias = networks.network_merge_loaded_deltas(layer, key, {})
     assert torch.equal(merged, torch.tensor([[(2 + 1) * 1.5 + 2 + 1]]))
     assert bias is None
 

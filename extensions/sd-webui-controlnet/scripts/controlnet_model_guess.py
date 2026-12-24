@@ -118,14 +118,16 @@ def difference_base_weight(modules, key, weight):
     if not getattr(module, "network_current_names", ()):
         return weight
 
+    # A backup can hold the checkpoint's own precision: round it as the layer's unmerged weight is.
     if field in ("bias", "in_proj_bias"):
-        return getattr(module, "network_bias_backup", None)
+        original = getattr(module, "network_bias_backup", None)
+        return None if original is None else original.to(weight.dtype)
     original = getattr(module, "network_weights_backup", None)
     if isinstance(original, tuple):
         original = original[0]
     if original is None:
         raise RuntimeError(f"Cannot apply ControlNet difference to {key}: merged base weight is unavailable")
-    return original
+    return original.to(weight.dtype)
 
 
 def build_model_by_guess(state_dict, unet, model_path: str) -> ControlModel:

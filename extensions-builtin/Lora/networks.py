@@ -30,7 +30,7 @@ import sgm.modules.encoders.modules
 
 
 LORA_SOURCE_SCHEMA_REVISION = "lora-source-v4"
-LORA_APPLIED_IMPLEMENTATION_REVISION = "lora-applied-v4"
+LORA_APPLIED_IMPLEMENTATION_REVISION = "lora-applied-v5"
 # Diagnostic output can serialize this marker. Real applied states contain tuples of adapter signatures.
 _PARTIAL_WEIGHT_UPDATE = ("incomplete LoRA weight update",)
 _network_application_lock = threading.RLock()
@@ -997,9 +997,30 @@ def allowed_layer_without_weight(layer):
     return False
 
 
-def store_weights_backup(weight):
+def checkpoint_weight(self, field):
+    """The checkpoint's own tensor of parameter `field` when loading rounded it to a smaller float type, else None.
+
+    A merge into the rounded weight rounds twice, which adds as much error again as storing the result does.
+    """
+    source = getattr(self, "checkpoint_weights", None)
+    tensor = source.tensors.get(field) if source is not None else None
+    parameter = getattr(self, field, None)
+    if (
+        tensor is None or parameter is None or parameter.dtype not in (torch.bfloat16, torch.float16) or not tensor.is_floating_point()
+        or torch.finfo(tensor.dtype).eps >= torch.finfo(parameter.dtype).eps or tensor.shape != parameter.shape
+    ):
+        return None
+    if cache.file_cache_key(source.filename) != source.file_key:
+        raise RuntimeError(f"Checkpoint source changed before merging LoRA weights: {source.filename}")
+    return tensor
+
+
+def store_weights_backup(weight, source=None):
+    """CPU copy of a layer's base: of `source`, its more precise checkpoint tensor, when there is one."""
     if weight is None:
         return None
+    if source is not None:
+        return source.to(devices.cpu, copy=True)
 
     window = openclaw_lora_factor_transfers.current_window()
     if (window is not None and type(weight) is torch.nn.Parameter
@@ -1011,20 +1032,26 @@ def store_weights_backup(weight):
 
 
 def restore_weights_backup(obj, field, weight):
+    """Write the backup into parameter `field`. Returns it on the parameter's device if it is the more precise one."""
     if weight is None:
         setattr(obj, field, None)
-        return
+        return None
 
+    parameter = getattr(obj, field)
+    precise = weight.to(parameter.device) if weight.dtype != parameter.dtype else None
     with torch.no_grad():
-        getattr(obj, field).copy_(weight)
+        parameter.copy_(weight if precise is None else precise)
+    return precise
 
 
 def network_restore_weights_from_backup(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn.GroupNorm, torch.nn.LayerNorm, torch.nn.MultiheadAttention]):
+    """Restore the layer's base weight and bias. Returns those with more precision than their parameters, by field."""
     weights_backup = getattr(self, "network_weights_backup", None)
     bias_backup = getattr(self, "network_bias_backup", None)
+    precise = {}
 
     if weights_backup is None and bias_backup is None:
-        return
+        return precise
 
     if weights_backup is not None:
         if isinstance(self, torch.nn.MultiheadAttention):
@@ -1033,10 +1060,11 @@ def network_restore_weights_from_backup(self: Union[torch.nn.Conv2d, torch.nn.Li
             in_proj_backup = weights_backup[0] if isinstance(weights_backup, tuple) else weights_backup
             restore_weights_backup(self, 'in_proj_weight', in_proj_backup)
         else:
-            restore_weights_backup(self, 'weight', weights_backup)
+            precise['weight'] = restore_weights_backup(self, 'weight', weights_backup)
 
     bias_field = 'in_proj_bias' if isinstance(self, torch.nn.MultiheadAttention) else 'bias'
-    restore_weights_backup(self, bias_field, bias_backup)
+    precise[bias_field] = restore_weights_backup(self, bias_field, bias_backup)
+    return precise
 
 
 def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn.GroupNorm, torch.nn.LayerNorm, torch.nn.MultiheadAttention]):
@@ -1083,9 +1111,9 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         if isinstance(self, torch.nn.MultiheadAttention):
             weights_backup = store_weights_backup(self.in_proj_weight)
         else:
-            weights_backup = store_weights_backup(self.weight)
+            weights_backup = store_weights_backup(self.weight, checkpoint_weight(self, 'weight'))
 
-        bias_backup = store_weights_backup(getattr(self, bias_field, None))
+        bias_backup = store_weights_backup(getattr(self, bias_field, None), checkpoint_weight(self, bias_field))
 
         # Unlike weight which always has value, some modules don't have bias.
         # Only report if bias is not None and current bias are not unchanged.
@@ -1105,7 +1133,7 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         try:
             # Restoration can fail between fields. Rollback must retry even if it wants the previous signature.
             self.network_current_names = _PARTIAL_WEIGHT_UPDATE
-            network_restore_weights_from_backup(self)
+            precise = network_restore_weights_from_backup(self)
             # The delta calculation is pure. A failure there leaves the layer at its restored base.
             self.network_current_names = ()
 
@@ -1115,7 +1143,7 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
             # Forwards, and with them these lazy merges, run under bf16 autocast, which would round the float32
             # matmul/einsum results of calc_updown to bf16.
             with torch.no_grad(), torch.autocast(target.device.type, enabled=False), devices.ieee_matmul_precision():
-                merged_weight, merged_bias = network_merge_loaded_deltas(self, network_layer_name)
+                merged_weight, merged_bias = network_merge_loaded_deltas(self, network_layer_name, precise)
                 if merged_weight is not None:
                     # Bias is only produced with a weight. Mark both writes as incomplete until they succeed.
                     self.network_current_names = _PARTIAL_WEIGHT_UPDATE
@@ -1133,11 +1161,11 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
         self.network_current_names = wanted_names
 
 
-def network_merge_loaded_deltas(self, network_layer_name):
+def network_merge_loaded_deltas(self, network_layer_name, precise):
     """Return float32 (weight, bias) of layer self with every loaded network applied; None for an unchanged one.
 
-    Each network's delta is added to a float32 copy of the restored base (the fp16 master when fp8 storage keeps
-    one) and the caller rounds the sum to the stored dtype once, as reference merges do (diffusers fuse_lora,
+    Each network's delta is added to a float32 copy of the base (the checkpoint's own weight in `precise` when the
+    parameter is a rounded one, the fp16 master when fp8 storage keeps one) and the caller rounds the sum to the stored dtype once, as reference merges do (diffusers fuse_lora,
     kohya-ss merge_lora, ComfyUI). Adding each delta into the bf16/fp8 weight in turn rounded W + delta once per
     network, which swamps the small deltas of stacked LoRAs. A network that cannot be applied to this layer raises
     (network_layer_delta): generating with some of a requested network's layers silently left out is never an
@@ -1170,7 +1198,7 @@ def network_merge_loaded_deltas(self, network_layer_name):
                 and self.weight.numel() >= network_lora._POINTWISE_MIN_ELEMENTS and getattr(self, "fp16_weight", None) is None
             )
             owned_weight = pointwise_layer
-            weight = network_merge_base(self, weight_field)
+            weight = network_merge_base(self, weight_field, precise)
         if weight is None:
             raise RuntimeError(f"LoRA {net.name}: layer {network_layer_name} has no weight for this adapter")
         if owned_weight and type(module) is network_lora.NetworkModuleLora:
@@ -1193,7 +1221,7 @@ def network_merge_loaded_deltas(self, network_layer_name):
         )
         merged_weight = weight + delta
         if bias_delta is not None:
-            bias = merged_bias if merged_bias is not None else network_merge_base(self, bias_field)
+            bias = merged_bias if merged_bias is not None else network_merge_base(self, bias_field, precise)
             merged_bias = network_merge_bias(net, network_layer_name, bias, bias_delta, weight.shape[0])
 
     return merged_weight, merged_bias
@@ -1256,13 +1284,16 @@ def network_merge_bias(net, layer_name, base, delta, size):
     return delta.float() if base is None else base + delta
 
 
-def network_merge_base(self, field):
-    """Float32 copy of the restored base weight/bias `field` of layer self, on its device; None when absent.
+def network_merge_base(self, field, precise):
+    """Float32 copy of the base weight/bias `field` of layer self, on its device; None when absent.
 
+    `precise` holds the bases that the parameters only store rounded (network_restore_weights_from_backup).
     fp8 storage with "Cache FP16 weight for LoRA" keeps an fp16 master (fp16_weight/fp16_bias) that is more
     precise than the fp8 parameter, so merges start from it.
     """
-    base = getattr(self, f'fp16_{field}', None)
+    base = precise.get(field)
+    if base is None:
+        base = getattr(self, f'fp16_{field}', None)
     if base is None:
         base = getattr(self, field)
     if base is None:

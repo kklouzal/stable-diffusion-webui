@@ -19,6 +19,7 @@ from scripts.enums import (
 from scripts.ipadapter.ipadapter_model import ImageEmbed
 from modules import devices, lowvram, openclaw_cache_epochs, openclaw_cuda_graphs, openclaw_layout_folds, rng, shared, scripts, sd_unet_row_memo
 from modules.sd_hijack_unet import th
+from modules.sd_sampler_step import sampler_step
 from modules.sd_samplers_common import encode_first_stage_mean
 
 from ldm.modules.diffusionmodules.openaimodel import UNetModel
@@ -535,11 +536,12 @@ class UnetHook(nn.Module):
         if not self.control_params:
             return
 
+        # x.sampling_step is the last completed step: it kept every start and end one step late.
+        current_sampling_percent = sampler_step(x.denoiser) / x.denoiser.steps
         for param in self.control_params:
-            current_sampling_percent = (x.sampling_step / x.total_sampling_steps)
             param.guidance_stopped = current_sampling_percent < param.start_guidance_percent or current_sampling_percent > param.stop_guidance_percent
-            if self.model is not None:
-                self.model.current_sampling_percent = current_sampling_percent
+        if self.model is not None:
+            self.model.current_sampling_percent = current_sampling_percent
 
     def hook(self, model, sd_ldm, control_params: List[ControlParams], process):
         if self._restore_process_sample is not None and (self.model is not model or self.process is not process):

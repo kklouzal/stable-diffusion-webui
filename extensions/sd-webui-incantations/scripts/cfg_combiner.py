@@ -239,6 +239,9 @@ def combine_denoised_pass_conds_list(x_out, conds_list, uncond, cond_scale, *, o
         # In that case keep the previous SANF behavior and record in the infotext
         # that the replaced combiner did not apply.
         use_saliency_map = pag_params.pag_sanf
+        # Without a negative pass there is no CFG term to weigh PAG against. The empty map still won wherever PAG's
+        # share was at most the uniform one, and left those values without any guidance.
+        uncond_skipped = use_saliency_map and cfg_dict['denoiser'].uncond_skipped
         if use_saliency_map:
                 if not is_stock_combiner(original_func):
                         generation_params[SANF_NOTE_KEY] = SANF_NOTE_OVERRIDES_DT
@@ -258,7 +261,8 @@ def combine_denoised_pass_conds_list(x_out, conds_list, uncond, cond_scale, *, o
                         # Saliency Adaptive Noise Fusion arXiv.2311.10329v5
                         with timing.timed(timings, "combine_sanf_blend"):
                                 model_delta = x_out[cond_index] - denoised_uncond[i]
-                                sal_cfg = _sanf_guidance_blend(model_delta * (weight * cond_scale), pag_x)
+                                cfg_x = model_delta * (weight * cond_scale)
+                                sal_cfg = cfg_x + pag_x if uncond_skipped else _sanf_guidance_blend(cfg_x, pag_x)
                                 denoised[i] += sal_cfg
 
         return denoised

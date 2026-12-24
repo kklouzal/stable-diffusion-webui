@@ -63,6 +63,8 @@ class CFGDenoiser(torch.nn.Module):
         """expected number of calls to denoiser calculated from self.steps and specifics of the selected sampler"""
 
         self.step = 0
+        self.uncond_skipped = False
+        """whether the current call ran without the negative prompt (NGMS, Skip Early CFG); combine_denoised then gets the cond output in its place"""
         self.image_cfg_scale = None
         self.padded_cond_uncond = False
         self.padded_cond_uncond_v0 = False
@@ -336,6 +338,8 @@ class CFGDenoiser(torch.nn.Module):
             x_in = x_in[:-batch_size]
             sigma_in = sigma_in[:-batch_size]
             image_cond_in = image_cond_in[:-batch_size]
+
+        self.uncond_skipped = skip_uncond
 
         self.padded_cond_uncond = False
         self.padded_cond_uncond_v0 = False
