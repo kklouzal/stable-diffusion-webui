@@ -936,10 +936,11 @@ def repair_config(sd_config, state_dict=None):
         if getattr(sd_config.model.params.first_stage_config.params.ddconfig, "attn_type", None) == "vanilla-xformers":
             sd_config.model.params.first_stage_config.params.ddconfig.attn_type = "vanilla"
 
-    # For UnCLIP-L, override the hardcoded karlo directory
+    # For UnCLIP-L, override the hardcoded karlo directory: a copy in models/karlo, else the one shipped in configs/karlo
     if hasattr(sd_config.model.params, "noise_aug_config") and hasattr(sd_config.model.params.noise_aug_config.params, "clip_stats_path"):
-        karlo_path = os.path.join(paths.models_path, 'karlo')
-        sd_config.model.params.noise_aug_config.params.clip_stats_path = sd_config.model.params.noise_aug_config.params.clip_stats_path.replace("checkpoints/karlo_models", karlo_path)
+        params = sd_config.model.params.noise_aug_config.params
+        candidates = [params.clip_stats_path.replace("checkpoints/karlo_models", os.path.join(root, "karlo")) for root in (paths.models_path, shared.sd_configs_path)]
+        params.clip_stats_path = next((path for path in candidates if os.path.isfile(path)), candidates[0])
 
     # Do not use checkpoint for inference.
     # This helps prevent extra performance overhead on checking parameters.

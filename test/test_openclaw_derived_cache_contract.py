@@ -64,8 +64,10 @@ def test_file_cache_single_publication_under_concurrency(tmp_path):
         barrier.wait()
         results.append(cache.cached_data_for_file("s", "t", source, parse, schema_revision="v1"))
     threads = [threading.Thread(target=worker) for _ in range(8)]
-    for thread in threads: thread.start()
-    for thread in threads: thread.join()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
     assert results == ["data"] * 8
     assert calls == 1
 
@@ -78,8 +80,11 @@ def test_git_revision_tracks_head_ref_content(tmp_path):
         "modules.gitpython_hack": module("modules.gitpython_hack", Repo=object),
         "modules.paths_internal": module("modules.paths_internal", extensions_dir=str(tmp_path / "exts"), extensions_builtin_dir=str(tmp_path / "builtin")),
     })
-    repo = tmp_path / "repo"; gitdir = repo / ".git"; (gitdir / "refs/heads").mkdir(parents=True)
-    (gitdir / "HEAD").write_text("ref: refs/heads/main\n"); (gitdir / "refs/heads/main").write_text("a" * 40 + "\n")
+    repo = tmp_path / "repo"
+    gitdir = repo / ".git"
+    (gitdir / "refs/heads").mkdir(parents=True)
+    (gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+    (gitdir / "refs/heads/main").write_text("a" * 40 + "\n")
     first = extension.git_repository_revision(repo)
     (gitdir / "refs/heads/main").write_text("b" * 40 + "\n")
     assert extension.git_repository_revision(repo) != first

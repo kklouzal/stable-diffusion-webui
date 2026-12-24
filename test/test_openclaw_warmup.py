@@ -40,7 +40,7 @@ def _snapshot(generation_type="img2img", **parameters):
 
 
 def _opts(labels=("save_init_img", "control_net_detectmap_autosaving"), data=None):
-    return SimpleNamespace(data_labels={key: None for key in labels}, data=dict(data or {}))
+    return SimpleNamespace(data_labels=dict.fromkeys(labels), data=dict(data or {}))
 
 
 def test_mode_is_off_unless_generation_last_and_rejects_other_values():

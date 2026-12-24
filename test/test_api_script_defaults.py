@@ -48,3 +48,5 @@ def test_set_script_arg_extends_sparse_api_vectors():
     script_args = [0]
 
     helper(script_args, 3, "value")
+
+    assert script_args == [0, None, None, "value"]

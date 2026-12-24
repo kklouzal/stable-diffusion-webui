@@ -83,7 +83,7 @@ COPY docker/snapshot-base-packages.py /opt/build/snapshot-base-packages.py
 RUN python -c 'from importlib.metadata import version; print("NGC MSLK:", version("mslk"))' \
     && python /opt/build/snapshot-base-packages.py --released /opt/build/base-released-packages.txt --pristine /opt/build/ngc-pristine-packages.txt --out-dir /opt/build
 
-FROM torch-base AS source
+FROM torch-base AS repositories
 
 ARG STABLE_DIFFUSION_REPO
 ARG STABLE_DIFFUSION_COMMIT
@@ -97,22 +97,27 @@ ARG BLIP_COMMIT
 COPY patches /opt/build/patches
 COPY docker/apply-local-patches.py /opt/build/apply-local-patches.py
 
-# The build context is an allowlist (.dockerignore), so the app tree holds tracked runtime sources only.
-# docker/ and patches/ are build inputs that the steps here copy explicitly; drop them from the app tree.
-COPY . /opt/build/stable-diffusion-webui
+# The companion repositories at their pinned commits, patched, without what the app never reads: git data and README
+# media (297 of 305 MB). A stage of its own, so an app source change neither clones them again nor needs GitHub.
+RUN mkdir -p repositories \
+    && cd repositories \
+    && git clone --filter=blob:none "${STABLE_DIFFUSION_REPO}" stable-diffusion-stability-ai \
+    && git -c advice.detachedHead=false -C stable-diffusion-stability-ai checkout --quiet "${STABLE_DIFFUSION_COMMIT}" \
+    && git clone --filter=blob:none "${GENERATIVE_MODELS_REPO}" generative-models \
+    && git -c advice.detachedHead=false -C generative-models checkout --quiet "${GENERATIVE_MODELS_COMMIT}" \
+    && git clone --filter=blob:none "${K_DIFFUSION_REPO}" k-diffusion \
+    && git -c advice.detachedHead=false -C k-diffusion checkout --quiet "${K_DIFFUSION_COMMIT}" \
+    && git clone --filter=blob:none "${BLIP_REPO}" BLIP \
+    && git -c advice.detachedHead=false -C BLIP checkout --quiet "${BLIP_COMMIT}" \
+    && python /opt/build/apply-local-patches.py \
+    && rm -r */.git stable-diffusion-stability-ai/assets generative-models/assets BLIP/BLIP.gif BLIP/demo.ipynb
 
-RUN cd stable-diffusion-webui \
-    && rm -rf docker patches \
-    && mkdir -p repositories \
-    && git clone --filter=blob:none "${STABLE_DIFFUSION_REPO}" repositories/stable-diffusion-stability-ai \
-    && git -c advice.detachedHead=false -C repositories/stable-diffusion-stability-ai checkout --quiet "${STABLE_DIFFUSION_COMMIT}" \
-    && git clone --filter=blob:none "${GENERATIVE_MODELS_REPO}" repositories/generative-models \
-    && git -c advice.detachedHead=false -C repositories/generative-models checkout --quiet "${GENERATIVE_MODELS_COMMIT}" \
-    && git clone --filter=blob:none "${K_DIFFUSION_REPO}" repositories/k-diffusion \
-    && git -c advice.detachedHead=false -C repositories/k-diffusion checkout --quiet "${K_DIFFUSION_COMMIT}" \
-    && git clone --filter=blob:none "${BLIP_REPO}" repositories/BLIP \
-    && git -c advice.detachedHead=false -C repositories/BLIP checkout --quiet "${BLIP_COMMIT}" \
-    && python /opt/build/apply-local-patches.py
+FROM torch-base AS source
+
+# The build context is an allowlist (.dockerignore), so the app tree holds tracked runtime sources only.
+# docker/ and patches/ are build inputs that explicit COPY steps take; drop them from the app tree.
+COPY . /opt/build/stable-diffusion-webui
+RUN rm -r stable-diffusion-webui/docker stable-diffusion-webui/patches
 
 FROM torch-base AS wheelbuilder
 
@@ -215,17 +220,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd --gid ${A1111_GID} a1111 \
     && useradd --uid ${A1111_UID} --gid ${A1111_GID} --create-home --shell /bin/bash a1111
 
-COPY --from=source /opt/build/stable-diffusion-webui /opt/stable-diffusion-webui
 COPY docker/hf-cache/openai-clip-vit-large-patch14 /opt/gb10/hf-cache/openai-clip-vit-large-patch14
-COPY --from=wheelbuilder /opt/wheels /opt/wheels
-COPY --from=wheelbuilder /opt/build/requirements-resolved.txt /opt/requirements-resolved.txt
-COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-sd-webui-controlnet-image.txt
 COPY docker/check-protected-stack.py /usr/local/bin/gb10-a1111-check-protected-stack
-COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest
-COPY docker/entrypoint.sh /usr/local/bin/gb10-a1111-entrypoint
 COPY docker/patch-controlnet-aux-compat.py /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2
 COPY docker/patch-kornia-torch-jit-compat.py /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
-COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
 
 # Container-owned environment doctrine:
 # - do not let upstream webui.sh create/manage its own venv here
@@ -236,25 +234,35 @@ COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
 # - do install the repo-owned A1111 dependency closure from requirements_versions.txt
 #   as normal application dependencies; render-resolved-requirements.py already failed the
 #   wheelbuilder stage if that resolved closure contained any protected base package
+# - install before the app tree arrives, so an app source change does not repeat it, from wheels that are mounted
+#   rather than copied into a layer
 RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
+    --mount=type=bind,from=wheelbuilder,source=/opt/wheels,target=/opt/build/wheels \
+    --mount=type=bind,from=wheelbuilder,source=/opt/build/requirements-resolved.txt,target=/opt/build/requirements-resolved.txt \
     chmod +x /usr/local/bin/gb10-a1111-check-protected-stack /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat \
     && /usr/local/bin/gb10-a1111-check-protected-stack --snapshot /opt/protected-packages-before.json \
-    && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/wheels -r /opt/requirements-resolved.txt \
-    && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/wheels /opt/wheels/clip-*.whl dctorch \
+    && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/build/wheels -r /opt/build/requirements-resolved.txt \
+    && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/build/wheels /opt/build/wheels/clip-*.whl dctorch \
     && /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 \
     && /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
 RUN /usr/local/bin/gb10-a1111-check-protected-stack --compare /opt/protected-packages-before.json --released-floors /opt/build/base-python-released-floors.txt --out /opt/stable-diffusion-webui/PROTECTED_PACKAGES.json
-RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest \
-    && /usr/local/bin/gb10-a1111-render-build-manifest
-# Precompile the app's bytecode (forced, so no stale bytecode can survive) so the
-# container never compiles at start. Timestamp pycs stay valid because nothing modifies these sources after
-# this layer; chown in the same step makes the runtime user own them.
-RUN rm -rf /opt/wheels /opt/requirements-resolved.txt /root/.cache/pip \
-    && chmod +x /usr/local/bin/gb10-a1111-entrypoint /usr/local/bin/gb10-a1111-launch \
-    && mkdir -p /opt/stable-diffusion-webui/tmp /opt/stable-diffusion-webui/cache /opt/stable-diffusion-webui/models \
+
+COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-sd-webui-controlnet-image.txt
+COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest
+COPY docker/entrypoint.sh /usr/local/bin/gb10-a1111-entrypoint
+COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
+COPY --from=repositories --chown=a1111:a1111 /opt/build/repositories /opt/stable-diffusion-webui/repositories
+COPY --from=source --chown=a1111:a1111 /opt/build/stable-diffusion-webui /opt/stable-diffusion-webui
+
+# The runtime user owns the app tree: the copies above arrive owned, and a chown -R would store every file again.
+# Precompile the app's bytecode as that user (forced, so no stale bytecode can survive) so the container never
+# compiles at start. Timestamp pycs stay valid because nothing modifies these sources after this layer.
+RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest /usr/local/bin/gb10-a1111-entrypoint /usr/local/bin/gb10-a1111-launch \
+    && /usr/local/bin/gb10-a1111-render-build-manifest \
     && cd /opt/stable-diffusion-webui \
-    && python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules scripts repositories extensions-builtin \
-    && chown -R a1111:a1111 /opt/stable-diffusion-webui /home/a1111
+    && mkdir -p tmp cache models \
+    && chown a1111:a1111 . tmp cache models BUILD_MANIFEST.txt BUILD_MANIFEST.json PROTECTED_PACKAGES.json \
+    && gosu a1111 python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules scripts repositories extensions-builtin
 
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV A1111_HOME=/opt/stable-diffusion-webui

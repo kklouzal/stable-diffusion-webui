@@ -94,8 +94,10 @@ def test_same_key_concurrency_computes_once_and_publishes_complete_value():
         results.append(cache.get_or_compute("key", compute))
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
-    for thread in threads: thread.start()
-    for thread in threads: thread.join()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
     assert calls == 1
     assert results == [{"complete": True}] * 8
     assert cache.info()["inflight"] == 0
@@ -149,7 +151,8 @@ def test_model_contract_source_base_runtime_options_and_loader_separation(tmp_pa
         key[:5] + (("loader", 2),) + key[6:],
         key[:6] + (freeze({"control_net_lowvram": True}),),
     ]
-    for variant in variants: cache.get_or_compute(variant, build)
+    for variant in variants:
+        cache.get_or_compute(variant, build)
     assert calls == 1 + len(variants)
 
 

@@ -161,7 +161,7 @@ def oracle_plms(model, x, timesteps, extra_args=None, callback=None, disable=Non
         ts = torch.full((x.shape[0],), int(step), dtype=x.dtype)
         ts_next = torch.full((x.shape[0],), int(time_range[min(i + 1, len(time_range) - 1)]), dtype=x.dtype)
 
-        def get_x_prev_and_pred_x0(e_t, index):
+        def get_x_prev_and_pred_x0(e_t, index, x=x):
             a_t, a_prev, sqrt_one_minus_at = oracle_full(x, alphas[index]), oracle_full(x, alphas_prev[index]), oracle_full(x, sqrt_one_minus_alphas[index])
             pred_x0 = (x - sqrt_one_minus_at * e_t) / a_t.sqrt()
             dir_xt = (1. - a_prev).sqrt() * e_t

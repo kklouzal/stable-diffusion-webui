@@ -14,5 +14,5 @@ Build-applied patch targets:
 
 These are applied in lexical order within each target directory by `docker/apply-local-patches.py`.
 
-Host-mounted third-party extensions (MultiDiffusion, Ultimate Upscale) are not patched here: `gb10/run.sh` patches
+Host-mounted third-party extensions (MultiDiffusion, Ultimate Upscale, Detail Daemon) are not patched here: `gb10/run.sh` patches
 them in place at deploy time with the `gb10/patch-*.py` patchers, which accept pristine upstream checkouts.

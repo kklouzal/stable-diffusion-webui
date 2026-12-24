@@ -68,8 +68,11 @@ run `IMAGE_TAG="$rollback" gb10/run.sh`.
 
 ```bash
 gb10/run.sh                                                  # deploy local/gb10-a1111:latest
-IMAGE_TAG=local/gb10-a1111:deploy8-2b5e4039 gb10/run.sh      # deploy (or roll back to) another tag
+IMAGE_TAG=local/gb10-a1111:<tag> gb10/run.sh                 # deploy (or roll back to) another tag
 ```
+
+The image does not contain the owned extensions: `run.sh` installs those of the checkout it runs from. To roll back to
+an older image, check out the commit in its `org.opencontainers.image.revision` label first.
 
 `run.sh` does all of its checks before it removes the running container, so a failed check leaves production running.
 The checks cover the image, the host driver, the compile-cache namespace and a rehearsal of the extension patchers.
@@ -87,7 +90,8 @@ After the checks it:
 
 Use the image built from the checkout under test. Its Python packages and companion repositories match the deployed
 runtime. The core suite works without GPU access and skips CUDA-specific tests. To run those checks on the GB10,
-pass `--gpus all` to the test container.
+pass `--gpus all` to the test container. The tests of the third-party extension patchers copy the extensions installed
+on the host; without the `/opt/gb10` mount they are skipped.
 
 This runs the core suite and each owned extension suite in its own pytest process. Test tooling stays in the
 throwaway container, and the mounted sources remain read-only.
@@ -101,6 +105,8 @@ mounts=()
 for path in test extensions docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
   mounts+=(--mount "type=bind,source=$PWD/$path,target=$app/$path,readonly")
 done
+host_extensions=/opt/gb10/stable-diffusion/Extensions
+mounts+=(--mount "type=bind,source=$host_extensions,target=$host_extensions,readonly")
 docker run --rm --user 2323:2323 --env HOME=/home/a1111 --entrypoint bash "${mounts[@]}" "$image" -ec '
   python -m pip install --no-deps --target /tmp/test-tools pytest pytest-base-url pluggy iniconfig
   export PYTHONPATH=/tmp/test-tools

@@ -45,3 +45,22 @@ def test_the_detected_config_builds_a_model(initialize, name, in_channels, scali
     if scaling is not None:
         assert type(model.denoiser.scaling).__name__ == scaling
         assert not isinstance(model.first_stage_model, torch.nn.Identity) and model.conditioner.embedders
+
+
+def test_unclip_l_finds_its_clip_statistics(initialize, tmp_path, monkeypatch):
+    """models/karlo is a mount in the container, and empty unless the owner fills it."""
+    import os
+
+    from modules import paths, sd_models
+
+    def stats_path():
+        return sd_models.load_model_config(config.config_unclip)["params"]["noise_aug_config"]["params"]["clip_stats_path"]
+
+    monkeypatch.setattr(paths, "models_path", str(tmp_path))
+    mean, std = torch.load(stats_path(), map_location="cpu", weights_only=True)
+    assert mean.shape == std.shape == (768,)
+
+    own = tmp_path / "karlo" / "ViT-L-14_stats.th"
+    own.parent.mkdir()
+    own.write_bytes(b"")
+    assert os.path.samefile(stats_path(), own)

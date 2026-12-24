@@ -58,9 +58,9 @@ Rules for owned code:
 - Keep each upstream's license and provenance notes.
 - Patch generation math and cache behavior conservatively: it changes images.
 
-**Retired.** `openclaw-conditioning-probe` (cache-coherency diagnostics routes) was removed on 2026-10-09. run.sh
-never deletes a retired owned extension, so remove the host copy
-`/opt/gb10/stable-diffusion/Extensions/openclaw-conditioning-probe` by hand.
+**Retired.** `openclaw-conditioning-probe` (cache-coherency diagnostics routes) was removed on 2026-10-09, here and on the
+host. run.sh never deletes a retired owned extension: its host copy under `/opt/gb10/stable-diffusion/Extensions` has to
+be removed by hand.
 
 ## Third-party extensions
 

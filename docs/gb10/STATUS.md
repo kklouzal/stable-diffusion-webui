@@ -8,17 +8,14 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-12-03)
+## Production (checked 2026-12-24)
 
-- `gb10-a1111-latest` runs image `50856d1eac0a` (source `f44fad5d`, also tagged `local/gb10-a1111:latest`)
-  on digest-pinned NGC PyTorch 26.11. The image inherits NVIDIA's MSLK wheel.
-- The current container's saved img2img warm-up succeeded in 103.1 seconds. The container has 25 mounted paths.
-  The December 2 base refresh smoke test covered API, model, extension, CUDA, MXFP8 and NVFP4 checks.
-- The API reported 11 models and loaded `MM_R2_FIX.safetensors` with `sdxl_vae.safetensors`. Both quantized
-  storage options were disabled in the current settings.
-- Rollback image `local/gb10-a1111:pre-ngc-26.11-refresh` points to `b0cb1162aefd`. Restore it with
-  `IMAGE_TAG=local/gb10-a1111:pre-ngc-26.11-refresh gb10/run.sh`. See the
-  [refresh procedure](../../README.md#refresh-the-ngc-base-and-application-dependencies).
+- `gb10-a1111-latest` runs image `82b098dc413b`, tagged `local/gb10-a1111:renewed-a3087a8a`: source `a3087a8a` on
+  digest-pinned NGC PyTorch 26.11, deployed 2026-12-04. The image inherits NVIDIA's MSLK wheel. The container has 25
+  mounted paths.
+- It is the only `gb10-a1111` image on the host. The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and
+  `gb10/run.sh`, does not exist: until it does, set `IMAGE_TAG`. There is no older image to roll back to.
+- Branch `latest` is at the deployed commit.
 
 ## October 10 deployment (historical)
 
@@ -36,30 +33,14 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - **Builds.** `gb10/build.sh` and `gb10/run.sh` from this checkout (branch `latest`). System-Statistics' Rebuild and
   Recreate buttons run the same scripts; Recreate waits up to 2400 s.
 
-### Local image tags recorded on October 10
-
-The table records the tags from that deployment period. Images before deploy11 predate the provenance labels, so
-for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's commit and that commit's
-`git describe --tags`
-([launch/README.md](launch/README.md#deploy-gb10runsh)).
-
-| Tag | Image ID | Contents |
-|---|---|---|
-| `deploy13-ab236f9b` (= `latest`) | `b0cb1162aefd` | production: pass 2 (layout kernels, warm-up, lifecycle fixes) |
-| `deploy12-b3c13fe2` | `002d2994ac8c` | deploy11's code, rebuilt at the docs commit |
-| `deploy11-739bc58b` | `66ba864d7c5d` | the 2026-10-09 correctness, quality and speed pass |
-| `deploy10-c22a9794` | `c4dcc49691e9` | the 2026-10-09 cleanup pass on top of deploy9 |
-| `deploy9-75a94f59` | `2708c45d4d9d` | correctness audit + performance pass 2 |
-| `deploy8-2b5e4039` | `e4501073fe84` | correctness audit plus its follow-ups (image-URL byte/pixel budgets, atomic patchers, sampler-registry publication) |
-| `deploy7-490eac83` | `db2612552043` | correctness audit, first deploy (live-verified in the audit note) |
-| `deploy5-293d3e2c` | `59626c7c24bc` | [2026-10-06 static performance pass](notes/performance-static-pass-2026-10-06.md) |
-| `pre-perf-20261006` | `7f954f2fc0fc` | the 2026-09-27 deploy4 build, before the performance passes |
+The images of that period (`deploy5` to `deploy13`) and the `pre-ngc-26.11-refresh` rollback image are no longer on the
+host.
 
 ## Current defaults
 
 - **Base image.** `nvcr.io/nvidia/pytorch:26.11-py3`, built by digest (`sha256:0d31ce7e80cd...`).
   NGC provides PyTorch 2.15, CUDA 13.5, Triton 3.9 and MSLK 1.3 (details in [README.md](README.md)).
-- **Protected packages.** The deployed image verified 215 protected distributions and the floors and dependency
+- **Protected packages.** The deployed image verified 210 protected distributions and the floors and dependency
   constraints for the 51 released stock wheels in `docker/base-released-packages.txt`.
 - **Launch flags.** The launcher's API-only defaults are used, including `--opt-channelslast`, `--dtype bfloat16` and
   `--precision autocast` ([launch/README.md](launch/README.md#launch-flags)).
@@ -75,8 +56,8 @@ for them also set `A1111_COMMIT_HASH` and `A1111_VERSION_TAG` to the image's com
   - `OPENCLAW_WARMUP=generation-last` (replays the last generation once after a start)
 - **Text encoders** run in fp32 (autocast off, IEEE matmul); the UNet and VAE stay bf16.
 - **NHWC GroupNorm kernels** are off (`/sdapi/v1/openclaw/nhwc-groupnorm`). TeaCache is off by default.
-- **Build CPU placement.** Builds run in `gb10build.slice` (performance cores 5-9,15-19) once those CPUs are no longer
-  boot-isolated with `isolcpus=domain`. Until then they use the default efficiency-core placement.
+- **Build CPU placement.** Builds run in `gb10build.slice` (performance cores 5-9,15-19). No CPU is boot-isolated any
+  more; if one of those were, `gb10/build.sh` would use the default efficiency-core placement.
 
 ## Persistent host surfaces
 
@@ -87,8 +68,7 @@ Model payloads and downloads live in the central stores under `/models/`. See th
 The host root also has directories that run.sh does not mount. They are leftovers from earlier layouts, and nothing in
 the container reads them:
 
-- `BSRGAN`, `cache`, `Cache`, `ControlNet`, `deepbooru`, `ExtensionPatchBackups`, `Extensions.quarantine`, `LDSR`
-- `RealESRGAN`, `Repositories`, `runtime-notes`, `ScuNET`, `Stable-diffusion`, `SwinIR`
+- `cache`, `Cache`, `ExtensionPatchBackups`, `Extensions.quarantine`, `Repositories`, `runtime-notes`
 
 ## Owned extension posture
 

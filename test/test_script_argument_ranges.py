@@ -103,7 +103,7 @@ class ScriptArgumentRangeTests(unittest.TestCase):
             with self.subTest(values=values):
                 selected = script("Selected", 1, 2, False)
                 received = []
-                selected.run = lambda p, *args: received.append(list(args))
+                selected.run = lambda p, *args, received=received: received.append(list(args))
                 p = self.prepare({"B": {"args": ["B0"]}}, selected, values)
                 runner = self.runner()
                 runner.selectable_scripts = [selected]

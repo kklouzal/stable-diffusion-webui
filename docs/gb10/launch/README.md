@@ -86,6 +86,11 @@ Environment overrides:
 | `OPENCLAW_GN_FAST_TRANSPOSE` | `1` | Use the tiled, bit-exact NHWC -> NCHW copy for eligible CUDA GroupNorm inputs and retain their NCHW reduction. A value of `0` passes the input through to ATen, which can select a different layout and reduction on NGC 26.11. |
 | `OPENCLAW_LAYOUT_FOLDS` | `1` | elementwise ops write the layout their consumer reads, saving its copy (`modules/openclaw_layout_folds.py`; same default in the code, `0` disables) |
 | `OPENCLAW_WARMUP` | `generation-last` | after startup, replay the last generation once in the background so the first production request is warm (`off` disables; the image default is `off`). See [Startup warm-up](#startup-warm-up) |
+| `OPENCLAW_FUSED_GEGLU` | unset (on) | `0` restores the unfused GEGLU feed-forward (`modules/openclaw_fused_geglu.py`; same output) |
+| `OPENCLAW_NHWC_GROUPNORM` | unset (off) | `1` turns the parked NHWC GroupNorm kernels on. Leave it off: see [STATUS.md](../STATUS.md#parked-work) |
+| `OPENCLAW_GENERATION_PROFILE_CACHE_MAX` | unset (`16`) | sigma schedules kept per process |
+| `OPENCLAW_TORCHAO_CACHE_MAX_BYTES` | unset (256 GiB) | size limit of the on-disk cache of quantized weights; the oldest files not in use are deleted beyond it |
+| `OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN` | unset (off) | `1` logs what that limit would delete, and deletes nothing |
 | `PYTORCH_ALLOC_CONF` | `expandable_segments:True` | CUDA caching-allocator config: same speed and output, lower reserved peak |
 | `OPENCLAW_COMPILE_CACHE_ROOT` | `${HOST_ROOT}/Caches/compile` | host root of the Inductor, Triton and CUDA kernel caches |
 | `OPENCLAW_COMPILE_CACHE_NAMESPACE` | image torch/Triton/CUDA versions + host driver version | cache namespace. App-only deploys reuse warm caches |
@@ -95,6 +100,9 @@ Environment overrides:
 | `READY_TIMEOUT` | `900` | seconds the new container gets to answer `/sdapi/v1/progress` (the API serves once the startup model is loaded) |
 | `EXPECTED_SCRIPTS` | the owned and host-installed extensions' scripts | passed to `gb10/smoke-test.sh` |
 | `WARMUP_TIMEOUT` | `900` | seconds `gb10/smoke-test.sh` waits for the startup warm-up to finish |
+
+The image does not contain the owned extensions: run.sh installs those of the checkout it runs from. To roll back to an
+older image, check out the commit in its `org.opencontainers.image.revision` label first.
 
 An image built before the provenance labels (deploy10 and older) needs `A1111_COMMIT_HASH` and `A1111_VERSION_TAG`
 set to the commit it was built from and that commit's `git describe --tags`. Without them run.sh stops before it
@@ -223,7 +231,7 @@ These direct bind mounts use the host paths below. Relative container paths are 
 
 | Host source | Container destination |
 |---|---|
-| `${MODEL_HOST_ROOT}/BLIP`, `CLIP`, `Codeformer`, `GFPGAN`, `karlo`, `torch_deepdanbooru`, `VAE`, `VAE-approx` | same name under `models/` |
+| `${MODEL_HOST_ROOT}/BLIP`, `CLIP`, `Codeformer`, `GFPGAN`, `karlo`, `torch_deepdanbooru`, `VAE`, `VAE-approx` | same name under `models/`. `karlo` may stay empty: the image ships the statistics unCLIP-L needs in `configs/karlo` |
 | `${MODEL_HOST_ROOT}/Hypernetworks` | `models/hypernetworks` |
 | `${MODEL_HOST_ROOT}/Lora` | `models/Lora` |
 | `${MODEL_HOST_ROOT}/RealESGRAN` | `models/ESRGAN` |

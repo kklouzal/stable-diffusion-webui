@@ -618,7 +618,7 @@ class GenerationLastTests(unittest.TestCase):
                 continue
             full = verdict(value)
             loads = []
-            with patch.object(PngImagePlugin.PngImageFile, "load", lambda image: loads.append(1) or original_load(image)):
+            with patch.object(PngImagePlugin.PngImageFile, "load", lambda image, loads=loads: loads.append(1) or original_load(image)):
                 self.assertEqual(verdict(value, api_decoded=True), full, name)
             if not loads:
                 shortcuts.append(name)

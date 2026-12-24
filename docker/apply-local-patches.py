@@ -2,12 +2,12 @@
 import subprocess
 from pathlib import Path
 
-BUILD_ROOT = Path('/opt/build')
+REPOSITORIES = Path('/opt/build/repositories')
 PATCH_ROOT = Path('/opt/build/patches')
 # Patch sets that exist under patches/ (see patches/README.md); a missing directory is a build error.
 TARGETS = {
-    'stable-diffusion-stability-ai': BUILD_ROOT / 'stable-diffusion-webui' / 'repositories' / 'stable-diffusion-stability-ai',
-    'generative-models': BUILD_ROOT / 'stable-diffusion-webui' / 'repositories' / 'generative-models',
+    'stable-diffusion-stability-ai': REPOSITORIES / 'stable-diffusion-stability-ai',
+    'generative-models': REPOSITORIES / 'generative-models',
 }
 
 

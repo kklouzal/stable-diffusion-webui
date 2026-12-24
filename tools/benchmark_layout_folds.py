@@ -4,10 +4,10 @@ on whole sgm blocks at production sizes, channels_last bf16 on CUDA.
 
 Blocks: SDXL UNet/ControlNet ResBlocks at n-w1 latent sizes (160² latents, CFG batch 2) under bf16 autocast with the
 bf16-native norms, and sgm VAE ResnetBlocks at the 1280² decode sizes with autocast off. Variants per block:
-  base        both switches off (what production runs)
+  base        both switches off
   transpose   OPENCLAW_GN_FAST_TRANSPOSE behaviour only
   folds       OPENCLAW_LAYOUT_FOLDS behaviour only
-  both        both
+  both        both (what production runs)
 Every variant's output is checked bitwise against base before it is timed. Per variant: median and p10-p90 ms over
 --iters (CUDA events, back to back after a warm-up), and from one profiled call the CUDA kernel time split into copy
 kernels (name contains "copy") and the rest, and the copy kernel count.

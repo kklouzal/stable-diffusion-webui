@@ -24,6 +24,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"gb10/patch-multidiffusion-performance.py" = ["W291", "W293"]  # Whitespace of the upstream texts it matches byte for byte.
 "extensions-builtin/Lora/networks.py" = ["B007"]  # LoRA merge loops keep tuple shape aligned with paired error handling.
 "modules/processing.py" = ["F811"]  # Dataclass constructor compatibility fields are backed by same-name properties.
 "modules/scripts_postprocessing.py" = ["E402"]  # Late import avoids a scripts <-> scripts_postprocessing cycle.
