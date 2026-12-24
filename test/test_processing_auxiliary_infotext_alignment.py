@@ -148,7 +148,8 @@ def _run_loopback(monkeypatch, *, batch_count, loops, return_grid, grid_save=Fal
         p.script_args = (1, loops, 0.8, "Linear", "None")
         p.scripts = SimpleNamespace(selectable_scripts=[script], alwayson_scripts=[])
         p.sd_model = SimpleNamespace()
-        p.get_token_merging_ratio = lambda for_hr=False: 0.0
+        p.override_settings = {"token_merging_ratio": 0.3}
+        p.get_token_merging_ratio = lambda for_hr=False: 0.0  # the options are restored once the script returned
         monkeypatch.setattr(generation_last, "persist_snapshot", snapshots.append)
         monkeypatch.setattr(generation_last.shared, "state", state)
         processed = scripts.ScriptRunner.run(p.scripts, p, *p.script_args)
@@ -229,6 +230,7 @@ def test_loopback_snapshot_replays_outer_request_once(initialize, monkeypatch):
         assert snapshot["replayable"] and args["batch_size"] == args["n_iter"] == 2 and args["denoising_strength"] == 0.5
         assert (args["seed"], args["subseed"], args["script_name"]) == (100, 42, "Loopback")
         assert args["script_args"] == [3, 0.8, "Linear", "None"]
+        assert {key: value for key, value in args["override_settings"].items() if "ratio" in key} == {"token_merging_ratio": 0.3}
         [init_image] = args["init_images"]
         assert Image.open(BytesIO(b64decode(init_image))).convert("RGB").tobytes() == _image().tobytes()
 

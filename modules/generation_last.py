@@ -27,7 +27,7 @@ _MAX_SNAPSHOT_BYTES = 40 * 1024 * 1024
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _MAX_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
 _SENSITIVE_KEY_PARTS = ("password", "secret", "token", "credential", "authorization", "api_key", "cookie")
-_CREDENTIAL_FILTER_EXEMPTIONS = {"token_merging_ratio", "token_merging_ratio_hr", "token_merging_ratio_img2img"}
+_TOKEN_MERGING_OPTIONS = {"token_merging_ratio", "token_merging_ratio_hr", "token_merging_ratio_img2img"}
 
 
 def snapshot_path() -> Path:
@@ -74,7 +74,7 @@ def _safe_json(value: Any, limitations: list[str], path: str, depth: int = 0):
         result = {}
         for key, item in value.items():
             key = str(key)
-            if key.lower() not in _CREDENTIAL_FILTER_EXEMPTIONS and any(part in key.lower() for part in _SENSITIVE_KEY_PARTS):
+            if key.lower() not in _TOKEN_MERGING_OPTIONS and any(part in key.lower() for part in _SENSITIVE_KEY_PARTS):
                 _limitation(limitations, f"{path}.{key} is credential-like and was not persisted.")
                 continue
             safe = _safe_json(item, limitations, f"{path}.{key}", depth + 1)
@@ -513,10 +513,13 @@ def _build_parameters(p, processed, *, retain_assets: bool):
         override_settings["sd_model_checkpoint"] = checkpoint["title"]
     if checkpoint["vae_name"]:
         override_settings["sd_vae"] = checkpoint["vae_name"]
-    # These are A1111 options rather than txt2img request fields, so replay them
-    # through the documented override_settings channel: the ratios that ran, from whichever
-    # of the request and the options (still overridden here) set them.
+    # These are A1111 options rather than txt2img request fields, so replay them through the documented
+    # override_settings channel. A request that overrides one of them keeps its overrides: they resolve to the same
+    # ratios again, and a selectable script's snapshot is built after the options were restored.
+    overridden = not _TOKEN_MERGING_OPTIONS.isdisjoint(override_settings)
     for field, for_hr in (("token_merging_ratio", False), ("token_merging_ratio_hr", True)):
+        if overridden and not getattr(p, field, 0):
+            continue
         value = _safe_json(p.get_token_merging_ratio(for_hr=for_hr), limitations, f"parameters.override_settings.{field}")
         if value is not _OMIT:
             override_settings[field] = value
