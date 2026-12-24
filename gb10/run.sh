@@ -265,10 +265,11 @@ patch_third_party_extensions() {
 
 # Mirrors an owned extension tree $1 onto $2, keeping the runtime data and model weights that live inside an
 # extension's own directory: openclaw-multi-sampler's saved chains (data/), ControlNet's downloaded annotator weights
-# (annotator/downloads/) and ControlNet models (models/). The /*** form protects the directory AND its contents: 'P /data/' alone protects only
-# the directory entry, so when the checkout has its own (git-ignored, empty) data/ directory rsync descends into it and
-# deletes the saved files. Tool caches are excluded and so removed from the target. rsync's size+mtime check decides
-# what to copy: -a keeps the checkout's mtimes on the target, so a changed source file differs in one of them.
+# (annotator/downloads/) and ControlNet models (models/). The /*** form protects the directory AND its contents:
+# 'P /data/' alone protects only the directory entry, so when the checkout has its own (git-ignored, empty) data/
+# directory rsync descends into it and deletes the saved files. Tool caches are excluded and so removed from the target.
+# rsync's size+mtime check decides what to copy: -a keeps the checkout's mtimes on the target, so a changed source file
+# differs in one of them.
 mirror_owned_extension() {
   sudo rsync -a --delete --delete-excluded \
     --filter 'P /data/***' \
@@ -420,16 +421,23 @@ if (( found == 0 )); then
   PREVIOUS_PORT="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" | sed -n 's/^A1111_PORT=//p')"
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
 fi
+# With host networking another server on the port would answer the readiness and smoke checks for the new container.
+# Only a live container on the same port has to stop before this can be told.
+require_free_port() {
+  if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+    echo "ERROR: port ${PORT} is in use by something other than ${CONTAINER_NAME}; choose another PORT or stop it." >&2
+    exit 1
+  fi
+}
+if [[ -z "${PREVIOUS_IMAGE_ID}" || "${PREVIOUS_PORT}" != "${PORT}" ]]; then
+  require_free_port
+fi
 DEPLOY_PHASE=replacing
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
   sudo "${DOCKER_BIN}" stop -t "${STOP_TIMEOUT}" "${CONTAINER_NAME}" >/dev/null
   sudo "${DOCKER_BIN}" rename "${CONTAINER_NAME}" "${PREVIOUS_CONTAINER_NAME}"
 fi
-# With host networking another server on the port would answer the readiness and smoke checks for the new container.
-if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
-  echo "ERROR: port ${PORT} is in use by something other than ${CONTAINER_NAME}; choose another PORT or stop it." >&2
-  exit 1
-fi
+require_free_port
 
 for extension_name in "${OWNED_EXTENSIONS[@]}"; do
   sudo mkdir -p "${HOST_ROOT}/Extensions/${extension_name}"

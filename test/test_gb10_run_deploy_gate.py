@@ -342,12 +342,12 @@ def _calls(state, command):
     return [call for call in state["calls"] if call[0] == command]
 
 
-def _assert_rolled_back(deploy, result):
+def _assert_rolled_back(deploy, result, port="7860"):
     assert result.returncode != 0
     assert "rolling back" in result.stdout
     assert "Rolled back: gb10-a1111-latest runs the previous image" in result.stdout
     state = deploy.state()
-    assert state["containers"] == {"gb10-a1111-latest": {"image": OLD_ID, "status": "running", "restarts": 0, "env": ["A1111_PORT=7860"]}}
+    assert state["containers"] == {"gb10-a1111-latest": {"image": OLD_ID, "status": "running", "restarts": 0, "env": [f"A1111_PORT={port}"]}}
     ext_a = deploy.host / "Extensions" / "ext-a"
     assert (ext_a / "main.py").read_text(encoding="utf-8") == "old\n"
     assert (ext_a / "stale.py").exists()
@@ -502,11 +502,20 @@ def test_a_rollback_never_removes_a_container_it_did_not_create(deploy):
 
 def test_a_port_another_server_holds_fails_the_deploy(deploy):
     """Host networking: that server would answer the readiness and smoke checks for the new container."""
+    message = "is in use by something other than gb10-a1111-latest"
     with socket.create_server(("127.0.0.1", 0)) as server:
-        result = deploy.run(PORT=str(server.getsockname()[1]))
+        port = str(server.getsockname()[1])
+        result = deploy.run(PORT=port)
+        assert result.returncode == 1 and message in result.stdout
+        assert not _calls(deploy.state(), "stop")  # production does not hold that port, so it keeps running
 
-    _assert_rolled_back(deploy, result)
-    assert "is in use by something other than gb10-a1111-latest" in result.stdout
+        containers = deploy.state()["containers"]
+        containers["gb10-a1111-latest"]["env"] = [f"A1111_PORT={port}"]
+        deploy.set(containers=containers)
+        result = deploy.run(PORT=port)
+
+    _assert_rolled_back(deploy, result, port)
+    assert message in result.stdout
     assert not _calls(deploy.state(), "run")
 
 
