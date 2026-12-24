@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -32,6 +33,10 @@ with open(STATE) as f:
     state = json.load(f)
 argv = sys.argv[1:]
 state["calls"].append(argv)
+
+
+def options(name):
+    return [argv[i + 1] for i, arg in enumerate(argv) if arg == name]
 
 
 def save():
@@ -79,9 +84,14 @@ if command == "image" and argv[1] == "inspect":
         print(state["images"][image_id].get(fmt.split('"')[1], ""))
     else:
         fail(f"unsupported image format {fmt}")
+elif command == "image" and argv[1] == "ls":
+    print("\n".join(tag for tag in state["tags"] if tag.startswith(argv[2] + ":")))
 elif command == "ps":
-    name = option("--filter").removeprefix("name=^/").removesuffix("$")
-    if name in containers:
+    if sum(call[0] == "ps" for call in state["calls"]) in state["ps_failures"]:
+        fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock")
+    name = options("--filter")[0].removeprefix("name=^/").removesuffix("$")
+    labels = [f.removeprefix("label=") for f in options("--filter")[1:]]
+    if name in containers and all(label in containers[name].get("labels", []) for label in labels):
         print(name)
 elif command == "inspect":
     name = positional(argv[1:])[0]
@@ -120,7 +130,7 @@ elif command == "run":
     if name in containers:
         fail(f"Error: name {name} in use")
     env = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"]
-    containers[name] = {"image": image_id, "status": "exited" if image_id in state["crash_images"] else "running", "restarts": 0, "env": env, "run_args": argv}
+    containers[name] = {"image": image_id, "labels": options("--label"), "status": "exited" if image_id in state["crash_images"] else "running", "restarts": 0, "env": env, "run_args": argv}
 elif command == "logs":
     print("fake container log line")
 else:
@@ -256,7 +266,7 @@ def deploy(tmp_path):
         "tags": {"local/gb10-a1111:latest": NEW_ID, "local/gb10-a1111:old": UNLABELED_ID},
         "images": {NEW_ID: NEW_LABELS, OLD_ID: {}, UNLABELED_ID: {"org.opencontainers.image.version": "24.04"}},
         "containers": {"gb10-a1111-latest": {"image": OLD_ID, "status": "running", "restarts": 0, "env": ["A1111_PORT=7860"]}},
-        "unready_images": [], "crash_images": [], "smoke_fail_images": [], "calls": [],
+        "unready_images": [], "crash_images": [], "smoke_fail_images": [], "ps_failures": [], "calls": [],
     }
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
@@ -293,7 +303,7 @@ def deploy(tmp_path):
                 "READY_TIMEOUT": "60",
                 **env,
             }
-            for name in ("IMAGE_TAG", "A1111_COMMIT_HASH", "A1111_VERSION_TAG", "COMMANDLINE_ARGS", "OPENCLAW_GN_FAST_TRANSPOSE", "OPENCLAW_LAYOUT_FOLDS"):
+            for name in ("IMAGE_TAG", "A1111_COMMIT_HASH", "A1111_VERSION_TAG", "COMMANDLINE_ARGS", "OPENCLAW_GN_FAST_TRANSPOSE", "OPENCLAW_LAYOUT_FOLDS", "OPENCLAW_FUSED_GEGLU"):
                 if name not in env:
                     full_env.pop(name, None)
             return full_env
@@ -458,6 +468,88 @@ def test_a_leftover_previous_container_stops_the_deploy_before_anything_changes(
     assert (deploy.host / "Extensions" / "ext-a" / "main.py").read_text(encoding="utf-8") == "old\n"
 
 
+@pytest.mark.parametrize("leftover", [False, True])
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_docker_not_answering_is_not_taken_for_a_missing_container(deploy, failing_call, leftover):
+    """Taken for "no container", the first question loses track of a leftover and the second removes production."""
+    before = deploy.state()["containers"]
+    if leftover:
+        before["gb10-a1111-latest-previous"] = {"image": OLD_ID, "status": "exited", "restarts": 0, "env": []}
+    deploy.set(containers=before, ps_failures=[failing_call])
+
+    result = deploy.run()
+
+    assert result.returncode != 0
+    assert deploy.state()["containers"] == before
+    assert not [call for call in deploy.state()["calls"] if call[0] in ("stop", "rm", "rename", "run")]
+
+
+def test_a_rollback_never_removes_a_container_it_did_not_create(deploy):
+    """Another container takes the name between the check and docker run."""
+    foreign = {"image": OLD_ID, "status": "running", "restarts": 0, "env": []}
+    deploy.set(containers={"gb10-a1111-latest": foreign}, ps_failures=[])
+    script = deploy.project / "gb10" / "run.sh"
+    source = script.read_text(encoding="utf-8")
+    check = 'found=0; container_exists "${CONTAINER_NAME}" || found=$?\nrequire_answer'
+    assert source.count(check) == 1
+    script.write_text(source.replace(check, 'found=1\nrequire_answer'), encoding="utf-8")
+
+    result = deploy.run()
+
+    assert result.returncode != 0
+    assert deploy.state()["containers"] == {"gb10-a1111-latest": foreign}
+
+
+def test_a_port_another_server_holds_fails_the_deploy(deploy):
+    """Host networking: that server would answer the readiness and smoke checks for the new container."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        result = deploy.run(PORT=str(server.getsockname()[1]))
+
+    _assert_rolled_back(deploy, result)
+    assert "is in use by something other than gb10-a1111-latest" in result.stdout
+    assert not _calls(deploy.state(), "run")
+
+
+def test_a_missing_image_names_the_ones_that_exist(deploy):
+    before = deploy.state()["containers"]
+    result = deploy.run(IMAGE_TAG="local/gb10-a1111:gone")
+
+    assert result.returncode == 1
+    assert "nothing was changed" in result.stdout and "IMAGE_TAG=<tag>" in result.stdout
+    assert "local/gb10-a1111:old" in result.stdout
+    assert deploy.state()["containers"] == before
+
+
+def _git(project, *args):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=project, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_extensions_from_another_commit_than_the_image_are_announced(deploy):
+    note = "not those of the image's commit"
+    _git(deploy.project, "init", "-q")
+    _git(deploy.project, "add", "-A")
+    _git(deploy.project, "commit", "-qm", "image")
+    commit = _git(deploy.project, "rev-parse", "HEAD")
+    given = {"A1111_COMMIT_HASH": commit, "A1111_VERSION_TAG": "v"}
+
+    assert note not in deploy.run(**given).stdout
+    (deploy.project / "gb10" / "run.sh").write_text((deploy.project / "gb10" / "run.sh").read_text(encoding="utf-8") + "\n# not an extension\n", encoding="utf-8")
+    assert note not in deploy.run(**given).stdout
+    (deploy.project / "extensions" / "ext-a" / "added.py").write_text("x\n", encoding="utf-8")
+    assert note in deploy.run(**given).stdout
+    assert note in deploy.run().stdout  # an image commit this checkout does not have
+
+
+def test_a_switch_without_a_deploy_default_is_passed_on_only_when_set(deploy):
+    def fused_geglu():
+        return [e for e in deploy.state()["containers"]["gb10-a1111-latest"]["env"] if e.startswith("OPENCLAW_FUSED_GEGLU")]
+
+    assert deploy.run().returncode == 0
+    assert fused_geglu() == []
+    assert deploy.run(OPENCLAW_FUSED_GEGLU="0").returncode == 0
+    assert fused_geglu() == ["OPENCLAW_FUSED_GEGLU=0"]
+
+
 def test_an_image_without_provenance_labels_needs_its_version_given(deploy):
     result = deploy.run(IMAGE_TAG="local/gb10-a1111:old")
 
@@ -481,6 +573,14 @@ def test_stop_sh_stops_gracefully_before_removing(tmp_path, deploy):
     state = deploy.state()
     assert state["containers"] == {}
     assert [call for call in state["calls"] if call[0] in ("stop", "rm")] == [["stop", "-t", "120", "gb10-a1111-latest"], ["rm", "gb10-a1111-latest"]]
+
+
+def test_stop_sh_fails_when_docker_does_not_answer(tmp_path, deploy):
+    deploy.set(ps_failures=[1])
+    result = subprocess.run(["bash", str(ROOT / "gb10" / "stop.sh")], env=deploy.env(), capture_output=True, text=True, timeout=60)
+
+    assert result.returncode != 0
+    assert "not found" not in result.stdout
 
 
 def _wait_until(proc, condition, what):

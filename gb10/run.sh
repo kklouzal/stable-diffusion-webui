@@ -153,13 +153,24 @@ printf "\n"
 # image without provenance, an unreadable driver version, an unwritable cache namespace or an extension source a
 # patcher rejects leaves production running.
 
-container_exists() {  # $1 container name
-  local names
-  names="$(sudo "${DOCKER_BIN}" ps -a --filter "name=^/${1}\$" --format '{{.Names}}')"
-  [[ "${names}" == "$1" ]]
+# Whether a container named $1 exists (matching the extra ps arguments): 0 yes, 1 no, 2 docker did not answer. An
+# unanswered question must never count as "no": a caller that needs the difference checks for 2.
+container_exists() {
+  local name="$1" names
+  shift
+  names="$(sudo "${DOCKER_BIN}" ps -a --filter "name=^/${name}\$" "$@" --format '{{.Names}}')" || return 2
+  [[ "${names}" == "${name}" ]]
+}
+require_answer() {  # $1 status of container_exists; stops the deploy while nothing has changed yet
+  if (( $1 == 2 )); then
+    echo "ERROR: docker did not answer; nothing was changed." >&2
+    exit 1
+  fi
 }
 
-if container_exists "${PREVIOUS_CONTAINER_NAME}"; then
+found=0; container_exists "${PREVIOUS_CONTAINER_NAME}" || found=$?
+require_answer "${found}"
+if (( found == 0 )); then
   echo "ERROR: ${PREVIOUS_CONTAINER_NAME} exists: an earlier deploy did not finish. It is the container that deploy" \
     "replaced; restore it (docker rename ${PREVIOUS_CONTAINER_NAME} ${CONTAINER_NAME} && docker start ${CONTAINER_NAME})" \
     "or remove it, then deploy again." >&2
@@ -173,7 +184,12 @@ for tool in curl "${PROJECT_ROOT}/gb10/smoke-test.sh"; do
 done
 
 # The tag is resolved once: every later step uses the image ID, so a tag moved meanwhile cannot change what is run.
-TARGET_IMAGE_ID="$(sudo "$DOCKER_BIN" image inspect "${IMAGE_TAG}" --format '{{.Id}}')"
+if ! TARGET_IMAGE_ID="$(sudo "$DOCKER_BIN" image inspect "${IMAGE_TAG}" --format '{{.Id}}')"; then
+  echo "ERROR: cannot deploy ${IMAGE_TAG}; nothing was changed. Name an existing image with IMAGE_TAG=<tag>, or build one" \
+    "with gb10/build.sh. Local tags of ${IMAGE_TAG%:*}:" >&2
+  sudo "$DOCKER_BIN" image ls "${IMAGE_TAG%:*}" --format '  {{.Repository}}:{{.Tag}}  {{.CreatedAt}}' >&2 || true
+  exit 1
+fi
 image_label() {  # $1 label; empty when the image does not carry it
   sudo "$DOCKER_BIN" image inspect "${TARGET_IMAGE_ID}" --format "{{index .Config.Labels \"$1\"}}"
 }
@@ -189,6 +205,13 @@ if [[ -z "${A1111_COMMIT_HASH:-}" || -z "${A1111_VERSION_TAG:-}" ]]; then
   echo "ERROR: ${IMAGE_TAG} (${TARGET_IMAGE_ID}) carries no provenance labels (built before gb10/build.sh recorded" \
     "them); set A1111_COMMIT_HASH and A1111_VERSION_TAG to the commit and \`git describe --tags\` it was built from." >&2
   exit 1
+fi
+# The image holds no extensions: this checkout's are deployed with it, and the reported version names only the image.
+EXTENSION_SOURCES=(extensions 'gb10/patch*.py')
+if ! git -C "${PROJECT_ROOT}" diff --quiet "${A1111_COMMIT_HASH%-dirty}" -- "${EXTENSION_SOURCES[@]}" 2>/dev/null \
+  || [[ -n "$(git -C "${PROJECT_ROOT}" ls-files --others --exclude-standard -- "${EXTENSION_SOURCES[@]}")" ]]; then
+  echo "NOTE: the extensions deployed from this checkout are not those of the image's commit ${A1111_COMMIT_HASH}. To restore" \
+    "an earlier deployment as it was, check out its commit first." >&2
 fi
 
 # Inductor/Triton/driver-JIT output depends on the image's compiler stack and the host driver, not on the
@@ -242,8 +265,7 @@ patch_third_party_extensions() {
 
 # Mirrors an owned extension tree $1 onto $2, keeping the runtime data and model weights that live inside an
 # extension's own directory: openclaw-multi-sampler's saved chains (data/), ControlNet's downloaded annotator weights
-# (annotator/downloads/) and ControlNet models (models/; the checkout's git-ignored copies are mirrored, a model placed
-# only on the host survives). The /*** form protects the directory AND its contents: 'P /data/' alone protects only
+# (annotator/downloads/) and ControlNet models (models/). The /*** form protects the directory AND its contents: 'P /data/' alone protects only
 # the directory entry, so when the checkout has its own (git-ignored, empty) data/ directory rsync descends into it and
 # deletes the saved files. Tool caches are excluded and so removed from the target. rsync's size+mtime check decides
 # what to copy: -a keeps the checkout's mtimes on the target, so a changed source file differs in one of them.
@@ -274,7 +296,8 @@ DEPLOY_PHASE=checks
 PREVIOUS_IMAGE_ID=""
 PREVIOUS_PORT="${PORT}"
 NEW_OWNED_EXTENSIONS=()
-NEW_CONTAINER_CREATED=0
+# Marks the container this run creates, so a rollback never removes one it did not create.
+DEPLOY_LABEL="gb10.deploy=$(basename "${SCRATCH_ROOT}")"
 
 # Waits until container $1 answers /sdapi/v1/progress on port $2; fails when it stops, restarts or times out.
 wait_ready() {
@@ -302,9 +325,12 @@ rollback_step_failed() {  # $1 what failed
 }
 
 rollback() {
-  local ok=1 extension_name
+  local ok=1 extension_name found=0
   echo "ERROR: deploy of ${IMAGE_TAG} (${TARGET_IMAGE_ID}) failed; rolling back" >&2
-  if (( NEW_CONTAINER_CREATED )) && container_exists "${CONTAINER_NAME}"; then
+  container_exists "${CONTAINER_NAME}" --filter "label=${DEPLOY_LABEL}" || found=$?
+  if (( found == 2 )); then
+    rollback_step_failed "looking for the new container ${CONTAINER_NAME}"
+  elif (( found == 0 )); then
     echo "--- last 200 log lines of the failed ${CONTAINER_NAME}:" >&2
     sudo "${DOCKER_BIN}" logs --tail 200 "${CONTAINER_NAME}" >&2 || rollback_step_failed "reading the new container's log"
     echo "---" >&2
@@ -323,7 +349,9 @@ rollback() {
   done
   if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
     # Interrupted between the stop and the rename, the replaced container still has its name.
-    if { ! container_exists "${PREVIOUS_CONTAINER_NAME}" || sudo "${DOCKER_BIN}" rename "${PREVIOUS_CONTAINER_NAME}" "${CONTAINER_NAME}"; } \
+    found=0; container_exists "${PREVIOUS_CONTAINER_NAME}" || found=$?
+    if (( found != 2 )) \
+      && { (( found == 1 )) || sudo "${DOCKER_BIN}" rename "${PREVIOUS_CONTAINER_NAME}" "${CONTAINER_NAME}"; } \
       && sudo "${DOCKER_BIN}" start "${CONTAINER_NAME}" >/dev/null \
       && wait_ready "${CONTAINER_NAME}" "${PREVIOUS_PORT}"; then
       echo "Rolled back: ${CONTAINER_NAME} runs the previous image ${PREVIOUS_IMAGE_ID} again." >&2
@@ -385,7 +413,9 @@ for extension_name in "${OWNED_EXTENSIONS[@]}"; do
 done
 
 # Stop the bind-mounted live container before mutating Extensions underneath it, and keep it for the rollback.
-if container_exists "${CONTAINER_NAME}"; then
+found=0; container_exists "${CONTAINER_NAME}" || found=$?
+require_answer "${found}"
+if (( found == 0 )); then
   PREVIOUS_IMAGE_ID="$(sudo "${DOCKER_BIN}" inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
   PREVIOUS_PORT="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" | sed -n 's/^A1111_PORT=//p')"
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
@@ -394,6 +424,11 @@ DEPLOY_PHASE=replacing
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
   sudo "${DOCKER_BIN}" stop -t "${STOP_TIMEOUT}" "${CONTAINER_NAME}" >/dev/null
   sudo "${DOCKER_BIN}" rename "${CONTAINER_NAME}" "${PREVIOUS_CONTAINER_NAME}"
+fi
+# With host networking another server on the port would answer the readiness and smoke checks for the new container.
+if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+  echo "ERROR: port ${PORT} is in use by something other than ${CONTAINER_NAME}; choose another PORT or stop it." >&2
+  exit 1
 fi
 
 for extension_name in "${OWNED_EXTENSIONS[@]}"; do
@@ -409,6 +444,7 @@ DOCKER_ARGS=(
   -d
   --init
   --name "${CONTAINER_NAME}"
+  --label "${DEPLOY_LABEL}"
   --cpuset-cpus "${CPUSET_CPUS}"
   --restart unless-stopped
   --gpus all
@@ -437,6 +473,12 @@ DOCKER_ARGS=(
   -e HF_XET_CACHE=/models/hf/xet
   -e TORCH_HOME=/models/local/torch
 )
+# Switches without a deploy default reach the container only when the caller sets them.
+for name in OPENCLAW_FUSED_GEGLU OPENCLAW_NHWC_GROUPNORM OPENCLAW_GENERATION_PROFILE_CACHE_MAX OPENCLAW_TORCHAO_CACHE_MAX_BYTES OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN; do
+  if [[ -v "${name}" ]]; then
+    DOCKER_ARGS+=(-e "${name}=${!name}")
+  fi
+done
 for mount in "${HOST_DIR_MOUNTS[@]}"; do
   DOCKER_ARGS+=(-v "${HOST_ROOT}/${mount%%:*}:/opt/stable-diffusion-webui/${mount#*:}")
 done
@@ -454,8 +496,6 @@ DOCKER_ARGS+=(
   -v "${HOST_ROOT}/config/generation-last:/opt/stable-diffusion-webui/generation-last"
 )
 
-# From here a container named CONTAINER_NAME is the new one: the replaced one was renamed above.
-NEW_CONTAINER_CREATED=1
 if ! sudo "$DOCKER_BIN" run "${DOCKER_ARGS[@]}" "${TARGET_IMAGE_ID}" >/dev/null; then
   observed_image_id="$(sudo "$DOCKER_BIN" inspect "${CONTAINER_NAME}" --format '{{.Image}}' 2>/dev/null || true)"
   observed_status="$(sudo "$DOCKER_BIN" inspect "${CONTAINER_NAME}" --format '{{.State.Status}}' 2>/dev/null || true)"
