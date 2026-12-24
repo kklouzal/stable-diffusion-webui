@@ -243,8 +243,7 @@ def _mutation_epochs() -> tuple[tuple[str, int], ...]:
 
 
 def _bypass_reason(model: Any, x: Any, approximation: int) -> str | None:
-    # Decode only: encoding samples a posterior, so a capture-only invocation would consume an
-    # extra RNG result on the cold path. Encode stays eager until its RNG state is a tested graph input.
+    # Decode only. Encodes stay eager; the img2img init cache (modules/processing.py) reuses a repeated one.
     if not _ENABLED:
         return "disabled"
     if approximation != 0:

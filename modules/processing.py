@@ -432,11 +432,10 @@ class StableDiffusionProcessing:
         transformed = [transformer({"jpg": row})["midas_in"] for row in source_rows]
         midas_in = torch.from_numpy(np.stack(transformed)).to(device=shared.device)
 
-        # Full VAE encoding can sample the posterior. Keep the draw even when resize mode 3
-        # supplies a different diffusion grid than the source image's encoded grid.
-        encoded = images_tensor_to_samples(source_image * 0.5 + 0.5, approximation_indexes.get(opts.sd_vae_encode_method))
-        target_size = encoded.shape[2:] if latent_image is None else latent_image.shape[2:]
         batch_size = self.batch_size if latent_image is None else latent_image.shape[0]
+        if latent_image is None:
+            latent_image = images_tensor_to_samples(source_image * 0.5 + 0.5, approximation_indexes.get(opts.sd_vae_encode_method))
+        target_size = latent_image.shape[2:]
         midas_in = midas_in.expand(batch_size, -1, -1, -1)
         depth = self.sd_model.depth_model(midas_in)
         conditioning = torch.nn.functional.interpolate(depth, size=target_size, mode="bicubic", align_corners=False)
@@ -2071,17 +2070,8 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         # what that Python override computes.
         if openclaw_cuda_graphs.instance_overrides(vae, "encode") or openclaw_cuda_graphs.instance_overrides(vae.encoder, "forward"):
             return "vae_encoder_override"
-        conditioning_key = self.sampler.conditioning_key
-        # Full LDM and SD3 encodes sample a Gaussian posterior. TAESD supplies the init latent directly, but an
-        # LDM inpaint condition still calls the full encoder; Depth2Img uses TAESD for that encode as well.
-        ldm_kl = getattr(sys.modules.get("ldm.models.autoencoder"), "AutoencoderKL", ())
-        ldm_encoder = isinstance(vae, ldm_kl)
-        if opts.sd_vae_encode_method != "TAESD" and (ldm_encoder or getattr(model, "is_sd3", False)):
-            return "stochastic_vae_encoder"
-        if ldm_encoder and conditioning_key in {"hybrid", "concat"} and not isinstance(model, LatentDepth2ImageDiffusion):
-            return "stochastic_vae_encoder"
         # UnCLIP's augmentation samples noise even at the configured noise level of zero.
-        if conditioning_key == "crossattn-adm" and getattr(model, "noise_augmentor", None) is not None:
+        if self.sampler.conditioning_key == "crossattn-adm" and getattr(model, "noise_augmentor", None) is not None:
             return "stochastic_image_conditioning"
         return None
 

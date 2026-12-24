@@ -232,28 +232,16 @@ def test_depth_conditioning_preserves_batch_rows_and_latent_grid(monkeypatch, dt
     monkeypatch.setattr(shared, "device", torch.device("cpu"), raising=False)
     monkeypatch.setattr(processing, "opts", SimpleNamespace(sd_vae_encode_method="Full"))
     monkeypatch.setattr(devices, "unet_needs_upcast", False)
-    encoded = []
 
-    def sample_posterior(image, approximation):
-        encoded.append((image, approximation))
-        return torch.rand(len(image), 4, 3, 4)
+    def no_encode(*args):
+        raise AssertionError("the depth map takes its grid from the init latent")
 
-    monkeypatch.setattr(processing, "images_tensor_to_samples", sample_posterior)
+    monkeypatch.setattr(processing, "images_tensor_to_samples", no_encode)
     horizontal = torch.linspace(-1, 1, 32).expand(3, 24, -1)
     vertical = torch.linspace(-0.5, 0.25, 24)[None, :, None].expand(3, -1, 32)
     source = torch.stack([horizontal, vertical, torch.ones_like(horizontal)]).to(dtype)
-    latents = torch.zeros(3, 4, *target)
-    rng = torch.get_rng_state()
-    try:
-        actual = p.img2img_image_conditioning(source, latents)
-        after = torch.get_rng_state()
-        torch.set_rng_state(rng)
-        torch.rand(3, 4, 3, 4)
-        assert torch.equal(torch.get_rng_state(), after)
-    finally:
-        torch.set_rng_state(rng)
+    actual = p.img2img_image_conditioning(source, torch.zeros(3, 4, *target))
 
-    assert len(encoded) == 1 and torch.equal(encoded[0][0], source * 0.5 + 0.5)
     assert actual.shape == (3, 1, *target)
     transform = processing.AddMiDaS(model_type="dpt_hybrid")
     for index, image in enumerate(source[:2]):

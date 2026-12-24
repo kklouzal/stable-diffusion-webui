@@ -245,14 +245,14 @@ def test_hypertile_vae_encodes_every_request_without_overwriting_plain_cache(har
 
 
 @pytest.mark.parametrize(("family", "method", "conditioning_key", "bypass_reason"), [
-    ("ldm", "Full", "crossattn", "stochastic_vae_encoder"),
+    ("ldm", "Full", "crossattn", None),
     ("ldm", "TAESD", "crossattn", None),
-    ("ldm", "TAESD", "hybrid", "stochastic_vae_encoder"),
-    ("sd3", "Full", "crossattn", "stochastic_vae_encoder"),
+    ("ldm", "TAESD", "hybrid", None),
+    ("sd3", "Full", "crossattn", None),
     ("sd3", "TAESD", "crossattn", None),
     ("unclip", "TAESD", "crossattn-adm", "stochastic_image_conditioning"),
 ])
-def test_sampled_init_and_conditioning_are_not_reused(harness, monkeypatch, family, method, conditioning_key, bypass_reason):
+def test_only_sampled_conditioning_is_not_reused(harness, monkeypatch, family, method, conditioning_key, bypass_reason):
     if family == "ldm":
         from ldm.models.autoencoder import AutoencoderKL
 
