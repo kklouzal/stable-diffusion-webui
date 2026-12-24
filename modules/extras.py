@@ -118,6 +118,14 @@ def _merge_checkpoints(primary_model_name, secondary_model_name, tertiary_model_
     filename_generator, theta_func1, theta_func2 = theta_funcs[interp_method]
     shared.state.job_count = (1 if theta_func1 else 0) + (1 if theta_func2 else 0)
 
+    def merge_weights(theta0, theta1):
+        """theta_func2 computed in float32 and rounded to the checkpoints' dtype once, not after each operation."""
+        dtype = torch.promote_types(theta0.dtype, theta1.dtype)
+        if not dtype.is_floating_point:
+            return theta_func2(theta0, theta1, multiplier)
+        working_dtype = torch.promote_types(dtype, torch.float32)
+        return theta_func2(theta0.to(working_dtype), theta1.to(working_dtype), multiplier).to(dtype)
+
     if not primary_model_name:
         return fail("Failed: Merging requires a primary model.")
 
@@ -192,14 +200,14 @@ def _merge_checkpoints(primary_model_name, secondary_model_name, tertiary_model_
                     raise RuntimeError("When merging instruct-pix2pix model with a normal one, A must be the instruct-pix2pix model.")
 
                 if a.shape[1] == 8 and b.shape[1] == 4:#If we have an Instruct-Pix2Pix model...
-                    theta_0[key][:, 0:4, :, :] = theta_func2(a[:, 0:4, :, :], b, multiplier)#Merge only the vectors the models have in common.  Otherwise we get an error due to dimension mismatch.
+                    theta_0[key][:, 0:4, :, :] = merge_weights(a[:, 0:4, :, :], b)#Merge only the vectors the models have in common.  Otherwise we get an error due to dimension mismatch.
                     result_is_instruct_pix2pix_model = True
                 else:
                     assert a.shape[1] == 9 and b.shape[1] == 4, f"Bad dimensions for merged layer {key}: A={a.shape}, B={b.shape}"
-                    theta_0[key][:, 0:4, :, :] = theta_func2(a[:, 0:4, :, :], b, multiplier)
+                    theta_0[key][:, 0:4, :, :] = merge_weights(a[:, 0:4, :, :], b)
                     result_is_inpainting_model = True
             else:
-                theta_0[key] = theta_func2(a, b, multiplier)
+                theta_0[key] = merge_weights(a, b)
 
             theta_0[key] = to_half(theta_0[key], save_as_half)
 
@@ -262,6 +270,10 @@ def _merge_checkpoints(primary_model_name, secondary_model_name, tertiary_model_
         metadata["format"] = "pt"
 
     if save_metadata and add_merge_recipe:
+        merged_models = [info for info in (primary_model_info, secondary_model_info, tertiary_model_info) if info]
+        for checkpoint_info in merged_models:
+            checkpoint_info.calculate_shorthash()  # the recipe names the models by hash
+
         merge_recipe = {
             "type": "webui", # indicate this model was merged with webui's built-in merger
             "primary_model_hash": primary_model_info.sha256,
@@ -280,21 +292,15 @@ def _merge_checkpoints(primary_model_name, secondary_model_name, tertiary_model_
 
         sd_merge_models = {}
 
-        def add_model_metadata(checkpoint_info):
-            checkpoint_info.calculate_shorthash()
-            sd_merge_models[checkpoint_info.sha256] = {
+        for checkpoint_info in merged_models:
+            # With --no-hashing there is no hash: the name keeps the models apart.
+            sd_merge_models[checkpoint_info.sha256 or checkpoint_info.name] = {
                 "name": checkpoint_info.name,
                 "legacy_hash": checkpoint_info.hash,
                 "sd_merge_recipe": checkpoint_info.metadata.get("sd_merge_recipe", None)
             }
 
             sd_merge_models.update(checkpoint_info.metadata.get("sd_merge_models", {}))
-
-        add_model_metadata(primary_model_info)
-        if secondary_model_info:
-            add_model_metadata(secondary_model_info)
-        if tertiary_model_info:
-            add_model_metadata(tertiary_model_info)
 
         metadata["sd_merge_recipe"] = json.dumps(merge_recipe)
         metadata["sd_merge_models"] = json.dumps(sd_merge_models)
