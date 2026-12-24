@@ -1318,6 +1318,17 @@ def network_reset_cached_weight(self: Union[torch.nn.Conv2d, torch.nn.Linear]):
     self.network_bias_backup = None
 
 
+def network_reset_before_load(self, state_dict, prefix):
+    """Forget the layer's merged networks before a checkpoint is loaded into it. Loads are not strict: a parameter the
+    checkpoint lacks keeps its value, so the merged weights, or a bias that a network created, must not stay behind as
+    the new base."""
+    if getattr(self, "network_current_names", ()):
+        weight, bias = ("in_proj_weight", "in_proj_bias") if isinstance(self, torch.nn.MultiheadAttention) else ("weight", "bias")
+        if f"{prefix}{weight}" not in state_dict or (getattr(self, bias, None) is not None and f"{prefix}{bias}" not in state_dict):
+            network_restore_weights_from_backup(self)
+    network_reset_cached_weight(self)
+
+
 def network_loaded_weight_signature(net, text_encoder=True, unet=True):
     """Identity of network net's merged contribution: its source, multipliers, dyn dim and the merge implementation.
     A layer's modules use only one of the multipliers (network.is_text_encoder_key), so a layer's signature names only
@@ -1758,10 +1769,10 @@ def network_Linear_forward(self, input):
     return originals.Linear_forward(self, input)
 
 
-def network_Linear_load_state_dict(self, *args, **kwargs):
-    network_reset_cached_weight(self)
+def network_Linear_load_state_dict(self, state_dict, prefix, *args, **kwargs):
+    network_reset_before_load(self, state_dict, prefix)
 
-    return originals.Linear_load_state_dict(self, *args, **kwargs)
+    return originals.Linear_load_state_dict(self, state_dict, prefix, *args, **kwargs)
 
 
 def network_Conv2d_forward(self, input):
@@ -1773,10 +1784,10 @@ def network_Conv2d_forward(self, input):
     return originals.Conv2d_forward(self, input)
 
 
-def network_Conv2d_load_state_dict(self, *args, **kwargs):
-    network_reset_cached_weight(self)
+def network_Conv2d_load_state_dict(self, state_dict, prefix, *args, **kwargs):
+    network_reset_before_load(self, state_dict, prefix)
 
-    return originals.Conv2d_load_state_dict(self, *args, **kwargs)
+    return originals.Conv2d_load_state_dict(self, state_dict, prefix, *args, **kwargs)
 
 
 def network_GroupNorm_prepare(self):
@@ -1797,10 +1808,10 @@ def network_GroupNorm_forward(self, input):
     return originals.GroupNorm_forward(self, input)
 
 
-def network_GroupNorm_load_state_dict(self, *args, **kwargs):
-    network_reset_cached_weight(self)
+def network_GroupNorm_load_state_dict(self, state_dict, prefix, *args, **kwargs):
+    network_reset_before_load(self, state_dict, prefix)
 
-    return originals.GroupNorm_load_state_dict(self, *args, **kwargs)
+    return originals.GroupNorm_load_state_dict(self, state_dict, prefix, *args, **kwargs)
 
 
 def network_LayerNorm_forward(self, input):
@@ -1812,10 +1823,10 @@ def network_LayerNorm_forward(self, input):
     return originals.LayerNorm_forward(self, input)
 
 
-def network_LayerNorm_load_state_dict(self, *args, **kwargs):
-    network_reset_cached_weight(self)
+def network_LayerNorm_load_state_dict(self, state_dict, prefix, *args, **kwargs):
+    network_reset_before_load(self, state_dict, prefix)
 
-    return originals.LayerNorm_load_state_dict(self, *args, **kwargs)
+    return originals.LayerNorm_load_state_dict(self, state_dict, prefix, *args, **kwargs)
 
 
 def network_MultiheadAttention_forward(self, query, key, value, *args, **kwargs):
@@ -1835,10 +1846,10 @@ def network_MultiheadAttention_forward(self, query, key, value, *args, **kwargs)
     return originals.MultiheadAttention_forward(self, query, key, value, *args, **kwargs)
 
 
-def network_MultiheadAttention_load_state_dict(self, *args, **kwargs):
-    network_reset_cached_weight(self)
+def network_MultiheadAttention_load_state_dict(self, state_dict, prefix, *args, **kwargs):
+    network_reset_before_load(self, state_dict, prefix)
 
-    return originals.MultiheadAttention_load_state_dict(self, *args, **kwargs)
+    return originals.MultiheadAttention_load_state_dict(self, state_dict, prefix, *args, **kwargs)
 
 
 def process_network_files(names: list[str] | None, available: dict, aliases: dict, forbidden: dict):

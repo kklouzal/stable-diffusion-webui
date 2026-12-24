@@ -41,6 +41,8 @@ class NetworkModuleHada(network.NetworkModule):
         else:
             if len(w1b.shape) == 4:
                 output_shape += w1b.shape[2:]
+            elif orig_weight.ndim == 4 and w1a.size(0) * w1b.size(1) == orig_weight.numel():
+                output_shape = list(orig_weight.shape)  # LyCORIS stores a kernel's w1b/w2b flat: (rank, in * k * k)
             updown1 = lyco_helpers.rebuild_conventional(w1a, w1b, output_shape)
 
         if self.t2 is not None:

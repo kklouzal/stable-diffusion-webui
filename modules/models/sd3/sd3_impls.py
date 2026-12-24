@@ -4,7 +4,6 @@ import torch
 import math
 import einops
 from modules.models.sd3.mmdit import MMDiT
-from PIL import Image
 
 
 #################################################################################################
@@ -41,9 +40,6 @@ class ModelSamplingDiscreteFlow(torch.nn.Module):
     def calculate_denoised(self, sigma, model_output, model_input):
         sigma = sigma.view(sigma.shape[:1] + (1,) * (model_output.ndim - 1))
         return model_input - model_output * sigma
-
-    def noise_scaling(self, sigma, noise, latent_image, max_denoise=False):
-        return sigma * noise + (1.0 - sigma) * latent_image
 
 
 class BaseModel(torch.nn.Module):
@@ -82,37 +78,6 @@ class BaseModel(torch.nn.Module):
         return self.diffusion_model.dtype
 
 
-class CFGDenoiser(torch.nn.Module):
-    """Helper for applying CFG Scaling to diffusion outputs"""
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
-    def forward(self, x, timestep, cond, uncond, cond_scale):
-        # Run cond and uncond in a batch together
-        batched = self.model.apply_model(torch.cat([x, x]), torch.cat([timestep, timestep]), c_crossattn=torch.cat([cond["c_crossattn"], uncond["c_crossattn"]]), y=torch.cat([cond["y"], uncond["y"]]))
-        # Then split and apply CFG Scaling
-        pos_out, neg_out = batched.chunk(2)
-        scaled = neg_out + (pos_out - neg_out) * cond_scale
-        return scaled
-
-
-_SD3_PREVIEW_FACTORS = (
-    (-0.0645,  0.0177,  0.1052), ( 0.0028,  0.0312,  0.0650),
-    ( 0.1848,  0.0762,  0.0360), ( 0.0944,  0.0360,  0.0889),
-    ( 0.0897,  0.0506, -0.0364), (-0.0020,  0.1203,  0.0284),
-    ( 0.0855,  0.0118,  0.0283), (-0.0539,  0.0658,  0.1047),
-    (-0.0057,  0.0116,  0.0700), (-0.0412,  0.0281, -0.0039),
-    ( 0.1106,  0.1171,  0.1220), (-0.0248,  0.0682, -0.0481),
-    ( 0.0815,  0.0846,  0.1207), (-0.0120, -0.0055, -0.0867),
-    (-0.0749, -0.0634, -0.0456), (-0.1418, -0.1457, -0.1259),
-)
-
-
-def _sd3_preview_factors(device, dtype):
-    return torch.as_tensor(_SD3_PREVIEW_FACTORS, device=device, dtype=dtype)
-
-
 class SD3LatentFormat:
     """Latents are slightly shifted from center - this class must be called after VAE Decode to correct for the shift"""
     def __init__(self):
@@ -124,52 +89,6 @@ class SD3LatentFormat:
 
     def process_out(self, latent):
         return (latent / self.scale_factor) + self.shift_factor
-
-    def decode_latent_to_preview(self, x0):
-        """Quick RGB approximate preview of sd3 latents"""
-        latent = x0[0].permute(1, 2, 0).to(dtype=torch.float32)
-        latent_image = latent @ _sd3_preview_factors(latent.device, latent.dtype)
-
-        latents_ubyte = (((latent_image + 1) / 2)
-                            .clamp(0, 1)  # change scale from -1..1 to 0..1
-                            .mul(0xFF)  # to 0..255
-                            .to(device="cpu", dtype=torch.uint8))
-
-        return Image.fromarray(latents_ubyte.numpy())
-
-
-#################################################################################################
-### K-Diffusion Sampling
-#################################################################################################
-
-
-def append_dims(x, target_dims):
-    """Appends dimensions to the end of a tensor until it has target_dims dimensions."""
-    dims_to_append = target_dims - x.ndim
-    return x[(...,) + (None,) * dims_to_append]
-
-
-def to_d(x, sigma, denoised):
-    """Converts a denoiser output to a Karras ODE derivative."""
-    return (x - denoised) / append_dims(sigma, x.ndim)
-
-
-@torch.no_grad()
-def sample_euler(model, x, sigmas, extra_args=None):
-    """Implements Algorithm 2 (Euler steps) from Karras et al. (2022)."""
-    extra_args = {} if extra_args is None else extra_args
-    s_in = x.new_ones([x.shape[0]])
-    from modules import devices
-    with devices.autocast():
-        for i in range(len(sigmas) - 1):
-            sigma_hat = sigmas[i]
-            denoised = model(x, sigma_hat * s_in, **extra_args)
-            d = to_d(x, sigma_hat, denoised)
-            dt = sigmas[i + 1] - sigma_hat
-            # Euler method
-            x = x + d * dt
-    return x
-
 
 #################################################################################################
 ### VAE
@@ -377,8 +296,5 @@ class SDVAE(torch.nn.Module):
     def encode(self, image):
         from modules import devices
         with devices.autocast():
-            hidden = self.encoder(image)
-            mean, logvar = torch.chunk(hidden, 2, dim=1)
-            logvar = torch.clamp(logvar, -30.0, 20.0)
-            std = torch.exp(0.5 * logvar)
-            return mean + std * torch.randn_like(mean)
+            # The posterior mean: a sample would draw from the unseeded global generator.
+            return torch.chunk(self.encoder(image), 2, dim=1)[0]

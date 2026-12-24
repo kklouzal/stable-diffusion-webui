@@ -23,3 +23,25 @@ SDXL_CLIP_G = "conditioner.embedders.1.model.ln_final.weight"
 ])
 def test_guess_model_config_from_state_dict_by_family(state_dict, expected):
     assert config.guess_model_config_from_state_dict(dict(state_dict), "model.safetensors") == getattr(config, expected)
+
+
+@pytest.mark.parametrize("name,in_channels,scaling", [
+    ("config_sdxl", 4, "EpsScaling"), ("config_sdxlv", 4, "VScaling"), ("config_sdxl_inpainting", 9, "EpsScaling"), ("config_sdxl_refiner", 4, "EpsScaling"),
+    ("config_default", 4, None), ("config_inpainting", 9, None), ("config_instruct_pix2pix", 8, None),
+])
+def test_the_detected_config_builds_a_model(initialize, name, in_channels, scaling):
+    """As load_model does, with the weights on the meta device. The v-prediction, inpainting and refiner configs did not
+    fit the installed sgm, so none of those checkpoints could be loaded."""
+    from modules import sd_disable_initialization, sd_models
+
+    model_config = sd_models.load_model_config(getattr(config, name))
+    if "cond_stage_config" in model_config["params"]:
+        model_config["params"]["cond_stage_config"] = "__is_unconditional__"  # its tokenizer would be downloaded
+    with sd_disable_initialization.DisableInitialization(disable_clip=True), sd_disable_initialization.InitializeOnMeta():
+        model = sd_models.instantiate_from_config(model_config)
+
+    assert model.model.diffusion_model.input_blocks[0][0].weight.shape[1] == in_channels
+    assert model.first_stage_model.decoder.conv_out.weight.shape[0] == 3
+    if scaling is not None:
+        assert type(model.denoiser.scaling).__name__ == scaling
+        assert not isinstance(model.first_stage_model, torch.nn.Identity) and model.conditioner.embedders

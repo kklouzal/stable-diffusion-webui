@@ -152,3 +152,21 @@ def test_unet_alias_compatibility_rejects_incomplete_conflicting_group(load, tmp
     safetensors.torch.save_file(tensors, on_disk.filename)
     with pytest.raises(ValueError, match="conflicting lora_down.weight"):
         load({target: torch.nn.Linear(4, 4)}, on_disk)
+
+
+def test_every_diffusers_sd3_name_maps_to_a_layer(initialize):
+    """The text stream's q/k/v targets had a "." no layer name has, so those parts of an SD3 LoRA were dropped."""
+    import re
+
+    from modules import sd_models  # noqa: F401
+    from modules.models.sd3 import mmdit, sd3_model
+
+    transformer = mmdit.MMDiT(patch_size=2, in_channels=16, depth=2, input_size=None, pos_embed_max_size=8, num_patches=64, adm_in_channels=8, device="meta",
+                              context_embedder_config={"target": "torch.nn.Linear", "params": {"in_features": 8, "out_features": 128}})
+    layers = {"diffusion_model_" + name.replace(".", "_"): layer for name, layer in transformer.named_modules()}
+    mapping = dict(sd3_model.SD3Inferencer.diffusers_weight_mapping(SimpleNamespace(model=SimpleNamespace(depth=2))))
+
+    last_text_block_has_no_output = {"transformer.transformer_blocks.1.attn.to_add_out"}
+    unresolved = {name for name, target in mapping.items() if re.sub(r"(?<=_qkv)_[qkv]_proj$", "", target) not in layers}
+    assert unresolved == last_text_block_has_no_output
+    assert isinstance(layers["diffusion_model_joint_blocks_0_context_block_attn_qkv"], mmdit.QkvLinear)

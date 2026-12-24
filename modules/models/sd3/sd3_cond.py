@@ -6,7 +6,7 @@ import typing
 from transformers import CLIPTokenizer, T5TokenizerFast
 
 from modules import shared, devices, modelloader, sd_hijack_clip, prompt_parser
-from modules.models.sd3.other_impls import SDClipModel, SDXLClipG, T5XXLModel, SD3Tokenizer
+from modules.models.sd3.other_impls import SDClipModel, SDXLClipG, T5XXLModel
 
 
 class SafetensorsMapping(typing.Mapping):
@@ -164,8 +164,6 @@ class Sd3T5(torch.nn.Module):
 class SD3Cond(torch.nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-
-        self.tokenizer = SD3Tokenizer()
 
         with torch.no_grad():
             self.clip_g = SDXLClipG(CLIPG_CONFIG, device="cpu", dtype=devices.dtype)

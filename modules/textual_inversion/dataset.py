@@ -105,7 +105,7 @@ class PersonalizedBase(Dataset):
 
             if use_weight and alpha_channel is not None:
                 channels, *latent_size = latent_sample.shape
-                weight_img = alpha_channel.resize(latent_size)
+                weight_img = alpha_channel.resize(latent_size[::-1])  # PIL sizes are (width, height)
                 npweight = np.array(weight_img).astype(np.float32)
                 #Repeat for every channel in the latent sample
                 weight = torch.tensor([npweight] * channels).reshape([channels] + latent_size)

@@ -19,6 +19,7 @@ from scripts.enums import (
 from scripts.ipadapter.ipadapter_model import ImageEmbed
 from modules import devices, lowvram, openclaw_cache_epochs, openclaw_cuda_graphs, openclaw_layout_folds, rng, shared, scripts, sd_unet_row_memo
 from modules.sd_hijack_unet import th
+from modules.sd_samplers_common import encode_first_stage_mean
 
 from ldm.modules.diffusionmodules.openaimodel import UNetModel
 from ldm.modules.diffusionmodules.upscaling import AbstractLowScaleModel as LdmAbstractLowScaleModel
@@ -448,9 +449,7 @@ class UnetHook(nn.Module):
 
                 def encode(images):
                     return torch.stack([
-                        model.get_first_stage_encoding(
-                            model.encode_first_stage(torch.unsqueeze(img, 0).to(device=devices.device))
-                        )[0].to(img.device)
+                        encode_first_stage_mean(model, torch.unsqueeze(img, 0).to(device=devices.device))[0].to(img.device)
                         for img in images
                     ])
 

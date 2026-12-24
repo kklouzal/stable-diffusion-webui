@@ -114,6 +114,14 @@ def samples_to_image_grid(samples, approximation=None):
     return images.image_grid([single_sample_to_image(sample, approximation) for sample in samples])
 
 
+def encode_first_stage_mean(model, image):
+    """The latent of an image in [-1, 1]: the mean of the VAE's posterior where the model returns a distribution (ldm).
+    ldm's get_first_stage_encoding would sample it from the unseeded global generator, so the same request and seed gave
+    another latent. SDXL's and SD3's encoders return the mean themselves."""
+    posterior = model.encode_first_stage(image)
+    return model.get_first_stage_encoding(posterior if isinstance(posterior, torch.Tensor) else posterior.mode())
+
+
 def images_tensor_to_samples(image, approximation=None, model=None):
     '''image[0, 1] -> latent'''
     if approximation is None:
@@ -132,17 +140,12 @@ def images_tensor_to_samples(image, approximation=None, model=None):
         image = (image.to(shared.device) * 2 - 1).to(dtype=devices.dtype_vae)
         if len(image) > 1:
             try:
-                x_latent = model.get_first_stage_encoding(model.encode_first_stage(image))
+                x_latent = encode_first_stage_mean(model, image)
             except torch.cuda.OutOfMemoryError:
                 devices.torch_gc()
-                x_latent = torch.stack([
-                    model.get_first_stage_encoding(
-                        model.encode_first_stage(torch.unsqueeze(img, 0))
-                    )[0]
-                    for img in image
-                ])
+                x_latent = torch.stack([encode_first_stage_mean(model, torch.unsqueeze(img, 0))[0] for img in image])
         else:
-            x_latent = model.get_first_stage_encoding(model.encode_first_stage(image))
+            x_latent = encode_first_stage_mean(model, image)
 
     return x_latent
 

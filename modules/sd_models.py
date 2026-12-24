@@ -1269,6 +1269,14 @@ def send_model_to_trash(m):
         devices.torch_gc()
 
 
+def load_model_config(checkpoint_config, state_dict=None):
+    """The `model` section of a checkpoint's yaml, repaired, as plain containers: sgm tests isinstance(context_dim,
+    list), which an OmegaConf ListConfig (the refiner's context_dim) is not."""
+    sd_config = OmegaConf.load(checkpoint_config)
+    repair_config(sd_config, state_dict)
+    return OmegaConf.to_container(sd_config.model, resolve=True)
+
+
 def instantiate_from_config(config, state_dict=None):
     constructor = get_obj_from_str(config["target"])
 
@@ -1312,8 +1320,7 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, checkpoint_
 
     timer.record("find config")
 
-    sd_config = OmegaConf.load(checkpoint_config)
-    repair_config(sd_config, state_dict)
+    model_config = load_model_config(checkpoint_config, state_dict)
 
     timer.record("load config")
 
@@ -1324,7 +1331,7 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, checkpoint_
         with sd_disable_initialization.DisableInitialization(disable_clip=clip_is_included_into_sd or shared.cmd_opts.do_not_download_clip):
             with DisableFastModelLoadingForTorchAOQuant():
                 with sd_disable_initialization.InitializeOnMeta():
-                    sd_model = instantiate_from_config(sd_config.model, state_dict)
+                    sd_model = instantiate_from_config(model_config, state_dict)
 
     except Exception as e:
         errors.display(e, "creating model quickly", full_traceback=True)
@@ -1334,7 +1341,7 @@ def load_model(checkpoint_info=None, already_loaded_state_dict=None, checkpoint_
 
         with DisableFastModelLoadingForTorchAOQuant():
             with sd_disable_initialization.InitializeOnMeta():
-                sd_model = instantiate_from_config(sd_config.model, state_dict)
+                sd_model = instantiate_from_config(model_config, state_dict)
 
     sd_model.used_config = checkpoint_config
 

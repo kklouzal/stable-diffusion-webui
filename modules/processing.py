@@ -493,7 +493,7 @@ class StableDiffusionProcessing:
         )
 
         # Encode the new masked image using first stage of network.
-        conditioning_image = self.sd_model.get_first_stage_encoding(self.sd_model.encode_first_stage(conditioning_image))
+        conditioning_image = sd_samplers_common.encode_first_stage_mean(self.sd_model, conditioning_image)
 
         # Latent resize encodes the original pixels and stretches their latent representation.
         if getattr(self, "resize_mode", None) == 3 and conditioning_image.shape[-2:] != latent_image.shape[-2:]:

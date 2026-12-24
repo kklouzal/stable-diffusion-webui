@@ -100,34 +100,31 @@ class NetworkModuleLora(network.NetworkModule):
         is_linear = type(self.sd_module) in [torch.nn.Linear, torch.nn.modules.linear.NonDynamicallyQuantizableLinear, torch.nn.MultiheadAttention, modules.models.sd3.mmdit.QkvLinear, network.OpenCLIPTextProjection]
         is_conv = type(self.sd_module) in [torch.nn.Conv2d]
 
+        # Built without storage: the file's factor becomes the parameter below. Allocating and randomly initialising one
+        # that is overwritten at once took more than half of the time to parse a file.
         if is_linear:
             weight = weight.reshape(weight.shape[0], -1)
-            module = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False)
-        elif is_conv and key == "lora_down.weight" or key == "dyn_up":
+            module = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta")
+        elif is_conv and key == "lora_down.weight":
             if len(weight.shape) == 2:
                 weight = weight.reshape(weight.shape[0], -1, 1, 1)
 
             if weight.shape[2] != 1 or weight.shape[3] != 1:
-                module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], self.sd_module.kernel_size, self.sd_module.stride, self.sd_module.padding, bias=False)
+                module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], self.sd_module.kernel_size, self.sd_module.stride, self.sd_module.padding, bias=False, device="meta")
             else:
-                module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], (1, 1), bias=False)
+                module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], (1, 1), bias=False, device="meta")
         elif is_conv and key == "lora_mid.weight":
-            module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], self.sd_module.kernel_size, self.sd_module.stride, self.sd_module.padding, bias=False)
-        elif is_conv and key == "lora_up.weight" or key == "dyn_down":
-            module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], (1, 1), bias=False)
+            module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], self.sd_module.kernel_size, self.sd_module.stride, self.sd_module.padding, bias=False, device="meta")
+        elif is_conv and key == "lora_up.weight":
+            module = torch.nn.Conv2d(weight.shape[1], weight.shape[0], (1, 1), bias=False, device="meta")
         else:
             raise AssertionError(f'Lora layer {self.network_key} matched a layer with unsupported type: {type(self.sd_module).__name__}')
 
-        with torch.no_grad():
-            if weight.shape != module.weight.shape:
-                weight = weight.reshape(module.weight.shape)
-            module.weight.copy_(weight)
-
         # The factors keep the file's dtype: calc_updown computes the delta in float32, and rounding fp16/fp32 factors
         # to a bf16 devices.dtype first moved every merged weight away from the file's exact delta. forward() casts
-        # them to the activations' dtype where they are used.
-        module.to(device=devices.cpu, dtype=weight.dtype)
-        module.weight.requires_grad_(False)
+        # them to the activations' dtype where they are used. A copy: the file may be mapped, and is closed after parsing.
+        weight = weight.detach().reshape(module.weight.shape).to(devices.cpu, copy=True, memory_format=torch.contiguous_format)
+        module.weight = torch.nn.Parameter(weight, requires_grad=False)
 
         return module
 

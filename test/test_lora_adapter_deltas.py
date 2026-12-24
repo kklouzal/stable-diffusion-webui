@@ -58,6 +58,51 @@ def test_pointwise_convolution_accepts_an_equivalent_matrix_delta(lora_networks)
     assert torch.equal(delta, source[:, :, None, None])
 
 
+@pytest.mark.parametrize("dora", [False, True])
+@pytest.mark.parametrize("layer", [torch.nn.Linear(12, 8), torch.nn.Conv2d(12, 8, 1), torch.nn.Conv2d(12, 8, 3)], ids=["linear", "conv1x1", "conv3x3"])
+def test_loha_without_tucker_factors_matches_its_formula(lora_networks, layer, dora):
+    """LyCORIS stores the kernel dimensions of w1b/w2b flat; on 3x3 convolutions that failed the request."""
+    networks, key, rank, alpha = lora_networks, "diffusion_model_layer", 4, 2.0
+    generator = torch.Generator().manual_seed(3)
+    flat = layer.weight[0].numel()
+    a1, b1, a2, b2 = (torch.randn(shape, generator=generator) * 0.3 for shape in ((8, rank), (rank, flat), (8, rank), (rank, flat)))
+    tensors = {"hada_w1_a": a1, "hada_w1_b": b1, "hada_w2_a": a2, "hada_w2_b": b2, "alpha": torch.tensor(alpha)}
+    weight = layer.weight.detach().double()
+    expected = ((a1.double() @ b1.double()) * (a2.double() @ b2.double())).reshape(weight.shape) * alpha / rank
+    if dora:
+        per_input = (1, 12, *[1] * (weight.ndim - 2))
+        tensors["dora_scale"] = torch.rand(per_input, generator=generator) + 0.5
+        merged = weight + expected
+        expected = merged * tensors["dora_scale"].double() / merged.transpose(0, 1).flatten(1).norm(dim=1).reshape(per_input) - weight
+
+    adapter = _adapter(networks, networks.network_hada.NetworkModuleHada, layer, key, tensors)
+    delta, _ = networks.network_layer_delta(adapter, key, adapter.modules[key], layer.weight.detach())
+
+    torch.testing.assert_close(delta.double(), expected, atol=2e-6, rtol=0)
+
+
+def test_lora_factors_are_the_files_own_values(lora_networks):
+    """Bits (NaN payloads included), dtype and shape as stored; memory of their own; no random numbers spent on them."""
+    networks = lora_networks
+    down = torch.arange(-24, 24, dtype=torch.float32).reshape(2, 24).to(torch.bfloat16)
+    down.view(torch.int16)[0, 0] = 0x7F81  # a signalling NaN
+    linear = {"lora_up.weight": torch.ones(4, 4, dtype=torch.float16)[:, ::2], "lora_down.weight": down[:, :6]}
+    conv = {"lora_up.weight": torch.ones(4, 2, dtype=torch.float16), "lora_down.weight": down.reshape(2, 6, 2, 2)}
+    rng = torch.get_rng_state()
+
+    for layer, tensors, shapes in (
+        (torch.nn.Linear(6, 4), linear, ((4, 2), (2, 6))),
+        (torch.nn.Conv2d(6, 4, 2), {**conv, "lora_up.weight": conv["lora_up.weight"][:, :, None, None]}, ((4, 2, 1, 1), (2, 6, 2, 2))),
+    ):
+        rng = torch.get_rng_state()
+        module = _adapter(networks, networks.network_lora.NetworkModuleLora, layer, "layer", dict(tensors)).modules["layer"]
+        assert torch.equal(torch.get_rng_state(), rng)
+        for factor, source, shape in zip((module.up_model.weight, module.down_model.weight), (tensors["lora_up.weight"], tensors["lora_down.weight"]), shapes):
+            assert (factor.dtype, tuple(factor.shape), factor.device.type, factor.requires_grad) == (source.dtype, shape, "cpu", False)
+            assert factor.is_contiguous() and factor.data_ptr() != source.data_ptr()
+            assert torch.equal(factor.view(torch.int16), source.contiguous().view(torch.int16).reshape(shape))
+
+
 @pytest.mark.parametrize("kind", ["mha", "sd3"])
 @pytest.mark.parametrize("split", [False, True])
 def test_oft_rescales_output_rows_of_packed_or_split_attention(lora_networks, kind, split):
