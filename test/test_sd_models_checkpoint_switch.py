@@ -912,8 +912,7 @@ def test_fresh_checkpoint_with_a_changed_embedding_retires_before_commit(monkeyp
         created.append(model)
         return model
 
-    monkeypatch.setattr(sd_models.OmegaConf, "load", lambda _path: SimpleNamespace(model=None))
-    monkeypatch.setattr(sd_models, "repair_config", lambda _config, _state_dict: None)
+    monkeypatch.setattr(sd_models, "load_model_config", lambda *_args: {})
     monkeypatch.setattr(sd_models, "instantiate_from_config", instantiate)
     monkeypatch.setattr(ti.EmbeddingDatabase, "get_expected_shape", lambda _db: 2048)
     database = ti.EmbeddingDatabase()

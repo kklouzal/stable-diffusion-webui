@@ -297,8 +297,7 @@ def test_torchao_fresh_load_bypasses_meta_state_dict_loader(monkeypatch):
     calls = []
 
     monkeypatch.setattr(sd_models, "instantiate_from_config", lambda *_args, **_kwargs: model)
-    monkeypatch.setattr(sd_models, "repair_config", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(sd_models.OmegaConf, "load", lambda _config: SimpleNamespace(model="model-config"))
+    monkeypatch.setattr(sd_models, "load_model_config", lambda *_args: {})
     monkeypatch.setattr(sd_models, "set_model_type", lambda _model, _state_dict: setattr(_model, "is_sdxl", True))
     monkeypatch.setattr(sd_models, "set_model_fields", lambda _model: None)
     monkeypatch.setattr(sd_models, "weight_quant_storage_enabled", lambda backend, _model: backend is torchao_weight_quant.MXFP8)

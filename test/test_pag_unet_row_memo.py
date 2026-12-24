@@ -265,6 +265,7 @@ class Harness:
                 InterruptedException=Exception,
                 apply_refiner=lambda denoiser, sigma: False,
                 store_latent=lambda latent: None,
+                encode_first_stage_mean=lambda model, image: model.get_first_stage_encoding(model.encode_first_stage(image)),
             ),
             "modules.shared": self.shared,
             "modules.script_callbacks": self.script_callbacks,
