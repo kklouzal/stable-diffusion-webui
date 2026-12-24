@@ -199,14 +199,9 @@ def resolve_vae(checkpoint_file) -> VaeResolution:
 
 
 def load_vae_dict(filename, map_location):
-    vae_ckpt = sd_models.read_state_dict(filename, map_location=map_location)
-    mapped_source = os.path.splitext(filename)[1].lower() == ".safetensors" and not shared.opts.disable_mmap_load_safetensors
-    # Freeze file-backed CPU tensors before validation and in-place installation on the live VAE.
-    return {
-        key: value.clone() if mapped_source and value.device.type == "cpu" else value
-        for key, value in vae_ckpt.items()
-        if not key.startswith("loss") and key not in vae_ignore_keys
-    }
+    # Owned: an edit of the file cannot change the tensors between their validation and their installation on the live VAE.
+    vae_ckpt = sd_models.read_state_dict(filename, map_location=map_location, owned=True)
+    return {key: value for key, value in vae_ckpt.items() if not key.startswith("loss") and key not in vae_ignore_keys}
 
 
 def validate_vae_selection(vae_file, requires_external_vae, checkpoint_info):

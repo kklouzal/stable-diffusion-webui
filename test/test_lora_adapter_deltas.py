@@ -82,7 +82,7 @@ def test_loha_without_tucker_factors_matches_its_formula(lora_networks, layer, d
 
 
 def test_lora_factors_are_the_files_own_values(lora_networks):
-    """Bits (NaN payloads included), dtype and shape as stored; memory of their own; no random numbers spent on them."""
+    """Bits (NaN payloads included), dtype and shape as stored; no random numbers spent on them."""
     networks = lora_networks
     down = torch.arange(-24, 24, dtype=torch.float32).reshape(2, 24).to(torch.bfloat16)
     down.view(torch.int16)[0, 0] = 0x7F81  # a signalling NaN
@@ -99,7 +99,7 @@ def test_lora_factors_are_the_files_own_values(lora_networks):
         assert torch.equal(torch.get_rng_state(), rng)
         for factor, source, shape in zip((module.up_model.weight, module.down_model.weight), (tensors["lora_up.weight"], tensors["lora_down.weight"]), shapes):
             assert (factor.dtype, tuple(factor.shape), factor.device.type, factor.requires_grad) == (source.dtype, shape, "cpu", False)
-            assert factor.is_contiguous() and factor.data_ptr() != source.data_ptr()
+            assert factor.is_contiguous()
             assert torch.equal(factor.view(torch.int16), source.contiguous().view(torch.int16).reshape(shape))
 
 

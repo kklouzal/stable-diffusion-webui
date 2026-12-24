@@ -15,7 +15,7 @@ from safetensors.torch import save_file
 
 utils = importlib.import_module("extensions.sd-webui-controlnet.tests.utils", "utils")
 
-from modules import devices  # noqa: E402
+from modules import devices, shared  # noqa: E402
 from modules.processing import StableDiffusionProcessingTxt2Img  # noqa: E402
 from scripts.cldm import ControlNet, PlugableControlModel  # noqa: E402
 import scripts.controlnet as controlnet_script  # noqa: E402
@@ -23,7 +23,7 @@ from internal_controlnet.cache_contract import AtomicLRU  # noqa: E402
 from scripts.controlnet import Script  # noqa: E402
 from scripts.controlnet_model_guess import ControlModel, build_model_by_guess  # noqa: E402
 from scripts.enums import ControlModelType  # noqa: E402
-from scripts.hook import TorchCache, UnetHook, register_schedule  # noqa: E402
+from scripts.hook import ControlParams, TorchCache, UnetHook, register_schedule  # noqa: E402
 from scripts import controlnet_model_guess  # noqa: E402
 
 
@@ -423,21 +423,17 @@ class TestModelCacheSourceOwnership(unittest.TestCase):
         return Script.load_control_model(self.request, self.unet, "control").model.control_model
 
     def test_published_cpu_weights_stay_fixed_after_same_inode_edit(self):
-        backends = [False] + ([True] if controlnet_script.utils._supports_pread else [])
-        for supports_pread in backends:
-            with self.subTest(pread=supports_pread), \
-                    mock.patch.object(controlnet_script.utils, "_supports_pread", supports_pread), \
-                    mock.patch.object(controlnet_script, "build_model_by_guess", self.build):
-                save_file(self.weights, self.path)
-                inode = self.path.stat().st_ino
-                original = self.load()
-                self.assertIs(self.load(), original)
-                self.replace_weight_in_place()
-                self.assertEqual(self.path.stat().st_ino, inode)
-                self.assertTrue(torch.equal(original.state_dict()[self.weight_key], self.weights[self.weight_key]))
-                replacement = self.load()
-                self.assertIsNot(replacement, original)
-                self.assertTrue(torch.equal(replacement.state_dict()[self.weight_key], torch.full_like(self.weights[self.weight_key], 7)))
+        with mock.patch.object(controlnet_script, "build_model_by_guess", self.build):
+            save_file(self.weights, self.path)
+            inode = self.path.stat().st_ino
+            original = self.load()
+            self.assertIs(self.load(), original)
+            self.replace_weight_in_place()
+            self.assertEqual(self.path.stat().st_ino, inode)
+            self.assertTrue(torch.equal(original.state_dict()[self.weight_key], self.weights[self.weight_key]))
+            replacement = self.load()
+            self.assertIsNot(replacement, original)
+            self.assertTrue(torch.equal(replacement.state_dict()[self.weight_key], torch.full_like(self.weights[self.weight_key], 7)))
 
     def test_edit_during_model_build_does_not_publish_a_stale_cache_entry(self):
         save_file(self.weights, self.path)
@@ -579,6 +575,52 @@ class TestHiresCondsMarked(unittest.TestCase):
         script.before_hr(process)
         self.assertEqual(process.hr_uc[0][0].cond["crossattn"].shape[0], 78)
         self.assertIs(process.hr_uc[0][0], seen["uc"][0][0])
+
+
+class TestControlInterval(unittest.TestCase):
+    """A unit covers the sampler steps from its Starting to its Ending Control Step, whole steps for two-call samplers."""
+
+    def active_steps(self, sampler_name, calls_per_step, start, end, steps=16):
+        import k_diffusion.sampling
+        from modules import script_callbacks, sd_samplers_common
+        from modules.sd_sampler_step import sampler_step
+
+        unet = torch.nn.Module()
+        unet.forward = lambda x, **_kwargs: x
+        unit = ControlParams(
+            control_model=None, preprocessor={"name": "none"}, hint_cond=torch.zeros(1, 3, 8, 8), weight=1.0,
+            guidance_stopped=False, start_guidance_percent=start, stop_guidance_percent=end, advanced_weighting=None,
+            control_model_type=ControlModelType.ControlNet, hr_hint_cond=None, global_average_pooling=False,
+            soft_injection=False, cfg_injection=False)
+        net = UnetHook()
+        net.hook(model=unet, sd_ldm=types.SimpleNamespace(is_sdxl=False), control_params=[unit], process=types.SimpleNamespace(sample=lambda: None))
+        denoiser = types.SimpleNamespace(step=0, steps=steps, total_steps=steps * calls_per_step)
+        sampler = types.SimpleNamespace(stop_at=None)
+        seen = {}
+
+        def model(x, sigma, **_kwargs):
+            script_callbacks.cfg_denoiser_callback(script_callbacks.CFGDenoiserParams(
+                x, x, sigma, shared.state.sampling_step, shared.state.sampling_steps, None, None, denoiser))
+            seen.setdefault(sampler_step(denoiser), set()).add(not unit.guidance_stopped)
+            denoiser.step += 1
+            return x * 0.5
+
+        with mock.patch.multiple(shared.state, sampling_steps=steps, sampling_step=0):
+            try:
+                getattr(k_diffusion.sampling, sampler_name)(
+                    model, torch.ones(1, 1, 2, 2), torch.cat([torch.linspace(10, 0.5, steps), torch.zeros(1)]), disable=True,
+                    callback=lambda d: sd_samplers_common.Sampler.callback_state(sampler, d))
+            finally:
+                net.restore()
+        self.assertEqual(sorted(seen), list(range(steps)))
+        self.assertTrue(all(len(states) == 1 for states in seen.values()), "a step is covered in part")
+        return [step for step, states in seen.items() if True in states]
+
+    def test_steps_covered(self):
+        for sampler_name, calls_per_step in (("sample_euler", 1), ("sample_dpmpp_2m", 1), ("sample_heun", 2)):
+            for start, end in ((0, 1), (0, 0.5), (0.2, 1), (0.25, 0.5), (0, 0.0)):
+                with self.subTest(sampler=sampler_name, start=start, end=end):
+                    self.assertEqual(self.active_steps(sampler_name, calls_per_step, start, end), [i for i in range(16) if start <= i / 16 <= end])
 
 
 class TestPostProcessorsBindTheirUnit(unittest.TestCase):

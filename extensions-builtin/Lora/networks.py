@@ -629,7 +629,7 @@ def network_layer_for_key(layer_mapping, key):
     return key, layer
 
 
-def uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping, offsets):
+def uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping):
     """Recognize mixed native and Diffusers exports with two complete LoRA groups."""
     if not filename.lower().endswith(".safetensors") or not key.startswith("diffusion_model_") or len(aliases) != 2:
         return False
@@ -645,15 +645,7 @@ def uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, lay
     if schema not in (standard, standard | {"alpha"}) or any(group.keys() != schema for group in aliases.values()):
         return False
 
-    # Buffered deserialization does not preserve the mmap reader's file order.
-    if offsets is not None:
-        winners = {max(aliases, key=lambda stem: offsets[f"{stem}.{part}"]) for part in schema}
-        if len(winners) != 1:
-            return False
-        parts.update(aliases[next(iter(winners))])
-        return True
-
-    # The mmap reader's old per-part winner must be one complete group.
+    # The last tensor of each part in the file wins. The winners must be one complete group.
     return any(all(group[part] is tensor for part, tensor in parts.items()) for group in aliases.values())
 
 
@@ -661,17 +653,14 @@ def load_network(name, network_on_disk):
     filename = os.path.realpath(network_on_disk.filename)
     before = os.stat(filename)
     revision = cache.file_revision(before)
-    safetensors_source = filename.lower().endswith(".safetensors")
-    mmap_safetensors = safetensors_source and not shared.opts.disable_mmap_load_safetensors
     net = network.Network(name, network_on_disk)
     net.mtime = before.st_mtime
-    net.may_borrow_cpu_weights = mmap_safetensors
     net.source_signature = network_file_signature(filename)
     if net.source_signature is None:
         raise RuntimeError(f"LoRA {name}: unable to verify the source revision")
     net.source_key = network_source_key(network_on_disk, net.source_signature, filename)
 
-    sd = sd_models.read_state_dict(filename)
+    sd = sd_models.read_state_dict(filename, owned=True)
 
     # this should not be needed but is here as an emergency fix for an unknown error people are experiencing in 1.2.0
     if not hasattr(shared.sd_model, 'network_layer_mapping'):
@@ -768,19 +757,10 @@ def load_network(name, network_on_disk):
             aliases_by_layer[key].setdefault(stem, {})[network_part] = weight
         parts[network_part] = weight
 
-    offsets = None
-    if aliases_by_layer and safetensors_source and not mmap_safetensors:
-        from safetensors import safe_open
-
-        with safe_open(filename, framework="pt", device="cpu", backend="pread") as adapter:
-            offsets = {key: index for index, key in enumerate(adapter.offset_keys())}
-        if cache.file_revision(os.stat(filename)) != revision:
-            raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensor order")
-
     legacy_target_count = 0
     for key, aliases in aliases_by_layer.items():
         parts = matched_networks[key].w
-        if uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping, offsets):
+        if uses_legacy_unet_alias_precedence(filename, key, parts, aliases, is_sd2, layer_mapping):
             legacy_target_count += 1
             continue
         for group in aliases.values():
@@ -819,10 +799,7 @@ def load_network(name, network_on_disk):
 
     embeddings = {}
     for emb_name, data in bundle_embeddings.items():
-        embedding = textual_inversion.create_embedding_from_data(
-            data, emb_name, filename=network_on_disk.filename + "/" + emb_name,
-            source_may_be_mapped=net.may_borrow_cpu_weights,
-        )
+        embedding = textual_inversion.create_embedding_from_data(data, emb_name, filename=network_on_disk.filename + "/" + emb_name)
         embedding.loaded = None
         embedding.shorthash = BundledTIHash(name)
         embeddings[emb_name] = embedding
@@ -831,7 +808,7 @@ def load_network(name, network_on_disk):
         raise ValueError(f"LoRA {name}: no weights or bundled embeddings apply to the active model")
     if isinstance(network_on_disk, network.NetworkOnDisk):
         net.infotext_hash = network_on_disk.hash_for_source(filename, revision)
-    # CPU-mapped tensors can change until the last factor or embedding is copied. The hash must refer to that revision too.
+    # The tensors and the hash must belong to the revision that was checked first.
     if cache.file_revision(os.stat(filename)) != revision:
         raise RuntimeError(f"LoRA {name}: source changed while reading adapter tensors")
     net.source_revision = revision
@@ -1023,8 +1000,7 @@ def store_weights_backup(weight, source=None):
         return source.to(devices.cpu, copy=True)
 
     window = openclaw_lora_factor_transfers.current_window()
-    if (window is not None and type(weight) is torch.nn.Parameter
-            and not torch.is_grad_enabled() and network_lora.plain_pointwise_dispatch()):
+    if window is not None:
         backup = window.try_copy_backup(weight)
         if backup is not None:
             return backup
@@ -1164,17 +1140,16 @@ def network_apply_weights(self: Union[torch.nn.Conv2d, torch.nn.Linear, torch.nn
 def network_merge_loaded_deltas(self, network_layer_name, precise):
     """Return float32 (weight, bias) of layer self with every loaded network applied; None for an unchanged one.
 
-    Each network's delta is added to a float32 copy of the base (the checkpoint's own weight in `precise` when the
-    parameter is a rounded one, the fp16 master when fp8 storage keeps one) and the caller rounds the sum to the stored dtype once, as reference merges do (diffusers fuse_lora,
-    kohya-ss merge_lora, ComfyUI). Adding each delta into the bf16/fp8 weight in turn rounded W + delta once per
-    network, which swamps the small deltas of stacked LoRAs. A network that cannot be applied to this layer raises
-    (network_layer_delta): generating with some of a requested network's layers silently left out is never an
-    option. Callers hold no_grad and disable autocast.
+    The deltas are added to a float32 copy of the base and the caller rounds the sum to the stored dtype once, as
+    reference merges do (diffusers fuse_lora, kohya-ss merge_lora, ComfyUI). The base is the checkpoint's own weight in
+    `precise` when the parameter is a rounded one, or the fp16 master when fp8 storage keeps one. Adding each delta into
+    the bf16/fp8 weight in turn rounded W + delta once per network, which swamps the small deltas of stacked LoRAs. A
+    network that cannot be applied to this layer raises (network_layer_delta): generating with some of a requested
+    network's layers silently left out is never an option. Callers hold no_grad and disable autocast.
     """
     merged_weight = None
     merged_bias = None
-    pointwise_layer = False
-    owned_weight = False
+    products = {}  # plain LoRA modules that are not merged yet, by the part of the weight they change
     is_mha = isinstance(self, torch.nn.MultiheadAttention)
     is_packed = is_mha or isinstance(self, modules.models.sd3.mmdit.QkvLinear)
     weight_field = 'in_proj_weight' if is_mha else 'weight'
@@ -1190,41 +1165,45 @@ def network_merge_loaded_deltas(self, network_layer_name, precise):
         if module is not None and any(projections):
             raise RuntimeError(f"LoRA {net.name}: both packed and split q/k/v weights target {network_layer_name}")
 
-        weight = merged_weight
-        if weight is None:
-            pointwise_layer = (
-                type(self) is torch.nn.Linear and network_lora.plain_pointwise_dispatch()
-                and type(self.weight) is torch.nn.Parameter and self.weight.is_cuda
-                and self.weight.numel() >= network_lora._POINTWISE_MIN_ELEMENTS and getattr(self, "fp16_weight", None) is None
-            )
-            owned_weight = pointwise_layer
-            weight = network_merge_base(self, weight_field, precise)
-        if weight is None:
+        if merged_weight is None:
+            merged_weight = network_merge_base(self, weight_field, precise)
+        if merged_weight is None:
             raise RuntimeError(f"LoRA {net.name}: layer {network_layer_name} has no weight for this adapter")
-        if owned_weight and type(module) is network_lora.NetworkModuleLora:
-            try:
-                updated = network_lora.merge_into_owned_scratch(self, module, weight)
-            except Exception as e:
-                raise RuntimeError(f"LoRA {net.name} cannot be applied to layer {network_layer_name}: {e}") from e
-            if updated is not None:
-                merged_weight = updated
-                continue
+
+        parts = {None: module} if module is not None else {index: part for index, part in enumerate(projections) if part is not None}
+        if all(isinstance(part, network_lora.NetworkModuleLora) and part.is_plain_product(network_weight_part(merged_weight, index)) for index, part in parts.items()):
+            for index, part in parts.items():
+                products.setdefault(index, []).append((net, part))
+            continue
+
+        # The delta of the other modules may depend on the weight merged so far (DoRA, IA3).
+        network_merge_products(network_layer_name, merged_weight, products)
         if module is not None:
-            delta, bias_delta = network_layer_delta(net, network_layer_name, module, weight)
+            delta, bias_delta = network_layer_delta(net, network_layer_name, module, merged_weight)
         else:
-            delta, bias_delta = network_qkv_delta(net, network_layer_name, projections, weight)
-        # An overridden addition can return a plain tensor referencing storage its caller still holds.
-        # Only an ordinary ATen sum of plain operands proves the result is private again.
-        owned_weight = (
-            pointwise_layer and type(weight) is torch.Tensor and type(delta) is torch.Tensor
-            and network_lora.plain_pointwise_dispatch()
-        )
-        merged_weight = weight + delta
+            delta, bias_delta = network_qkv_delta(net, network_layer_name, projections, merged_weight)
+        merged_weight = merged_weight + delta
         if bias_delta is not None:
             bias = merged_bias if merged_bias is not None else network_merge_base(self, bias_field, precise)
-            merged_bias = network_merge_bias(net, network_layer_name, bias, bias_delta, weight.shape[0])
+            merged_bias = network_merge_bias(net, network_layer_name, bias, bias_delta, merged_weight.shape[0])
 
+    network_merge_products(network_layer_name, merged_weight, products)
     return merged_weight, merged_bias
+
+
+def network_weight_part(weight, index):
+    """The rows of the q, k or v projection (index 0, 1 or 2) in a combined weight; all of them for None."""
+    return weight if index is None else weight.chunk(3, 0)[index]
+
+
+def network_merge_products(network_layer_name, weight, products):
+    """Add the collected plain LoRA modules to `weight` in place, one product per part, and clear the collection."""
+    for index, entries in products.items():
+        try:
+            network_lora.merge_products(network_weight_part(weight, index), [module for _, module in entries])
+        except Exception as e:
+            raise RuntimeError(f"LoRA {', '.join(net.name for net, _ in entries)} cannot be applied to layer {network_layer_name}: {e}") from e
+    products.clear()
 
 
 def network_layer_delta(net, network_layer_name, module, weight):

@@ -48,7 +48,7 @@ class DepthAnythingV2Detector:
                     features=256,
                     out_channels=[256, 512, 1024, 1024],
                 ),
-                load_file(model_path),
+                load_file(model_path, backend="pread"),  # CUDA copies a mapped file at 0.2 GB/s
             )
             .to(device)
             .eval()

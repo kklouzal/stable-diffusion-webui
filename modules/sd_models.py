@@ -63,6 +63,17 @@ def remember_unet_checkpoint_weights(model, state_dict, filename):
             module.checkpoint_weights = CheckpointWeights(filename, state_dict.source_file_key, tensors)
 
 
+def own_unconverted_weights(model, state_dict):
+    """Replace the mapped tensors that load_state_dict would copy to CUDA in the dtype they have by copies in memory.
+
+    A conversion runs on the CPU and reads the mapping at 10-20 GB/s. Without one, CUDA reads the pages of the file
+    itself, at 0.2 GB/s on GB10 even when all of them are cached: 17 s for SDXL's float32 text encoders."""
+    for name, parameter in model.named_parameters():
+        tensor = state_dict.get(name)
+        if tensor is not None and parameter.is_cuda and tensor.device.type == "cpu" and tensor.dtype == parameter.dtype:
+            state_dict[name] = tensor.clone()
+
+
 def _state_dict_cache_key(checkpoint_info, file_key):
     return (*file_key, getattr(checkpoint_info, "sha256", None))
 
@@ -341,17 +352,18 @@ def read_metadata_from_safetensors(filename):
         return res
 
 
-def read_state_dict(checkpoint_file, print_global_state=False, map_location=None):
+def read_state_dict(checkpoint_file, print_global_state=False, map_location=None, owned=False):
+    """The tensors of a checkpoint, VAE or adapter file, safetensors ones in the order of their data.
+
+    CPU tensors of a safetensors file borrow the mapped file, which can still be edited and is read page by page, unless
+    `owned` is set or the "Disable memmapping" option is on. `owned` is far faster for many small tensors that are kept:
+    copying 2.6 GB of LoRA factors out of the mapping took 6.8 s, reading them 0.5 s."""
     _, extension = os.path.splitext(checkpoint_file)
     if extension.lower() == ".safetensors":
         device = map_location or shared.weight_load_location or devices.get_optimal_device_name()
 
-        if not shared.opts.disable_mmap_load_safetensors:
-            pl_sd = safetensors.torch.load_file(checkpoint_file, device=device)
-        else:
-            with open(checkpoint_file, 'rb') as file:
-                pl_sd = safetensors.torch.load(file.read())
-            pl_sd = {k: v.to(device) for k, v in pl_sd.items()}
+        backend = "pread" if owned or shared.opts.disable_mmap_load_safetensors else "mmap"
+        pl_sd = safetensors.torch.load_file(checkpoint_file, device=device, backend=backend)
     else:
         pl_sd = torch.load(checkpoint_file, map_location=map_location or shared.weight_load_location)
 
@@ -772,6 +784,8 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
     # A model that held fp8 weights is loaded in fp16 (above), so its weights are not one rounding of the checkpoint's.
     mapped = getattr(state_dict, "mapped", False) and source_file_key is not None and not devices.fp8
     remember_unet_checkpoint_weights(model, state_dict if mapped else None, checkpoint_info.filename)
+    if getattr(state_dict, "mapped", False):
+        own_unconverted_weights(model, state_dict)
     model.load_state_dict(state_dict, strict=False)
     timer.record("apply weights to model")
 

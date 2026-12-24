@@ -81,7 +81,7 @@ def test_torchao_alternate_checkpoint_uses_fresh_uncached_load(monkeypatch):
     fresh_model.sd_checkpoint_info = SimpleNamespace(filename="alternate.safetensors")
     model_data = _patch_torchao_reload_path(monkeypatch, old_model, fresh_checkpoint_reload=True)
     alternate = SimpleNamespace(filename="alternate.safetensors")
-    state_dict = {"state_dict": "fresh alternate"}
+    state_dict = {"weight": torch.zeros(1)}
     load_calls = []
     undo_calls = []
 
@@ -525,7 +525,7 @@ def test_torchao_forced_reload_drops_unet_and_vae_graphs_before_releasing_the_ol
 
     monkeypatch.setattr(sd_models.openclaw_cuda_graphs, "mutable_runtime_boundary", lambda reason, details=None: events.append(("unet", reason)) or Boundary())
     monkeypatch.setattr(sd_models.openclaw_vae_decode_graphs, "invalidate", lambda reason: events.append(("vae", reason)))
-    monkeypatch.setattr(sd_models, "read_state_dict", lambda filename: {"state_dict": "fresh"})
+    monkeypatch.setattr(sd_models, "read_state_dict", lambda filename: {"weight": torch.zeros(1)})
     monkeypatch.setattr(sd_models.sd_hijack.model_hijack, "undo_hijack", lambda model: events.append("undo_old_model"))
 
     def load_model(checkpoint_info, *, already_loaded_state_dict, checkpoint_config):

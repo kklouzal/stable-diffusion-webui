@@ -336,8 +336,7 @@ class Script(scripts.Script, metaclass=(
         model_path = source_revision[0]
 
         logger.info(f"Loading model: {model}")
-        # Some builders assign source tensors as parameters instead of copying them.
-        state_dict = load_state_dict(model_path, owned_safetensors=True)
+        state_dict = load_state_dict(model_path)
         # build_model_by_guess reconstructs a 'difference' model against the UNet's base weights.
         depends_on_checkpoint = 'difference' in state_dict and unet is not None
         control_model = build_model_by_guess(state_dict, unet, model_path)

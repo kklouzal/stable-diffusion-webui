@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 import struct
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -633,8 +634,8 @@ def test_checkpoint_replacement_during_read_does_not_certify_old_weights(monkeyp
     first_key = model.checkpoint_file_key
     read_state_dict = sd_models.read_state_dict
 
-    def replace_while_reading(filename):
-        data = read_state_dict(filename)
+    def replace_while_reading(filename, **kwargs):
+        data = read_state_dict(filename, **kwargs)
         replacement = tmp_path / "replacement.safetensors"
         save_file(_checkpoint("replacement", 3)[1], replacement)
         os.replace(replacement, filename)
@@ -645,6 +646,60 @@ def test_checkpoint_replacement_during_read_does_not_certify_old_weights(monkeyp
         sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
     assert model.checkpoint_file_key == first_key
 
+
+def test_tensors_that_need_no_conversion_leave_the_mapping_before_cuda_copies_them(tmp_path):
+    path = tmp_path / "mapped.safetensors"
+    save_file({name: torch.full((4,), value, dtype=dtype) for value, (name, dtype) in enumerate(
+        (("same", torch.float32), ("converted", torch.float16), ("on_cpu", torch.float32), ("unused", torch.float32)))}, path)
+    mapped = sd_models._CheckpointStateDict(sd_models.safetensors.torch.load_file(path), None, True)
+    state_dict = mapped.copy()
+    parameters = {"same": (True, torch.float32), "converted": (True, torch.bfloat16), "on_cpu": (False, torch.float32), "missing": (True, torch.float32)}
+    model = SimpleNamespace(named_parameters=lambda: ((name, SimpleNamespace(is_cuda=cuda, dtype=dtype)) for name, (cuda, dtype) in parameters.items()))
+
+    sd_models.own_unconverted_weights(model, state_dict)
+
+    assert state_dict.keys() == mapped.keys()
+    assert {name for name in mapped if state_dict[name] is not mapped[name]} == {"same"}
+    assert state_dict["same"].data_ptr() != mapped["same"].data_ptr() and torch.equal(state_dict["same"], mapped["same"])
+    # The fresh load does the same for each tensor while it installs it.
+    loaders = (sd_models.sd_disable_initialization.LoadStateDictOnMeta(tensors, device) for tensors, device in (
+        (mapped, torch.device("cuda")), (mapped, torch.device("cpu")), (dict(mapped), torch.device("cuda"))))
+    assert [loader.own_weights for loader in loaders] == [True, False, False]
+
+
+def test_unet_layers_remember_only_a_mapped_checkpoints_tensors(monkeypatch, tmp_path):
+    _environment(monkeypatch, torch.device("cpu"), unified=False)
+    monkeypatch.setattr(sd_models, "checkpoints_loaded", sd_models.collections.OrderedDict())
+    monkeypatch.setattr(shared, "weight_load_location", "cpu")
+    info, weights = _checkpoint("checkpoint", 2)
+    path = tmp_path / info.filename
+    save_file(weights, path)
+    info.filename = str(path)
+    model = TinySD()
+    layer = model.model.diffusion_model[0]
+
+    for disable_mmap in (False, True):
+        monkeypatch.setitem(shared.opts.data, "disable_mmap_load_safetensors", disable_mmap)
+        parsed = sd_models.get_checkpoint_state_dict(info, sd_models.Timer())
+        assert parsed.mapped is not disable_mmap
+        sd_models.load_model_weights(model, info, parsed, sd_models.Timer())
+        remembered = getattr(layer, "checkpoint_weights", None)
+        if disable_mmap:
+            assert remembered is None
+        else:
+            assert (remembered.filename, remembered.file_key) == (str(path), parsed.source_file_key)
+            assert torch.equal(remembered.tensors["weight"], weights["model.diffusion_model.0.weight"])
+        sd_models.checkpoints_loaded.clear()
+
+
+def test_read_ahead_requests_every_byte_of_the_file_once(monkeypatch, tmp_path):
+    path = tmp_path / "file"
+    path.write_bytes(bytes(3 * 128 * 1024 + 5))
+    requests, done = [], threading.Event()
+    monkeypatch.setattr(os, "posix_fadvise", lambda _fd, offset, length, advice: requests.append((offset, length, advice)) or offset + length < path.stat().st_size or done.set())
+    sd_models.read_ahead(str(path))
+    assert done.wait(10)
+    assert requests == [(offset, 128 * 1024, os.POSIX_FADV_WILLNEED) for offset in range(0, path.stat().st_size, 128 * 1024)]
 
 
 def _edit_mapped_fp32_tensor(path, name, value):

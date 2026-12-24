@@ -193,17 +193,17 @@ class SD3Cond(torch.nn.Module):
 
         if 'text_encoders.clip_g.transformer.text_model.embeddings.position_embedding.weight' not in state_dict:
             clip_g_file = modelloader.load_file_from_url(CLIPG_URL, model_dir=clip_path, file_name="clip_g.safetensors")
-            with safetensors.safe_open(clip_g_file, framework="pt") as file:
+            with safetensors.safe_open(clip_g_file, framework="pt", backend="pread") as file:
                 self.clip_g.transformer.load_state_dict(SafetensorsMapping(file))
 
         if 'text_encoders.clip_l.transformer.text_model.embeddings.position_embedding.weight' not in state_dict:
             clip_l_file = modelloader.load_file_from_url(CLIPL_URL, model_dir=clip_path, file_name="clip_l.safetensors")
-            with safetensors.safe_open(clip_l_file, framework="pt") as file:
+            with safetensors.safe_open(clip_l_file, framework="pt", backend="pread") as file:
                 self.clip_l.transformer.load_state_dict(SafetensorsMapping(file), strict=False)
 
         if self.t5xxl and 'text_encoders.t5xxl.transformer.encoder.embed_tokens.weight' not in state_dict:
             t5_file = modelloader.load_file_from_url(T5_URL, model_dir=clip_path, file_name="t5xxl_fp16.safetensors")
-            with safetensors.safe_open(t5_file, framework="pt") as file:
+            with safetensors.safe_open(t5_file, framework="pt", backend="pread") as file:
                 self.t5xxl.transformer.load_state_dict(SafetensorsMapping(file), strict=False)
 
     def encode_embedding_init_text(self, init_text, nvpt):

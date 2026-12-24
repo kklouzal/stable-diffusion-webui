@@ -47,157 +47,99 @@ def bf16_lora(lora_networks, monkeypatch):
     return networks
 
 
-def _pointwise_cuda(networks):
-    if not torch.cuda.is_available():
-        pytest.skip("the fused LoRA update requires CUDA")
-    lora = networks.network_lora
-    gb10 = lora.openclaw_gb10_triton
-    if not gb10.torch_build_supported() or not gb10.device_supported(torch.cuda.current_device()) or lora._pointwise_kernel_config() is None:
-        pytest.skip("the fused LoRA update requires the qualified GB10 runtime")
-    return lora
+MERGE_DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))]
 
 
-def test_dense_pointwise_publication_matches_aten_and_honors_adapter_override(bf16_lora, monkeypatch):
+@pytest.mark.parametrize("device", MERGE_DEVICES)
+@pytest.mark.parametrize("kind", ["linear", "conv1x1", "conv3x3 channels_last"])
+def test_plain_adapters_join_into_one_product_between_the_others(bf16_lora, monkeypatch, device, kind):
+    """The factors of consecutive plain adapters are joined. An adapter whose delta depends on the weight (DoRA) or whose
+    delta an extension computes its own way still sees, and is added to, the weight merged so far."""
     networks = bf16_lora
-    _pointwise_cuda(networks)
-    layer = torch.nn.Linear(1280, 1280, device="cuda", bias=False, dtype=torch.float32)
-    layer.network_layer_name = "diffusion_model_dense"
-    base = layer.weight.detach().clone()
     g = torch.Generator().manual_seed(154)
-    nets = [
-        _lora(networks, layer, f"n{i}", _grid((1280, 8), g), _grid((8, 1280), g), alpha, multiplier)
-        for i, (alpha, multiplier) in enumerate(((2.96, 0.7), (8.0, -0.35), (8.0, 0.2)))
-    ]
-    rebound_delta = nets[0].modules[layer.network_layer_name].calc_updown
-    monkeypatch.setattr(nets[2].modules[layer.network_layer_name], "calc_updown", rebound_delta)
+    kernel = {"linear": (), "conv1x1": (1, 1), "conv3x3 channels_last": (3, 3)}[kind]
+    if kernel:
+        layer = torch.nn.Conv2d(6, 8, kernel, bias=False, device=device)
+        layer.to(memory_format=torch.channels_last if "channels_last" in kind else torch.contiguous_format)
+    else:
+        layer = torch.nn.Linear(6, 8, bias=False, device=device)
+    layer.network_layer_name = "diffusion_model_dense"
+    base = _grid(layer.weight.shape, g).float().to(device) * 64
+    with torch.no_grad():
+        layer.weight.copy_(base)
+
+    def adapter(name, multiplier, **extra):
+        rank = 2
+        up, down = _grid((8, rank, *[1] * len(kernel)), g), _grid((rank, 6, *kernel), g)
+        w = {"lora_up.weight": up, "lora_down.weight": down, "alpha": torch.tensor(1.0), **extra}
+        return _add_module(networks, _net(networks, name, multiplier), layer, w, networks.network_lora.NetworkModuleLora)
+
+    magnitude = base.flatten(1).norm(dim=1).reshape(-1, *[1] * (base.ndim - 1)).cpu()
+    nets = [adapter("a", 0.5), adapter("b", -0.25), adapter("dora", 1.0, dora_scale=magnitude), adapter("c", 0.5), adapter("own", 1.0), adapter("d", 0.25)]
+    own = nets[4].modules[layer.network_layer_name]
+    own_delta = own.calc_updown
+    monkeypatch.setattr(own, "calc_updown", lambda weight: (own_delta(weight)[0] * 2, None))
+    expected = base
     with torch.no_grad(), networks.devices.ieee_matmul_precision():
-        expected = base
         for net in nets:
             expected = expected + net.modules[layer.network_layer_name].calc_updown(expected)[0]
 
-    calls = []
-    reference_delta = networks.network_layer_delta
-
-    def record_reference(net, *args):
-        calls.append(net.name)
-        return reference_delta(net, *args)
-
-    monkeypatch.setattr(networks, "network_layer_delta", record_reference)
+    joined = []
+    merge_products = networks.network_lora.merge_products
+    monkeypatch.setattr(networks.network_lora, "merge_products", lambda weight, modules: joined.append([m.network.name for m in modules]) or merge_products(weight, modules))
     networks._set_loaded_networks(nets)
     networks.network_apply_weights(layer)
-    assert calls == [nets[2].name]
-    assert torch.equal(layer.weight.detach().view(torch.int32), expected.view(torch.int32))
+    assert joined == [["a", "b"], ["c"], ["d"]]
+    # DoRA's norm is not exact, so everything after it may differ in the last bits.
+    torch.testing.assert_close(layer.weight.detach(), expected, rtol=1e-6, atol=1e-6)
 
     networks._set_loaded_networks([])
     networks.network_apply_weights(layer)
-    assert torch.equal(layer.weight.detach().view(torch.int32), base.view(torch.int32))
+    assert torch.equal(layer.weight.detach(), base)
 
 
-def test_dense_pointwise_preserves_fp32_edge_bits_and_masked_tail(bf16_lora):
-    lora = _pointwise_cuda(bf16_lora)
-    kernel, extern_libs = lora._pointwise_kernel_config()
-    # Include signed zero, subnormal boundaries, infinities and distinct quiet/signaling NaN payloads.
-    encodings = (
-        0, 0x80000000, 1, 0x80000001, 0x7FFFFF, 0x807FFFFF, 0x800000, 0x80800000,
-        0x3F800001, 0xBF800001, 0x7F800000, 0xFF800000, 0x7F801234, 0xFF802345, 0x7FC03456, 0xFFC04567,
-    )
-    bits = torch.tensor([n if n < 2**31 else n - 2**32 for n in encodings], dtype=torch.int32, device="cuda")
-    elements = 1281 * 1281
-    expected_base = bits.repeat_interleave(bits.numel()).repeat(elements // bits.numel() ** 2 + 1)[:elements].view(torch.float32)
-    delta = bits.repeat(elements // bits.numel() + 1)[:elements].view(torch.float32)
-    weight = expected_base.clone()
-    block = lora._POINTWISE_BLOCK
-    for scale, multiplier in ((0.37, -0.7), (1.0, -0.0), (2.0**-126, 0.7)):
-        expected = expected_base + (delta * scale) * multiplier
-        weight.copy_(expected_base)
-        kernel[((elements + block - 1) // block,)](
-            weight, delta, elements, lora._scalar_bits(scale), lora._scalar_bits(multiplier), BLOCK=block,
-            num_warps=4, extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
-        )
-        assert torch.equal(weight.view(torch.int32), expected.view(torch.int32))
-
-
-def test_dense_pointwise_rollback_restores_previous_publication(bf16_lora, monkeypatch):
+@pytest.mark.parametrize("device", MERGE_DEVICES)
+def test_lora_merges_into_the_checkpoints_own_precision(bf16_lora, monkeypatch, tmp_path, device):
+    """The bf16 parameter is a rounding of the checkpoint's fp16 weight. The merge starts from the fp16 one, so the result
+    is the exact sum rounded once; without networks the parameter gets its own bits back."""
     networks = bf16_lora
-    lora = _pointwise_cuda(networks)
-    size = 1280
-    layer = torch.nn.Linear(size, size, device="cuda", bias=False, dtype=torch.float32)
+    checkpoint = tmp_path / "model.safetensors"
+    checkpoint.write_bytes(b"first revision")
+    g = torch.Generator().manual_seed(7)
+    source = torch.randn(64, 48, generator=g).to(torch.float16)
+    source_bias = torch.randn(64, generator=g).to(torch.float16)
+    layer = torch.nn.Linear(48, 64, dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        layer.weight.copy_(source)
+        layer.bias.copy_(source_bias)
+    loaded = layer.weight.detach().clone()
     layer.network_layer_name = "diffusion_model_dense"
-    _publish_layers(networks, monkeypatch, layer)
-    g = torch.Generator().manual_seed(170)
-    previous = _lora(networks, layer, "previous", _grid((size, 2), g), _grid((2, size), g), 2.0, 0.35)
-    replacement = _lora(networks, layer, "replacement", _grid((size, 2), g), _grid((2, size), g), 2.0, 0.7)
-    malformed = _lora(networks, layer, "malformed", _grid((size, 1), g), _grid((1, 1), g), 1.0, 0.5)
-    published_weight = layer.weight
-    networks._publish_applied_state([previous])
-    expected = published_weight.detach().clone()
-    published_key = networks._applied_state_key
+    sd_models = networks.sd_models
+    file_key = networks.cache.file_cache_key(str(checkpoint))
+    layer.checkpoint_weights = sd_models.CheckpointWeights(str(checkpoint), file_key, {"weight": source, "bias": source_bias})
 
-    selected = []
-    try_fused = lora.merge_into_owned_scratch
+    up, down = _grid((64, 4), g), _grid((4, 48), g)
+    nets = [_lora(networks, layer, "a", up, down, 4, 0.5), _lora(networks, layer, "b", down.T[:, :4].repeat(2, 1)[:64], up.T[:, :48], 4, 0.25)]
+    exact = source.double() + sum(0.5 ** (i + 1) * (net.modules[layer.network_layer_name].up_model.weight.double() @ net.modules[layer.network_layer_name].down_model.weight.double()) for i, net in enumerate(nets))
+    networks._set_loaded_networks(nets)
+    networks.network_apply_weights(layer)
+    assert torch.equal(layer.weight.detach().cpu(), exact.to(torch.float32).to(torch.bfloat16))
+    assert torch.equal(layer.network_weights_backup, source) and layer.network_weights_backup.data_ptr() != source.data_ptr()
 
-    def track_fused(layer, module, weight):
-        updated = try_fused(layer, module, weight)
-        if updated is weight:
-            selected.append(module.network.name)
-        return updated
+    networks._set_loaded_networks([])
+    networks.network_apply_weights(layer)
+    assert torch.equal(layer.weight.detach(), loaded)
+    assert torch.equal(layer.bias.detach().cpu(), source_bias.to(torch.bfloat16))
 
-    monkeypatch.setattr(lora, "merge_into_owned_scratch", track_fused)
-    with pytest.raises(RuntimeError, match=r"LoRA malformed cannot be applied to layer diffusion_model_dense: delta shape"):
-        networks._publish_applied_state([replacement, malformed])
-
-    assert selected == ["replacement", "previous"]
-    assert networks.loaded_networks == [previous] and networks._applied_state_key == published_key
-    assert layer.weight is published_weight
-    assert torch.equal(layer.weight.detach().view(torch.int32), expected.view(torch.int32))
-
-
-def test_dense_pointwise_preserves_storage_held_by_overridden_addition(bf16_lora, monkeypatch):
-    networks = bf16_lora
-    lora = _pointwise_cuda(networks)
-    size = 1280
-    layer = torch.nn.Linear(size, size, device="cuda", bias=False, dtype=torch.float32)
-    layer.network_layer_name = "diffusion_model_dense"
-    _publish_layers(networks, monkeypatch, layer)
-    g = torch.Generator().manual_seed(176)
-    nets = [
-        _lora(networks, layer, name, _grid((size, 2), g), _grid((2, size), g), 2.0, 0.7)
-        for name in ("override", "fresh_sum", "fused")
-    ]
-    retained = torch.ones_like(layer.weight)
-    original_retained = retained.clone()
-
-    class AliasingDelta(torch.Tensor):
-        @classmethod
-        def __torch_function__(cls, func, types, args=(), kwargs=None):
-            if func in (torch.Tensor.add, torch.Tensor.__add__, torch.add):
-                return retained
-            return super().__torch_function__(func, types, args, kwargs)
-
-    aliasing_delta = torch.Tensor._make_subclass(AliasingDelta, torch.zeros_like(retained))
-    override = nets[0].modules[layer.network_layer_name]
-    monkeypatch.setattr(override, "calc_updown", lambda _weight: (aliasing_delta, None))
-
-    with torch.no_grad(), networks.devices.ieee_matmul_precision():
-        expected = retained
-        for net in nets[1:]:
-            expected = expected + net.modules[layer.network_layer_name].calc_updown(expected)[0]
-
-    selected = []
-    try_fused = lora.merge_into_owned_scratch
-
-    def track_fused(layer, module, weight):
-        updated = try_fused(layer, module, weight)
-        if updated is weight:
-            selected.append(module.network.name)
-        return updated
-
-    monkeypatch.setattr(lora, "merge_into_owned_scratch", track_fused)
-    assert networks._publish_applied_state(nets)
-
-    assert selected == ["fused"]
-    assert torch.equal(retained.view(torch.int32), original_retained.view(torch.int32))
-    assert torch.equal(layer.weight.detach().view(torch.int32), expected.view(torch.int32))
+    # A file that was edited since the load can no longer supply the base of a layer without a backup.
+    layer.network_weights_backup = layer.network_bias_backup = None
+    checkpoint.write_bytes(b"second, longer revision")
+    networks._set_loaded_networks(nets)
+    with pytest.raises(RuntimeError, match="Checkpoint source changed"):
+        networks.network_apply_weights(layer)
+    # A checkpoint in the parameter's own dtype has nothing to add.
+    layer.checkpoint_weights = sd_models.CheckpointWeights(str(checkpoint), None, {"weight": loaded.cpu()})
+    assert networks.checkpoint_weight(layer, "weight") is None
 
 
 def test_stacked_small_lora_deltas_are_not_swamped_by_bf16_rounding(bf16_lora):
@@ -709,8 +651,8 @@ def test_changing_one_multiplier_re_merges_only_the_layers_that_use_it(bf16_lora
         return (base.double() + multiplier * (up.double() @ down.double())).to(torch.bfloat16)
 
     merges = []
-    layer_delta = networks.network_layer_delta
-    monkeypatch.setattr(networks, "network_layer_delta", lambda net, name, *args: merges.append(name) or layer_delta(net, name, *args))
+    merge_products = networks.network_lora.merge_products
+    monkeypatch.setattr(networks.network_lora, "merge_products", lambda weight, modules: merges.extend(m.sd_key for m in modules) or merge_products(weight, modules))
 
     for net, merged in (
         (use(1.0, 1.0), [te_layer, unet_layer]),

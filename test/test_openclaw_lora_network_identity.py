@@ -1058,10 +1058,10 @@ def test_failed_bias_backup_does_not_publish_weight_backup(lora_networks, monkey
     adapter = _full_weight_adapter(networks, layer, "adapter", 1.0)
     store_backup = networks.store_weights_backup
 
-    def fail_bias_backup(weight):
+    def fail_bias_backup(weight, source=None):
         if weight is layer.bias:
             raise RuntimeError("injected bias backup failure")
-        return store_backup(weight)
+        return store_backup(weight, source)
 
     with monkeypatch.context() as patch:
         patch.setattr(networks, "store_weights_backup", fail_bias_backup)
@@ -1706,8 +1706,8 @@ def test_source_replacement_never_publishes_mismatched_lora_weights(lora_network
         else:
             read_state_dict = networks.sd_models.read_state_dict
 
-            def replace_during_read(filename):
-                weights = read_state_dict(filename)
+            def replace_during_read(filename, **kwargs):
+                weights = read_state_dict(filename, **kwargs)
                 replacement.replace(source)
                 return weights
 

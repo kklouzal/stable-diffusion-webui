@@ -56,7 +56,7 @@ def build_with_state_dict(build, state_dict, unused_keys=frozenset()):
     without allocating and randomly initializing the parameters the checkpoint overwrites.
 
     The model's tensors take the checkpoint's values with the model's dtypes and strides; checkpoint tensors that
-    already match are used as they are (they may be memory-mapped). The checkpoint must hold every key of the
+    already match are used as they are. The checkpoint must hold every key of the
     model's state dict, and its other keys must be exactly `unused_keys`: any other difference raises RuntimeError,
     as does a parameter shared by several modules (assigning would untie it). The module stays on the CPU, in the
     mode build() left it in.

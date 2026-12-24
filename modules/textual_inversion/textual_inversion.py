@@ -196,7 +196,6 @@ class EmbeddingDatabase:
         ext = ext.upper()
         source_key = cache.file_cache_key(path)
         image_file = ext in ('.PNG', '.WEBP', '.JXL', '.AVIF')
-        source_may_be_mapped = ext == '.SAFETENSORS'
         embedding = None
         try:
             if image_file:
@@ -207,20 +206,18 @@ class EmbeddingDatabase:
                 data, name = self.read_embedding_from_image(path, name, source_key[1])
             elif ext in ('.BIN', '.PT'):
                 data = torch.load(path, map_location="cpu")
-            elif source_may_be_mapped:
-                data = safetensors.torch.load_file(path, device="cpu")
+            elif ext == '.SAFETENSORS':
+                data = safetensors.torch.load_file(path, device="cpu", backend="pread")  # tensors that own their memory
             else:
                 return
 
             if data is not None:
-                embedding = create_embedding_from_data(
-                    data, name, filename=filename, filepath=path, source_may_be_mapped=source_may_be_mapped,
-                )
+                embedding = create_embedding_from_data(data, name, filename=filename, filepath=path)
         except Exception:
             _check_embedding_source(path, source_key)
             raise
 
-        # Both the vector copy and the separately read hash must describe this revision.
+        # Both the vector and the separately read hash must describe this revision.
         _check_embedding_source(path, source_key)
         if embedding is None:
             if not image_file:
@@ -370,12 +367,9 @@ def create_embedding(name, num_vectors_per_token, overwrite_old, init_text='*'):
     return fn
 
 
-def create_embedding_from_data(data, name, filename='unknown embedding file', filepath=None, *, source_may_be_mapped=False):
+def create_embedding_from_data(data, name, filename='unknown embedding file', filepath=None):
     def embedding_vector(tensor):
-        tensor = tensor.detach()
-        if source_may_be_mapped and tensor.device.type == 'cpu':
-            return tensor.to(devices.device, dtype=torch.float32, copy=True)
-        return tensor.to(devices.device, dtype=torch.float32)
+        return tensor.detach().to(devices.device, dtype=torch.float32)
 
     if 'string_to_param' in data:  # textual inversion embeddings
         param_dict = data['string_to_param']
@@ -409,10 +403,7 @@ def create_embedding_from_data(data, name, filename='unknown embedding file', fi
 
     embedding = Embedding(vec, name)
     for key in ('step', 'sd_checkpoint', 'sd_checkpoint_name'):
-        value = data.get(key)
-        if source_may_be_mapped and isinstance(value, torch.Tensor) and value.device.type == 'cpu':
-            value = value.clone()
-        setattr(embedding, key, value)
+        setattr(embedding, key, data.get(key))
     embedding.vectors = vectors
     embedding.shape = shape
 

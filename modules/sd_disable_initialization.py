@@ -231,6 +231,8 @@ class LoadStateDictOnMeta(ReplaceHelper):
         self.device = device
         self.weight_dtype_conversion = weight_dtype_conversion or {}
         self.default_dtype = self.weight_dtype_conversion.get('')
+        # CUDA must not read the pages of a mapped file: see sd_models.own_unconverted_weights.
+        self.own_weights = getattr(state_dict, "mapped", False) and torch.device(device).type == "cuda"
 
     def get_weight_dtype(self, key):
         key_first_term = key.partition('.')[0]
@@ -253,7 +255,7 @@ class LoadStateDictOnMeta(ReplaceHelper):
                 key = prefix + name
                 sd_param = sd.pop(key, None)
                 if sd_param is not None:
-                    sd_param = sd_param.to(dtype=self.get_weight_dtype(key))
+                    sd_param = sd_param.to(dtype=self.get_weight_dtype(key), copy=self.own_weights)
                     state_dict[key] = sd_param
                     used_param_keys.append(key)
 

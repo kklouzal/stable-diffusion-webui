@@ -33,7 +33,7 @@ def _integrated_device(index):
 def _eligible_factor(tensor):
     return (
         type(tensor) is torch.nn.Parameter and tensor.device.type == "cpu" and tensor.layout == torch.strided
-        and tensor.dtype in (torch.float16, torch.bfloat16) and tensor.ndim == 2 and tensor.is_contiguous()
+        and tensor.dtype in (torch.float16, torch.bfloat16) and tensor.is_contiguous()
         and not tensor.is_neg() and not tensor.requires_grad and tensor.storage_offset() == 0
     )
 
