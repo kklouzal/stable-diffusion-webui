@@ -238,7 +238,8 @@ class OpenposeModel(object):
             include_face=include_face,
             use_dw_pose=use_dw_pose,
             use_animal_pose=use_animal_pose,
-            json_pose_callback=json_pose_callback
+            json_pose_callback=json_pose_callback,
+            image_size=remove_pad(img).shape[:2],
         )), True
 
     def unload(self):

@@ -3,18 +3,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-import fnmatch
 import cv2
-
-import sys
 
 import numpy as np
 from modules import devices
-from einops import rearrange
 from annotator.annotator_path import models_path
 
 import torchvision
-from torchvision.models import MobileNet_V2_Weights
 from torchvision import transforms
 
 COLOR_BACKGROUND = (255,255,0)
@@ -24,14 +19,14 @@ COLOR_MOUTH = (255,255,255)
 COLOR_FACE = (0,255,0)
 COLOR_SKIN = (0,255,255)
 COLOR_CLOTHES = (255,0,255)
-PALETTE = [COLOR_BACKGROUND,COLOR_HAIR,COLOR_EYE,COLOR_MOUTH,COLOR_FACE,COLOR_SKIN,COLOR_CLOTHES]
+PALETTE = np.array([COLOR_BACKGROUND,COLOR_HAIR,COLOR_EYE,COLOR_MOUTH,COLOR_FACE,COLOR_SKIN,COLOR_CLOTHES], dtype=np.uint8)
 
 class UNet(nn.Module):
     def __init__(self):
         super(UNet, self).__init__()
         self.NUM_SEG_CLASSES = 7 # Background, hair, face, eye, mouth, skin, clothes
         
-        mobilenet_v2 = torchvision.models.mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V1)
+        mobilenet_v2 = torchvision.models.mobilenet_v2(weights=None)  # UNet.pth holds these weights too
         mob_blocks = mobilenet_v2.features
         
         # Encoder
@@ -165,8 +160,8 @@ class AnimeFaceSegment:
         img = Image.fromarray(input_image)
         with torch.no_grad():
             img = transform(img).unsqueeze(dim=0).to(self.device)
-            seg = self.model(img).squeeze(dim=0)
-            seg = seg.cpu().detach().numpy()
-            img = rearrange(seg,'h w c -> w c h')
-            img = [[PALETTE[np.argmax(val)] for val in buf]for buf in img]
-            return np.array(img).astype(np.uint8)
+            seg = self.model(img).squeeze(dim=0).cpu().numpy()
+        # The network ran at a short side of 512; the caller crops its padding off a map of the input's size.
+        height, width = input_image.shape[:2]
+        labels = cv2.resize(seg.argmax(axis=0).astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST_EXACT)
+        return PALETTE[labels]

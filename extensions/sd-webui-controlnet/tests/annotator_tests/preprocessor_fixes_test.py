@@ -130,6 +130,75 @@ class TestAnylineResolution(unittest.TestCase):
         np.testing.assert_array_equal(same, img)
         self.assertEqual(lineart_standard(img, res=min(img.shape[:2]))[0].shape, img.shape[:2])
 
+    def test_the_lineart_layer_is_blended_over_the_edge_map(self):
+        # Reference: ComfyUI-Anyline, which blends the two maps as fractions of 255.
+        from skimage import morphology
+
+        image = self.drawing(512, 512)
+        lines = self.lineart(image, 512).astype(np.float64) / 255
+        lines = lines * morphology.remove_small_objects(lines > 0, max_size=36, connectivity=1)
+        for name, edges in (("no edges", np.zeros((512, 512), np.uint8)), ("soft edges", cv2.GaussianBlur(image[:, :, 1], (0, 0), 2))):
+            with self.subTest(name), mock.patch.object(self.anyline, "model", lambda img, safe_steps=2, edges=edges: edges):
+                out = self.anyline(image, 512, slider_1=2)
+                base = np.repeat(edges[:, :, None], 3, axis=2) / 255
+                self.assertGreater(np.count_nonzero(lines), 1000)
+                self.assertLessEqual(np.abs(out - 255 * (1 - (1 - lines) * (1 - base))).max(), 0.51)
+
+
+class TestMapGeometry(unittest.TestCase):
+    """Preprocessors pad the input to a multiple of 64 and return the part that is the image."""
+
+    def test_anime_face_map_covers_the_image(self):
+        import torch
+        from annotator import anime_face_segment
+        from scripts.preprocessor.legacy import processor
+
+        class HalfSkin(torch.nn.Module):
+            # The left half of the image is class 0, the right half class 5.
+            def forward(self, x):
+                scores = torch.zeros(1, 7, *x.shape[2:])
+                scores[:, 5] = (x[:, 0] > 0.5) * 2.0
+                scores[:, 0] = 1.0
+                return scores
+
+        detector = anime_face_segment.AnimeFaceSegment()
+        detector.model, detector.device = HalfSkin(), torch.device("cpu")
+        preprocessor = Preprocessor.get_preprocessor("seg_anime_face")
+        with mock.patch.object(processor, "model_anime_face_segment", detector):
+            for (h, w), res in (((1024, 1360), 1024), ((768, 1000), 768), ((512, 680), 512)):
+                with self.subTest(h=h, w=w):
+                    image = np.zeros((h, w, 3), np.uint8)
+                    image[:, w // 2:] = 255
+                    out = np.asarray(preprocessor(image, res))
+                    self.assertEqual(out.shape, image.shape)
+                    np.testing.assert_array_equal(out[:, :w // 2 - 8], np.broadcast_to(anime_face_segment.PALETTE[0], (h, w // 2 - 8, 3)))
+                    np.testing.assert_array_equal(out[:, w // 2 + 8:], np.broadcast_to(anime_face_segment.PALETTE[5], (h, w - w // 2 - 8, 3)))
+
+    def test_anime_face_network_needs_no_other_weights(self):
+        from annotator import anime_face_segment
+
+        with mock.patch("torchvision.models._api.WeightsEnum.get_state_dict", side_effect=AssertionError("download")):
+            anime_face_segment.UNet()
+
+    def test_pose_json_describes_the_returned_map(self):
+        detected = []
+
+        def detect(detector, image, include_hand=False, include_face=False):
+            detected.append(image.shape[:2])
+            keypoints = [openpose.Keypoint(x=0.1 + 0.045 * i, y=0.1 + 0.045 * i) for i in range(18)]
+            return [openpose.HumanPoseResult(openpose.BodyResult(keypoints, 18.0, 18), None, None, None)]
+
+        for h, w in ((1024, 1024), (900, 1500), (1080, 1920)):
+            with self.subTest(h=h, w=w), mock.patch.object(openpose.OpenposeDetector, "detect_poses", detect):
+                poses = []
+                result = Preprocessor.get_preprocessor("openpose")(np.zeros((h, w, 3), np.uint8), h, json_pose_callback=poses.append)
+                pose_map = np.asarray(getattr(result, "value", result))
+                self.assertEqual((poses[0]["canvas_height"], poses[0]["canvas_width"]), pose_map.shape[:2])
+                people, _, height, width = openpose.decode_json_as_poses(poses[0])
+                for i, keypoint in enumerate(people[0].body.keypoints):  # the same pixel as in the padded image
+                    self.assertAlmostEqual(keypoint.x * width, (0.1 + 0.045 * i) * detected[-1][1], places=6)
+                    self.assertAlmostEqual(keypoint.y * height, (0.1 + 0.045 * i) * detected[-1][0], places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

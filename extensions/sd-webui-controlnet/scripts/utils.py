@@ -82,6 +82,21 @@ def get_unique_axis0(data):
     return arr[unique_idxs]
 
 
+def is_gray_map(x) -> bool:
+    """Whether the three channels of [H, W, 3] are equal."""
+    return bool((x[:, :, 0] == x[:, :, 1]).all() and (x[:, :, 0] == x[:, :, 2]).all())
+
+
+def count_unique_colors(x) -> int:
+    """Number of different pixels of [H, W, 3]."""
+    if x.dtype != np.uint8:
+        return len(get_unique_axis0(x.reshape(-1, 3)))
+    if is_gray_map(x):
+        return int(np.count_nonzero(cv2.calcHist([x], [0], None, [256], [0, 256])))
+    packed = x[:, :, 0].astype(np.uint32) | x[:, :, 1].astype(np.uint32) << 8 | x[:, :, 2].astype(np.uint32) << 16
+    return len(np.unique(packed))
+
+
 def align_dim_latent(x: int) -> int:
     """Align the pixel dimension (w/h) to latent dimension.
     Stable diffusion 1:8 ratio for latent/pixel, i.e.,

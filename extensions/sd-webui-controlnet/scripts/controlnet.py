@@ -20,7 +20,7 @@ from scripts import global_state, hook, external_code, controlnet_version, utils
 from scripts.controlnet_lora import bind_control_lora, unbind_control_lora
 from scripts.controlnet_lllite import clear_all_lllite
 from scripts.ipadapter.plugable_ipadapter import clear_all_ip_adapter
-from scripts.utils import load_state_dict, get_unique_axis0, align_dim_latent
+from scripts.utils import load_state_dict, count_unique_colors, is_gray_map, align_dim_latent
 from scripts.hook import ControlParams, UnetHook, HackedImageRNG
 from scripts.enums import (
     ControlModelType,
@@ -472,7 +472,7 @@ class Script(scripts.Script, metaclass=(
             if x.shape[0] != size[1] or x.shape[1] != size[0]:
                 new_size_is_smaller = (size[0] * size[1]) < (x.shape[0] * x.shape[1])
                 new_size_is_bigger = (size[0] * size[1]) > (x.shape[0] * x.shape[1])
-                unique_color_count = len(get_unique_axis0(x.reshape(-1, x.shape[2])))
+                unique_color_count = count_unique_colors(x)
                 is_one_pixel_edge = False
                 is_binary = False
                 if unique_color_count == 2:
@@ -488,8 +488,7 @@ class Script(scripts.Script, metaclass=(
                 # Few colors means a segmentation/color-coded map: keep the labels exact. A gray map (all channels
                 # equal) is an intensity map instead, e.g. a smooth low-contrast depth map with under 200 levels,
                 # which nearest-neighbour scaling would turn into visible steps.
-                is_gray = bool((x[:, :, 0] == x[:, :, 1]).all() and (x[:, :, 0] == x[:, :, 2]).all())
-                if 2 < unique_color_count < 200 and not is_gray:
+                if 2 < unique_color_count < 200 and not is_gray_map(x):
                     interpolation = cv2.INTER_NEAREST
                 elif new_size_is_smaller:
                     interpolation = cv2.INTER_AREA

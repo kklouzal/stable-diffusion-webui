@@ -273,7 +273,12 @@ class DynamicThresholdingTests(unittest.TestCase):
                 dt.step = 4
                 with self.subTest(dtype=dtype, percentile=percentile, sep=sep, start=start, measure=measure, phi=phi):
                     new = dt.dynthresh_from_relative(relative, uncond, 9.0)
-                    old = _legacy_dynthresh_from_relative(dt, relative, uncond, 9.0)
+                    # The legacy code shared one reference between the images of a batch unless channels were separate.
+                    old = torch.cat([_legacy_dynthresh_from_relative(dt, relative[i:i + 1], uncond[i:i + 1], 9.0) for i in range(2)])
+                    if dtype == torch.float64 and measure == "STD" and not sep:
+                        # The CPU's std() over everything and over one dimension differ in the last bit here.
+                        torch.testing.assert_close(new, old, rtol=1e-13, atol=1e-13)
+                        continue
                     self.assertTrue(torch.equal(self._bits(new), self._bits(old)))
 
     def test_dynthresh_propagates_non_finite_values_like_legacy(self):

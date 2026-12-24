@@ -36,9 +36,9 @@ class Infotext:
 
             assert isinstance(v, str), f"Expect string but got {v}."
             try:
-                for field, value in vars(ControlNetUnit.parse(v)).items():
-                    if field not in ControlNetUnit.infotext_fields():
-                        continue
+                unit = ControlNetUnit.parse(v)
+                for field in unit.written_infotext_fields():
+                    value = getattr(unit, field)
                     if value is None:
                         logger.debug(
                             f"InfoText: Skipping {field} because value is None."

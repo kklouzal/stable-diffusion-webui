@@ -139,10 +139,23 @@ def encode_poses_as_json(
     animals: List[AnimalPoseResult],
     canvas_height: int,
     canvas_width: int,
+    detected_size: Optional[Tuple[int, int]] = None,
 ) -> dict:
     """Encode the pose as a JSON compatible dict following openpose JSON output format:
     https://github.com/CMU-Perceptual-Computing-Lab/openpose/blob/master/doc/02_output.md
+
+    detected_size is the (height, width) the poses were detected at when that is the canvas with padding added at the
+    right and bottom. People's keypoints are relative to it (animals' are in pixels).
     """
+    detected_height, detected_width = detected_size or (canvas_height, canvas_width)
+
+    def to_canvas(keypoints):
+        if not keypoints or (detected_height, detected_width) == (canvas_height, canvas_width):
+            return keypoints
+        return [
+            keypoint and keypoint._replace(x=min(keypoint.x * detected_width / canvas_width, 1.0), y=min(keypoint.y * detected_height / canvas_height, 1.0))
+            for keypoint in keypoints
+        ]
 
     def compress_keypoints(
         keypoints: Union[List[Keypoint], None]
@@ -163,10 +176,10 @@ def encode_poses_as_json(
     return {
         "people": [
             {
-                "pose_keypoints_2d": compress_keypoints(pose.body.keypoints),
-                "face_keypoints_2d": compress_keypoints(pose.face),
-                "hand_left_keypoints_2d": compress_keypoints(pose.left_hand),
-                "hand_right_keypoints_2d": compress_keypoints(pose.right_hand),
+                "pose_keypoints_2d": compress_keypoints(to_canvas(pose.body.keypoints)),
+                "face_keypoints_2d": compress_keypoints(to_canvas(pose.face)),
+                "hand_left_keypoints_2d": compress_keypoints(to_canvas(pose.left_hand)),
+                "hand_right_keypoints_2d": compress_keypoints(to_canvas(pose.right_hand)),
             }
             for pose in poses
         ],
@@ -425,6 +438,7 @@ class OpenposeDetector:
         use_dw_pose=False,
         use_animal_pose=False,
         json_pose_callback: Callable[[str], None] = None,
+        image_size: Optional[Tuple[int, int]] = None,
     ):
         """
         Detect and draw poses in the given image.
@@ -436,6 +450,7 @@ class OpenposeDetector:
             include_face (bool, optional): Whether to include face keypoints. Defaults to False.
             use_dw_pose (bool, optional): Whether to use DW pose detection algorithm. Defaults to False.
             json_pose_callback (Callable, optional): A callback that accepts the pose JSON string.
+            image_size (tuple, optional): (height, width) of oriImg without its padding, for the pose JSON.
 
         Returns:
             numpy.ndarray: The image with detected and drawn poses.
@@ -451,7 +466,7 @@ class OpenposeDetector:
             poses = self.detect_poses(oriImg, include_hand, include_face)
 
         if json_pose_callback:
-            json_pose_callback(encode_poses_as_json(poses, animals, H, W))
+            json_pose_callback(encode_poses_as_json(poses, animals, *(image_size or (H, W)), (H, W)))
 
         if poses:
             assert len(animals) == 0

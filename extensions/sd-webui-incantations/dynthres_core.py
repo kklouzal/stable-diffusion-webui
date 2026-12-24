@@ -22,9 +22,9 @@ def cfg_relative(x_out, conds_list, denoised_uncond):
     return relative
 
 
-def _abs_max(x, dim=None):
-    """max |x| (over ``dim``, kept) as one reduction; max is exact and NaN-propagating like ``x.abs().amax()``."""
-    return torch.linalg.vector_norm(x, ord=math.inf, dim=dim, keepdim=dim is not None)
+def _abs_max(x):
+    """max |x| over dimension 2 (kept) as one reduction; max is exact and NaN-propagating like ``x.abs().amax()``."""
+    return torch.linalg.vector_norm(x, ord=math.inf, dim=2, keepdim=True)
 
 
 
@@ -119,26 +119,18 @@ class DynThresh:
         mim_centered = mim_flattened - mim_means
         cfg_centered = cfg_flattened - cfg_means
 
-        if self.sep_feat_channels:
-            if self.variability_measure == 'STD':
-                mim_scaleref = mim_centered.std(dim=2, correction=0).unsqueeze(2)
-                cfg_scaleref = cfg_centered.std(dim=2, correction=0).unsqueeze(2)
-            else: # 'AD'
-                mim_scaleref = _abs_max(mim_centered, dim=2)
-                if self.threshold_percentile >= 1.0:
-                    cfg_scaleref = _abs_max(cfg_centered, dim=2)
-                else:
-                    cfg_scaleref = torch.quantile(cfg_centered.abs(), self.threshold_percentile, dim=2).unsqueeze(2)
-        else:
-            if self.variability_measure == 'STD':
-                mim_scaleref = mim_centered.std(correction=0)
-                cfg_scaleref = cfg_centered.std(correction=0)
-            else: # 'AD'
-                mim_scaleref = _abs_max(mim_centered)
-                if self.threshold_percentile >= 1.0:
-                    cfg_scaleref = _abs_max(cfg_centered)
-                else:
-                    cfg_scaleref = torch.quantile(cfg_centered.abs(), self.threshold_percentile)
+        # One reference per channel, or one per image; never one for the whole batch, whose images are independent.
+        groups = (lambda x: x) if self.sep_feat_channels else (lambda x: x.flatten(1).unsqueeze(1))
+        mim_values, cfg_values = groups(mim_centered), groups(cfg_centered)
+        if self.variability_measure == 'STD':
+            mim_scaleref = mim_values.std(dim=2, correction=0, keepdim=True)
+            cfg_scaleref = cfg_values.std(dim=2, correction=0, keepdim=True)
+        else: # 'AD'
+            mim_scaleref = _abs_max(mim_values)
+            if self.threshold_percentile >= 1.0:
+                cfg_scaleref = _abs_max(cfg_values)
+            else:
+                cfg_scaleref = torch.quantile(cfg_values.abs(), self.threshold_percentile, dim=2, keepdim=True)
 
         cfg_scaleref = self._safe_denominator(cfg_scaleref)
         mim_scaleref = self._safe_denominator(mim_scaleref)

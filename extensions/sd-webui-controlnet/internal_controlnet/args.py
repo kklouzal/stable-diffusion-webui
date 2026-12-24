@@ -34,6 +34,8 @@ def displaytext_to_field(text: str) -> str:
 def serialize_value(value) -> str:
     if isinstance(value, Enum):
         return value.value
+    if isinstance(value, list):  # advanced_weighting; a comma would end the field
+        return "|".join(str(item) for item in value)
     return str(value)
 
 
@@ -445,11 +447,16 @@ class ControlNetUnit(BaseModel):
             "control_mode",
         )
 
+    def written_infotext_fields(self) -> List[str]:
+        """infotext_fields, and the further fields that change the image where this unit does not use their default."""
+        further = ("inpaint_crop_input_image", "hr_option", "advanced_weighting", "union_control_type")
+        return [*self.infotext_fields(), *(field for field in further if getattr(self, field) != type(self).model_fields[field].default)]
+
     def serialize(self) -> str:
         """Serialize the unit for infotext."""
         infotext_dict = {
             field_to_displaytext(field): serialize_value(getattr(self, field))
-            for field in ControlNetUnit.infotext_fields()
+            for field in self.written_infotext_fields()
         }
         if not all(
             "," not in str(v) and ":" not in str(v) for v in infotext_dict.values()
@@ -461,11 +468,15 @@ class ControlNetUnit(BaseModel):
 
     @classmethod
     def parse(cls, text: str) -> ControlNetUnit:
+        values = {
+            displaytext_to_field(key): value
+            for item in text.split(",")
+            for (key, value) in (item.strip().split(": "),)
+        }
         return ControlNetUnit(
             enabled=True,
             **{
-                displaytext_to_field(key): parse_value(value)
-                for item in text.split(",")
-                for (key, value) in (item.strip().split(": "),)
+                field: value.split("|") if field == "advanced_weighting" else parse_value(value)
+                for field, value in values.items()
             },
         )

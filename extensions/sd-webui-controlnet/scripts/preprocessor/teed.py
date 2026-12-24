@@ -85,14 +85,14 @@ class PreprocessorAnyline(Preprocessor):
         if self.model is None:
             self.model = TEEDDetector(mteed=True)
 
-        mteed_result = self.model(img, safe_steps=int(slider_1))
-        mteed_result = HWC3(mteed_result)
+        # The mask bounds and the blend below are for maps in 0..1; on the uint8 maps they dropped every line.
+        mteed_result = HWC3(self.model(img, safe_steps=int(slider_1))).astype(np.float32) / 255.0
         lineart_preprocessor = Preprocessor.get_preprocessor("lineart_standard")
         assert lineart_preprocessor is not None
         # img is already resized and padded to multiples of 64: run lineart_standard at img's own scale so its
         # result has mteed_result's shape. Re-resizing to `resolution` shrank it whenever resolution % 64 != 0
         # (combine_layers then raised a broadcast error); for other resolutions the two calls are identical.
-        lineart_result = lineart_preprocessor(img, min(img.shape[:2]))
+        lineart_result = lineart_preprocessor(img, min(img.shape[:2])).astype(np.float32) / 255.0
         lineart_result = get_intensity_mask(
             lineart_result, lower_bound=0, upper_bound=1
         )
@@ -103,7 +103,7 @@ class PreprocessorAnyline(Preprocessor):
         )
         lineart_result = lineart_result * cleaned
         final_result = combine_layers(mteed_result, lineart_result)
-        return remove_pad(final_result)
+        return remove_pad(np.rint(final_result * 255.0).clip(0, 255).astype(np.uint8))
 
 
 Preprocessor.add_supported_preprocessor(PreprocessorTEED())
