@@ -81,8 +81,8 @@ Where the time went:
   small shapes use the tuned kernels too, and the feed-forward runs in parts of at least 700 rows. The parts match the whole
   call for all 1,572 shapes from 512² to 2048² with one, two and four rows.
 - **CUDA graphs.** A new size or prompt length used to cost 0.4-1.4 s on its first request and gained about 1.4% after that, so
-  it paid off after 17 repeats. A graph is now captured on the second call of a setup, and the first request costs 0.05-0.17 s
-  more.
+  it paid off after 17 repeats. A graph is now captured on a thread's second call of a setup, and the first request costs
+  0.05-0.17 s more.
 - **TeaCache with PAG.** PAG repeated the negative prompt's rows for nothing. The hidden pass now runs the prompt rows and uses
   its cache exactly when the main pass does. On the saved recipe the default threshold never reuses a step, so TeaCache gains
   nothing there; thresholds of 0.6 and above are faster and visibly spoil flat areas.

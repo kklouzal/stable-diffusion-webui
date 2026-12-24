@@ -291,6 +291,55 @@ def test_a_failed_first_replay_does_not_stop_later_captures(monkeypatch, cache):
         graphs.set_enabled(enabled, **clear)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="graph capture requires CUDA")
+@pytest.mark.parametrize("cache", ["unet", "vae"])
+def test_a_thread_captures_only_what_it_ran_before(monkeypatch, cache):
+    """API requests run on changing threads, and a capture cannot create the thread's cuBLAS and cuDNN handles."""
+    class LibraryModel(TinyModel):
+        lowvram = False
+
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4)
+
+        def decode_first_stage(self, x):
+            return self.first_stage_model(self.linear(x.movedim(1, 3)).movedim(3, 1).contiguous())
+
+        def forward(self, x, sigma, cond):
+            return self.decode_first_stage(x)
+
+    monkeypatch.setitem(shared.opts.data, "sd_vae_decode_method", "Full")
+    monkeypatch.setitem(shared.opts.data, "hypertile_enable_vae", False)
+    graphs = openclaw_cuda_graphs if cache == "unet" else openclaw_vae_decode_graphs
+    enabled = graphs.status()["enabled"]
+    clear = {"clear" if cache == "unet" else "clear_cache": True}
+    model = LibraryModel().to("cuda", torch.bfloat16)
+    model.first_stage_model.dtype = torch.bfloat16
+    x = torch.randn(1, 4, 64, 64, device="cuda", dtype=torch.bfloat16)
+    results, finished = [], threading.Event()
+
+    def request(runs, ready):
+        with torch.no_grad():
+            for _ in range(runs):
+                results.append(graphs.run(model, x, torch.ones(1, device="cuda"), {}) if cache == "unet" else graphs.run(model, x))
+        ready.set()
+        finished.wait(60)  # an idle worker thread keeps its handles
+
+    graphs.set_enabled(True, **clear)
+    before = graphs.status()
+    try:
+        for runs in (1, 2, 1):  # warm-up; warm-up and capture; replay
+            ready = threading.Event()
+            threading.Thread(target=request, args=(runs, ready), daemon=True).start()
+            assert ready.wait(60)
+        after = graphs.status()
+        assert [after[key] - before[key] for key in ("warmups", "captures", "replays", "failures")] == [2, 1, 1, 0], after["last_error"]
+        assert len(results) == 4 and all(torch.equal(result, results[0]) for result in results)
+    finally:
+        finished.set()
+        graphs.set_enabled(enabled, **clear)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="VAE graph capture requires CUDA")
 def test_vae_replay_respects_decoder_autocast_and_scale(monkeypatch):
     class AutoCastModel(TinyModel):

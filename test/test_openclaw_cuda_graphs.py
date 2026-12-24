@@ -935,7 +935,7 @@ class CudaGraphCaptureContractTests(GraphTestCase):
         with mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS", OrderedDict()), mock.patch.object(openclaw_cuda_graphs, "_WARM_KEYS_MAX", 2):
             for size in range(1, 5):
                 self.run_shape(fn, (size,))
-            self.assertEqual([key[1][1] for key in openclaw_cuda_graphs._WARM_KEYS], [(3,), (4,)])
+            self.assertEqual([key[1][1][1] for key in openclaw_cuda_graphs._WARM_KEYS], [(3,), (4,)])
 
     def test_entry_owns_wrapper_and_schedule_tensors(self):
         fn = self.make_fn([])

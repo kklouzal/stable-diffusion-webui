@@ -23,7 +23,7 @@ _LOCK = threading.RLock()
 _RUNTIME_LOCK = threading.RLock()
 _STATS: dict[str, Any] = {}  # filled by _reset_stats() below
 _FAILED_KEYS: set[tuple[Any, ...]] = set()
-# Keys that ran once without a graph, oldest first; see run().
+# (thread, key) of the calls that ran without a graph, oldest first; see run().
 _WARM_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
 _WARM_KEYS_MAX = 64
 _LIFECYCLE_STATE: dict[str, Any] = {}
@@ -120,8 +120,14 @@ def _clear_cache_locked() -> bool:
     return had_state
 
 
+def is_warm_key(warm_keys: OrderedDict[tuple[Any, ...], None], key: tuple[Any, ...]) -> bool:
+    """Whether this thread ran the key before. PyTorch keeps the cuBLAS and cuDNN handles per thread, and a capture
+    that has to create them fails. API requests run on changing threads."""
+    return (threading.current_thread(), key) in warm_keys
+
+
 def remember_warm_key(warm_keys: OrderedDict[tuple[Any, ...], None], key: tuple[Any, ...]) -> None:
-    warm_keys[key] = None
+    warm_keys[threading.current_thread(), key] = None
     if len(warm_keys) > _WARM_KEYS_MAX:
         warm_keys.popitem(last=False)
 
@@ -646,9 +652,9 @@ def run(fn: Any, x: torch.Tensor, sigma: torch.Tensor, cond: Any, *, denoiser: A
             return entry["out"].clone()
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
-        if key not in _WARM_KEYS:
+        if not is_warm_key(_WARM_KEYS, key):
             # A capture must not record lazy CUDA state (library handles, kernel loading, allocator growth). The key's
-            # first call, run as it is, is the warm-up: a key used once costs nothing, and no call is computed twice.
+            # first call on a thread, run as it is, is the warm-up: a key used once costs nothing, and no call is computed twice.
             out = fn(x, sigma, cond=cond)
             with _LOCK:
                 remember_warm_key(_WARM_KEYS, key)

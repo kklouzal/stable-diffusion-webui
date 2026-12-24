@@ -10,7 +10,7 @@ from typing import Any
 import torch
 
 from modules import openclaw_cache_epochs, openclaw_env
-from modules.openclaw_cuda_graphs import instance_overrides, on_default_stream, publish_graph_cache_size, remember_warm_key
+from modules.openclaw_cuda_graphs import instance_overrides, is_warm_key, on_default_stream, publish_graph_cache_size, remember_warm_key
 from modules.sd_unet_row_memo import tensor_version
 
 # Read once at import (T2): an invalid value fails startup instead of being logged and ignored.
@@ -34,7 +34,7 @@ _LOCK = threading.RLock()
 _EXECUTION_LOCK = threading.RLock()
 _CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _FAILED_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
-_WARM_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # keys decoded once without a graph; see run()
+_WARM_KEYS: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # (thread, key) decoded without a graph; see run()
 _COUNTERS = {"warmups": 0, "captures": 0, "replays": 0, "bypasses": 0, "failures": 0, "invalidations": 0, "evictions": 0}
 _BYPASS_REASONS: dict[str, int] = {}
 _INVALIDATION_REASONS: dict[str, int] = {}
@@ -363,7 +363,7 @@ def run(model: Any, x: Any, approximation: int = 0) -> torch.Tensor | None:
 
         openclaw_cache_epochs.observe("E11", "miss", reason="cache_miss", semantic_key=key)
         try:
-            if key not in _WARM_KEYS:
+            if not is_warm_key(_WARM_KEYS, key):
                 # As in the UNet graphs: the key's first decode is the warm-up its capture needs.
                 output = _execute(model, x)
                 with _LOCK:
