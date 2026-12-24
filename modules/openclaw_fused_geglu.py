@@ -90,8 +90,9 @@ def _launch_options(block: int) -> dict:
     """Triton options of every fused launch (the PTX/SASS tests compile with these too)."""
     if _EXTERN_LIBS is None:
         raise RuntimeError("fused GEGLU is off (OPENCLAW_FUSED_GEGLU=0) or torch has no CUDA")
-    # BLOCK // 256 warps: 8 elements per thread, one 16-byte vector per half for bf16/fp16.
-    return {"num_warps": max(1, block // 256), "enable_reflect_ftz": False, "extern_libs": _EXTERN_LIBS}
+    # BLOCK // 256 warps: 8 elements per thread, one 16-byte vector per half for bf16/fp16. FP fusion is pinned because
+    # Triton 3.10 changes its default; the compiled code is the same either way.
+    return {"num_warps": max(1, block // 256), "enable_reflect_ftz": False, "enable_fp_fusion": False, "extern_libs": _EXTERN_LIBS}
 
 
 def fusable(h: torch.Tensor) -> bool:

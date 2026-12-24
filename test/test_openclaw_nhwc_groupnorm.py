@@ -478,7 +478,7 @@ def _ptx(kernel, signature, constexprs, num_warps):
         constexprs={(names.index(name),): value for name, value in constexprs.items()},
         attrs={(i,): [["tt.divisibility", 16]] for i in pointer_or_aligned},
     )
-    ptx = triton.compile(source, target=GPUTarget("cuda", 121, 32), options={"num_warps": num_warps}).asm["ptx"]
+    ptx = triton.compile(source, target=GPUTarget("cuda", 121, 32), options={"num_warps": num_warps, "enable_fp_fusion": True}).asm["ptx"]
     return "\n".join(line for line in ptx.splitlines() if not line.lstrip().startswith(("//", ".loc", ".b8")))
 
 

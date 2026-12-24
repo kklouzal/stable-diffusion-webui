@@ -65,7 +65,9 @@ def transpose(x: torch.Tensor, block_c: int | None = None, block_hw: int | None 
     if y.numel():
         # is_nhwc: every dimension of size > 1 has its dense channels_last stride and the others are only ever indexed
         # at 0, so the kernel can address x as a dense [N, HW, C] array from its data pointer.
-        _KERNEL[(-(-hw // block_hw), -(-c // block_c), n)](x, y, c, hw, BLOCK_C=block_c, BLOCK_HW=block_hw, num_warps=num_warps)
+        _KERNEL[(-(-hw // block_hw), -(-c // block_c), n)](
+            x, y, c, hw, BLOCK_C=block_c, BLOCK_HW=block_hw, num_warps=num_warps, enable_fp_fusion=False,
+        )
     return y
 
 

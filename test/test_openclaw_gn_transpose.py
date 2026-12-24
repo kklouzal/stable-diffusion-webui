@@ -205,7 +205,7 @@ def _ptx(dtype):
         constexprs={(names.index("BLOCK_C"),): gn_transpose.BLOCK_C, (names.index("BLOCK_HW"),): gn_transpose.BLOCK_HW},
         attrs={(i,): [["tt.divisibility", 16]] for i in range(4)},
     )
-    ptx = triton.compile(source, target=GPUTarget("cuda", 121, 32), options={"num_warps": gn_transpose.NUM_WARPS}).asm["ptx"]
+    ptx = triton.compile(source, target=GPUTarget("cuda", 121, 32), options={"num_warps": gn_transpose.NUM_WARPS, "enable_fp_fusion": False}).asm["ptx"]
     return "\n".join(line for line in ptx.splitlines() if not line.lstrip().startswith(("//", ".loc", ".b8")))
 
 

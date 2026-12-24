@@ -144,6 +144,9 @@ def initialize_rest():
     sd_hijack.list_optimizers()
     startup_timer.record("scripts list_optimizers")
 
+    from modules import openclaw_gb10_triton
+    openclaw_gb10_triton.report_unqualified_runtime()
+
     from modules import sd_unet
     sd_unet.list_unets()
     startup_timer.record("scripts list_unets")

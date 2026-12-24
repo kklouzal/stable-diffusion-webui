@@ -32,7 +32,11 @@ docs, `gb10/` and the owned extensions under `extensions/` do not.
    are minimums. The wheel install uses `--no-deps`, and the build fails on unexpected changes to protected packages or
    violated constraints. See the [dependency policy](docs/gb10/README.md#python-dependency-posture) for inherited MSLK
    and resolver details.
-4. Deploy the candidate tag with `gb10/run.sh`. The script uses the existing host-mounted data, checks API readiness and
+4. Requalify the tuned kernels. `modules/openclaw_gb10_triton.py` names the exact Torch, CUDA, Triton and libdevice builds
+   they were validated on. On any other build they stand aside: output stays correct, requests get slower, and the server
+   prints a line at startup. Update the pins in the candidate source and run the kernels' CUDA tests on the GB10: they
+   skip while the pins do not match. Keep the new pins only if every bit-exact check passes.
+5. Deploy the candidate tag with `gb10/run.sh`. The script uses the existing host-mounted data, checks API readiness and
    runs the smoke test. If cutover fails, it restores the previous container. Confirm that the startup warm-up
    succeeded when a saved generation is available for replay. Keep a separate tag for the previous image, and
    promote the candidate to `latest` after verification. When adopting the base as the build default, update both

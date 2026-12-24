@@ -9,6 +9,7 @@ import torch
 
 
 _TORCH_BUILD = "2.15.0a0+fd23299d96.nv26.11"
+_CUDA_VERSION = "13.5"
 _TRITON_BUILD = "3.9.0+git20469696.nv26.11"
 _LIBDEVICE_DIGEST = "7e46db290976f7d8988b85c8820a135595ede636faa1ca7de63e67f8c775456f"
 
@@ -20,7 +21,7 @@ def torch_dispatch_intercepted():
 
 
 def torch_build_supported():
-    return torch.__version__ == _TORCH_BUILD and torch.version.cuda == "13.5"
+    return torch.__version__ == _TORCH_BUILD and torch.version.cuda == _CUDA_VERSION
 
 
 @cache
@@ -48,3 +49,19 @@ def toolkit_libraries():
         return None
 
     return (("libdevice", libdevice),)
+
+
+def unqualified_runtime():
+    """The validated builds this runtime does not match. Any entry turns specializations off; output stays correct."""
+    gaps = []
+    if not torch_build_supported():
+        gaps.append(f"Torch {torch.__version__} with CUDA {torch.version.cuda} (validated: {_TORCH_BUILD} with CUDA {_CUDA_VERSION})")
+    if toolkit_libraries() is None:
+        gaps.append(f"Triton or the CUDA toolkit's libdevice (validated: Triton {_TRITON_BUILD})")
+    return gaps
+
+
+def report_unqualified_runtime():
+    """Say at startup that a new base image runs without the tuned kernels, which otherwise only shows as slower requests."""
+    if torch.cuda.is_available() and (gaps := unqualified_runtime()):
+        print("GB10 tuned kernels and LoRA factor transfers are partly or fully off. Not validated for: " + "; ".join(gaps) + ".")

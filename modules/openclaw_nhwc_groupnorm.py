@@ -1,11 +1,13 @@
 """NHWC-native GroupNorm (optionally fused with SiLU) for channels_last SDXL UNet, ControlNet and VAE activations.
 
-Why: with --opt-channelslast the convolutions produce NHWC activations, but ATen's CUDA group_norm computes NCHW only, so
-every GroupNorm copies its input to NCHW and the next convolution copies the result back (GB10 profile of the img2img
-1280² full-stack request: direct_copy 1.68 s = 12% of GPU time, 0.95 s of it in the VAE decode; torch GroupNorm on a
-channels_last tensor incl. those copies costs 3.4-4x its NCHW time, perf2 audit runs/gn-bench.json). The kernels in
-modules/openclaw_nhwc_groupnorm_kernel.py read and write channels_last directly and can fuse the following SiLU, so a
-GroupNorm moves the bytes of torch's NCHW kernel (x read twice, y written once) and no layout copy.
+Why: with --opt-channelslast the convolutions produce NHWC activations, but GroupNorm runs in NCHW: ATen's CUDA kernel was
+NCHW-only up to NGC 26.08, and its channels_last path in 26.11 rounds differently, so modules/openclaw_gn_transpose.py keeps
+the NCHW one. Every GroupNorm copies its input to NCHW and the next convolution copies the result back. Before the tiled
+transpose, a GB10 profile of the img2img 1280² full-stack request had direct_copy at 1.68 s = 12% of GPU time, 0.95 s of it
+in the VAE decode; torch GroupNorm on a channels_last tensor incl. those copies cost 3.4-4x its NCHW time (perf2 audit
+runs/gn-bench.json). The kernels in modules/openclaw_nhwc_groupnorm_kernel.py read and write channels_last directly and can
+fuse the following SiLU, so a GroupNorm moves the bytes of torch's NCHW kernel (x read twice, y written once) and no layout
+copy.
 
 Why not apex.contrib.group_norm (in the NGC image): its two-pass forward, which every SDXL GroupNorm above 32x32 pixels
 and the whole VAE decode would take, adds the per-CTA group sums with float atomicAdd, so outputs change from run to
@@ -224,21 +226,22 @@ def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bi
     if chunks > 65535 or hw >= 2**31 or tiles * (c // groups) >= 2**31:
         _fallback("unsupported_grid")
         return None
+    # FP fusion stays on, as these kernels were measured: the apply kernel compiles differently without it.
     partial = torch.empty((2, n, tiles, c), device=x.device, dtype=torch.float32)
     stats = torch.empty((n, groups, 2), device=x.device, dtype=torch.float32)
     y = torch.empty_like(x)  # channels_last, like x
     kernels.channel_stats_kernel[(tiles, chunks)](
         x, partial[0], partial[1], hw, c, tiles,
-        TILE_HW=config["tile_hw"], BLOCK_HW=config["stats_block_hw"], BLOCK_C=block_c, num_warps=4,
+        TILE_HW=config["tile_hw"], BLOCK_HW=config["stats_block_hw"], BLOCK_C=block_c, num_warps=4, enable_fp_fusion=True,
     )
     kernels.group_stats_kernel[(n, groups)](
         partial[0], partial[1], stats, hw, c, tiles, c // groups, eps,
-        TILE_HW=config["tile_hw"], BLOCK_K=_COMBINE_BLOCK, num_warps=4,
+        TILE_HW=config["tile_hw"], BLOCK_K=_COMBINE_BLOCK, num_warps=4, enable_fp_fusion=True,
     )
     apply_block_hw = config["apply_block_hw"]
     kernels.apply_kernel[(-(-hw // apply_block_hw), chunks)](
         x, y, weight, bias, stats, hw, c, c // groups, groups,
-        BLOCK_HW=apply_block_hw, BLOCK_C=block_c, SILU=silu, num_warps=8,
+        BLOCK_HW=apply_block_hw, BLOCK_C=block_c, SILU=silu, num_warps=8, enable_fp_fusion=True,
     )
     return y
 
