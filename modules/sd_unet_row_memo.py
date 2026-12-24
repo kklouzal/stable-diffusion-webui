@@ -13,10 +13,11 @@ Lifetime and ownership (one denoiser step, one thread):
    reference. A1111 always puts the cond rows first and calls contiguous row ranges in order, so a record's
    ``start`` is the running row count; the recorder rejects calls that are not row slices of one batch.
 3. While a recorded call runs, the outermost UNet forward that understands the memo ("producer") claims
-   its slot (``claim``). Nested forwards (ControlNet reference passes, CUDA-graph warm-up/capture) see the
-   claimed slot and do nothing. A producer may flag the call as row-coupled (``row_subset_ok = False``) and,
-   on an eager inference call on the recording stream that is not being captured into a CUDA graph
-   (``can_record``), attach a ``Prefix``: references to work a replay of the same rows can reuse.
+   its slot (``claim``). Nested or further forwards (ControlNet reference passes, tiles, the eager call after a
+   failed CUDA-graph capture) see the claimed slot and attach nothing to it. A producer may flag the call as
+   row-coupled (``row_subset_ok = False``) and, on an eager inference call on the recording stream that is not
+   being captured into a CUDA graph (``can_record``), attach a ``Prefix``: references to work a replay of the
+   same rows can reuse.
 4. The consumer takes the memo (``disarm``) in its ``cfg_denoised`` callback, replays rows ``[0, m)`` of
    each record inside ``replaying`` and clears the memo in ``finally``. The producer that claims a replay
    slot reuses the prefix only after ``replay_prefix`` checked that the replay is fed the recorded inputs;
@@ -37,7 +38,7 @@ import torch
 class CallRecord:
     """One main-pass ``run_inner_model`` call: rows ``[start, start + rows)`` of the step's CFG batch."""
 
-    __slots__ = ("start", "rows", "cond_rows", "x", "sigma", "cond", "row_subset_ok", "prefix", "decision", "_sealed")
+    __slots__ = ("start", "rows", "cond_rows", "x", "sigma", "cond", "row_subset_ok", "prefix", "decisions", "_sealed")
 
     def __init__(self, start: int, x: torch.Tensor, sigma: torch.Tensor, cond, cond_rows: int = 0):
         self.start = start
@@ -50,7 +51,9 @@ class CallRecord:
         # all rows, caches sized by the first call), so a replay must evaluate every row of the call.
         self.row_subset_ok = True
         self.prefix: Prefix | None = None
-        self.decision = None  # what a caching producer decided for this call; its replay has to decide the same
+        # What a caching producer decided for each UNet call of this call (tiling makes several); a replay takes the
+        # same decisions in the same order (Slot.decisions).
+        self.decisions: list = []
         self._sealed = None
 
     def _input_tensors(self):
@@ -220,7 +223,7 @@ class Prefix:
 class Slot:
     """Per-call claim token. ``rows`` is the number of rows the call evaluates."""
 
-    __slots__ = ("rec", "rows", "replay", "stream", "claimed")
+    __slots__ = ("rec", "rows", "replay", "stream", "claimed", "decisions")
 
     def __init__(self, rec: CallRecord, rows: int, replay: bool):
         self.rec = rec
@@ -229,6 +232,7 @@ class Slot:
         # The stream the recorded call started on; tensors made on another stream are never kept.
         self.stream = torch.cuda.current_stream(rec.x.device) if rec.x.is_cuda else None
         self.claimed = False
+        self.decisions = iter(rec.decisions)
 
 
 _SLOT: contextvars.ContextVar[Slot | None] = contextvars.ContextVar("openclaw_unet_row_memo_slot", default=None)
@@ -241,6 +245,11 @@ def claim() -> Slot | None:
         return None
     slot.claimed = True
     return slot
+
+
+def current() -> Slot | None:
+    """The slot of the recorded or replayed call that is running, claimed or not."""
+    return _SLOT.get()
 
 
 @contextmanager

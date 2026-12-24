@@ -231,20 +231,20 @@ def _memo_fixture(teacache):
 
 
 def _main_and_hidden(teacache, unet, step, change=lambda: None, hidden_rows=1, context=0.0):
-    """One denoiser step under PAG; ``hidden_rows=0`` leaves PAG's pass out. Returns both passes' outputs."""
+    """One denoiser step; ``hidden_rows=0`` is one outside PAG's interval. Returns both passes' outputs."""
     row_memo = teacache.sd_unet_row_memo
     x, timesteps, y = _inputs()
     x = x * (1 - step / 64)
     kwargs = dict(timesteps=timesteps, context=torch.full((2, 3, 8), context), y=y)
     _begin_step(teacache, step)
     with torch.inference_mode():
+        if not hidden_rows:
+            return unet.forward(x, **kwargs), None
         memo = row_memo.MainPassMemo(n_cond=1)
         rec = memo.add_call(x, timesteps, {"crossattn": kwargs["context"], "vector": y})
         with row_memo.recording(rec):
             main = unet.forward(x, **kwargs)
         rec.seal()
-        if not hidden_rows:
-            return main, None
         plain_middle, unet.middle_block = unet.middle_block, _perturbed_middle_block
         try:
             change()
@@ -275,14 +275,10 @@ def _encoder_calls(unet):
     return counts
 
 
-@pytest.mark.parametrize("main_hit", [False, True])
-def test_a_computed_hidden_pass_runs_only_the_encoder_blocks_the_main_pass_did_not(teacache, main_hit):
+def test_a_computed_hidden_pass_reuses_the_encoder_blocks_of_the_main_pass(teacache):
     unet, _ = _memo_fixture(teacache)
-    if main_hit:
-        _main_and_hidden(teacache, unet, step=0, hidden_rows=0)
-        _encoder_calls(unet)
     _, hidden = _main_and_hidden(teacache, unet, step=1)
-    assert _encoder_calls(unet) == [1, 1, 1]  # the last block by the hidden pass if the main one was a cache hit
+    assert _encoder_calls(unet) == [1, 1, 1]
     assert torch.equal(hidden, _hidden_reference(unet, step=1))
 
 
@@ -294,7 +290,7 @@ def test_the_hidden_pass_uses_its_cache_when_the_main_pass_does(teacache):
     for step in range(7):
         unet.deep_calls.clear()
         main_deep = []
-        _main_and_hidden(teacache, unet, step, change=lambda: main_deep.append(len(unet.deep_calls)))
+        _main_and_hidden(teacache, unet, step, change=lambda deep=main_deep: deep.append(len(unet.deep_calls)))
         hidden_lane = session.lane
         assert hidden_lane[0] == "hidden"
         decisions.append((main_deep[0] == 0, session.use_cache))
@@ -302,16 +298,48 @@ def test_the_hidden_pass_uses_its_cache_when_the_main_pass_does(teacache):
     assert len(session.residuals) == 2
 
 
-def test_a_hidden_residual_is_dropped_when_its_main_lane_is_computed_without_it(teacache):
-    """PAG can leave steps out. What it computed before a refresh of the main pass is older than the main residual."""
+def test_the_main_pass_is_computed_when_the_hidden_pass_has_nothing_cached_from_its_step(teacache):
+    """PAG can leave steps out. What it computed before a refresh of the main pass is older than the main residual,
+    and a computed hidden pass next to a cached main pass is the difference PAG would scale up."""
     unet, session = _memo_fixture(teacache)
     _main_and_hidden(teacache, unet, step=0)
     _main_and_hidden(teacache, unet, step=1, hidden_rows=0)  # hit
     _main_and_hidden(teacache, unet, step=2, hidden_rows=0)  # computed: at most one hit in a row
-    _, hidden = _main_and_hidden(teacache, unet, step=3)  # hit
-    assert not session.use_cache
+    assert len(session.residuals) == 1
+    main, hidden = _main_and_hidden(teacache, unet, step=3)  # a hit without PAG
+    x, timesteps, y = _inputs()
+    assert torch.equal(main, unet.reference(x * (1 - 3 / 64), timesteps=timesteps, context=torch.zeros(2, 3, 8), y=y))
     assert torch.equal(hidden, _hidden_reference(unet, step=3))
-    assert len(session.residuals) == 1  # not stored either: it is newer than the main residual
+    unet.deep_calls.clear()
+    _main_and_hidden(teacache, unet, step=4)
+    assert not unet.deep_calls and session.use_cache  # both cached
+
+
+def test_every_tile_of_a_hidden_pass_follows_the_main_call_of_that_tile(teacache):
+    """Tiled Diffusion makes one UNet call per batch of tiles in each denoiser call. With NGMS the main pass of every
+    other step has the prompt rows only, like every hidden pass."""
+    unet, session = _memo_fixture(teacache)
+    row_memo = teacache.sd_unet_row_memo
+    computed = []
+    unet.middle_block = lambda h, emb, ctx: computed.append(True) or h * 2.0
+    x, timesteps, y = _inputs()
+    context = torch.zeros(2, 3, 8)
+    seen = []
+    for step in range(8):
+        _begin_step(teacache, step)
+        rows = 2 - step % 2
+        rec = row_memo.MainPassMemo(n_cond=1).add_call(x[:rows], timesteps[:rows], {"crossattn": context[:rows], "vector": y[:rows]})
+        passes = []
+        for scope, n in ((row_memo.recording(rec), rows), (row_memo.replaying(rec, 1), 1)):
+            with torch.inference_mode(), scope:
+                for tile in (x, x.flip(-1) * 2):
+                    computed.clear()
+                    unet.forward(tile[:n], timesteps=timesteps[:n], context=context[:n], y=y[:n])
+                    passes.append(bool(computed))
+        seen.append(passes)
+    assert seen == ([[True] * 4] * 2 + [[False] * 4] * 2) * 2
+    lanes = set(session.residuals)
+    assert len(lanes) == 8 and {lane[1] for lane in lanes if lane[0] == "hidden"} == {lane for lane in lanes if lane[0] != "hidden"}
 
 
 def test_hidden_passes_after_alternating_batches_keep_to_their_main_lane(teacache):

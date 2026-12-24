@@ -265,7 +265,10 @@ class TeaCacheSession:
         signature: tuple,
         context: Optional[torch.Tensor] = None,
         y: Optional[torch.Tensor] = None,
+        repeated: bool = False,
     ):
+        """Choose the lane of a UNet call and whether it uses the lane's cached residual. ``repeated``: PAG's hidden
+        pass is going to repeat the call; see follow()."""
         # One owned fp32 copy per call, kept as the lane's previous residual: the next call's distance then
         # converts only the current residual (bf16 -> fp32 is exact, so the values are unchanged), and the
         # stored copy replaces the separate clone that kept the lane independent of the producer's tensor.
@@ -285,6 +288,8 @@ class TeaCacheSession:
         # check this lane has a cached residual and a previous first-block residual
         previous_fb = self.previous_fb.get(lane)
         if previous_fb is None or lane not in self.residuals:
+            self.use_cache = False
+        if repeated and ("hidden", lane) not in self.residuals:
             self.use_cache = False
         conditioning_changed = False
         if self.use_cache:
@@ -319,11 +324,12 @@ class TeaCacheSession:
         self.current_step = self.initial_step + sampler_step
         self.signature_calls.clear()
 
-    def follow(self, main_lane: tuple, main_hit: bool):
+    def follow(self, main_lane: Optional[tuple], main_hit: bool):
         """Choose the lane of PAG's hidden pass over the prompt rows of a main call, which decided for both.
 
         PAG multiplies the difference of the two outputs, so a cached one next to a computed one shows in the image.
-        A hidden residual exists only while it is from the step of its main lane's residual.
+        A hidden residual exists only while it is from the step of its main lane's residual, and a main call that will
+        be repeated uses its cache only if there is one.
         """
         self.lane = ("hidden", main_lane)
         self.use_cache = main_hit and self.lane in self.residuals
@@ -529,9 +535,11 @@ def _patched_forward_inner(
         return _call_original_forward(self, x, timesteps=timesteps, context=context, y=y, **kwargs)
 
     slot = sd_unet_row_memo.claim()
+    # Tiling makes several UNet calls per recorded call. The first one claims the slot, for the encoder outputs.
+    call = sd_unet_row_memo.current()
     record = sd_unet_row_memo.can_record(slot, x)
-    replay = slot is not None and slot.replay
-    precision = _encoder_memo_precision(self, x) if record or (replay and slot.rec.prefix is not None) else None
+    replay = call is not None and call.replay
+    precision = _encoder_memo_precision(self, x) if record or (replay and slot is not None and slot.rec.prefix is not None) else None
     prefix = None
     if replay and precision is not None:
         cache.refresh_dependencies(self)
@@ -564,12 +572,14 @@ def _patched_forward_inner(
             sd_unet_row_memo.attach_prefix(slot, sd_unet_row_memo.Prefix(owner, x, context, y, encoded))
 
     if replay:
-        main_lane, main_hit = slot.rec.decision
+        # A call the main pass did not make has no lane: it is computed and not kept.
+        main_lane, main_hit = next(call.decisions, (None, True))
         cache.follow(main_lane, main_hit)
     else:
-        cache.update_condition(h - hs[0], _call_signature(h, timesteps, context, y), context, y)
-        if slot is not None:
-            slot.rec.decision = (cache.lane, cache.use_cache)
+        repeated = call is not None and call.rec.cond_rows > 0
+        cache.update_condition(h - hs[0], _call_signature(h, timesteps, context, y), context, y, repeated)
+        if call is not None:
+            call.rec.decisions.append((cache.lane, cache.use_cache))
     cached_residual = cache.current_residual()
     if cached_residual is not None:
         h = h + cached_residual
