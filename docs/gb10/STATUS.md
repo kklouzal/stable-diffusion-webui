@@ -8,17 +8,20 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-12-29)
+## Production (checked 2026-12-30)
 
-- `gb10-a1111-latest` runs image `29dc164f34e8`, tagged `local/gb10-a1111:nhwc-f5ef3647`: source `f5ef3647` on digest-pinned
-  NGC PyTorch 26.11, deployed 2026-12-29 ([layout retry](notes/layout-retry-2026-12-29.md)).
-- Rollback image: `local/gb10-a1111:finalize-754257fc`. Run `gb10/run.sh` with that `IMAGE_TAG`; the owned extensions are the
-  same in both. To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead.
+- `gb10-a1111-latest` runs image `9bc301cde2ef`, tagged `local/gb10-a1111:video-2a71370e`: source `2a71370e` on digest-pinned
+  NGC PyTorch 26.11, deployed 2026-12-30. It makes pictures and videos behind one API and one queue ([VIDEO.md](VIDEO.md)); the
+  separate container `gb10-a1111-video` of 2026-12-29 is gone.
+- Rollback image: `local/gb10-a1111:nhwc-f5ef3647`, without video. Run `gb10/run.sh` with that `IMAGE_TAG`; the owned extensions
+  are the same in both. The controller then needs `9432c00` for a working img2vid tab together with the old video container
+  (image `local/gb10-a1111-video:e8c86b3d`, started by `gb10/video-run.sh` of commit `44782bbf`); pictures work with either.
+- To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead ([layout retry](notes/layout-retry-2026-12-29.md)).
 - The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, does not exist: until it does, set
   `IMAGE_TAG`.
 - Branch `latest` is at the deployed commit plus documentation.
-- Image to video: `gb10-a1111-video` runs image `local/gb10-a1111-video:e8c86b3d` since 2026-12-29, on 127.0.0.1:7861
-  ([VIDEO.md](VIDEO.md)). It is independent of the webui: `docker stop gb10-a1111-video` turns it off.
+- **After a restart** the first two or three videos take longer (65 s, then 50 s, then 38 s for LTX at 1024×1024): loading the
+  webui breaks up the machine's memory, and the system needs a while to put it together again.
 
 ## October 10 deployment (historical)
 
