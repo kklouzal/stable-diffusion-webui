@@ -1,14 +1,17 @@
 // int8 matrix product with the block's bookkeeping in its last step:
 //   out[m, n] = residual[m, n] + gate[row[m], n] * (sum_k a[m, k] w[n, k] * sa[m] * sw[n] + bias[n])      (residual, gate and bias optional)
-// in fp32, rounded to bf16 once.  Or an activation of the product: tanh GELU, or SwiGLU, silu(first half of n) * second half, where a tile holds matching
-// columns of both halves so that only their product is ever written.  Tiles are visited in chunks of rows that stay in the L2 cache while the weights stream past them.
+// in fp32, rounded once to E, bf16 or fp16.  Or an activation of the product: tanh GELU, or SwiGLU, silu(first half of n) * second half, where a tile holds matching
+// columns of both halves so that only their product is ever written.  Or queries, keys and values in heads of D
+// columns, one or two to a tile, of which the queries and keys are normalised per head and turned by the rotary embedding.  Tiles are visited in chunks of rows that stay in the L2 cache while the weights stream past them.
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
 namespace vb {
 using namespace cute;
-using E = cutlass::bfloat16_t;
-struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const E *bias, *gate, *residual; const int* row; E* out; long m; int n, k, sw_step, chunk, act; };  // act: 0 none, 2 tanh GELU, 3 SwiGLU (n counts both halves)
+struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const void *bias, *gate, *residual; const int* row; void* out; long m; int n, k, sw_step, chunk, act, half; const void *turn, *norm[2]; float eps; int head, weave; };
+// act: 0 none, 2 tanh GELU, 3 SwiGLU (n counts both halves), 4 norm and turn.  half: fp16 instead of bf16.  For 4: heads of 128 or 64 columns; weave: q, k and v
+// alternate head by head instead of following each other; turn [m, 2 P] holds the cosines and sines of a head's pairs (i, i + P), i < P = 3/8 head; norm: weights
+// for q and k, if any.
 
 template<int M_, int N_, int K_, int S_, int WM, int WN> struct Shape8 {  // WM x WN warps share the tile
   static constexpr int M = M_, N = N_, K = K_, S = S_, W = WM * WN, bits = K == 64 ? 2 : 3;
@@ -30,8 +33,13 @@ template<int ROWS, int K, int T, class L> struct Share {
     #pragma unroll
     for (int i = 0; i < COUNT; ++i) cp16(tile + to + i * STEP * K, from[i] + k); }
 };
-constexpr int AHEAD = 8;  // steps between asking the L2 cache for weights and needing them
-template<class C, int ACT, int R> __global__ __maxnreg__(R) void gemm8(__grid_constant__ const Gemm8 p) {
+__device__ __forceinline__ void ask(const void* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
+#ifndef VB_AHEAD
+#define VB_AHEAD 8
+#endif
+constexpr int AHEAD = VB_AHEAD;  // steps between asking the L2 cache for something and needing it
+template<class C, class E, int ACT, int D, int R> __global__ __maxnreg__(R) void gemm8(__grid_constant__ const Gemm8 p) {
+  const E *p_bias = (const E*)p.bias, *p_gate = (const E*)p.gate, *p_residual = (const E*)p.residual; E* p_out = (E*)p.out;
   constexpr int M = C::M, N = C::N, K = C::K, S = C::S, T = 32 * C::W; extern __shared__ char sm[]; const int tidx = threadIdx.x;
   constexpr int F = ACT == 3 ? 2 : 1, NO = N / F; const int no = p.n / F;  // columns of the result: per tile, in all
   const int MT = (p.m + M - 1) / M, NT = (no + NO - 1) / NO, steps = p.k / K; int b = blockIdx.x, c = b / (p.chunk * NT); b -= c * p.chunk * NT; const int rows = min(p.chunk, MT - c * p.chunk);
@@ -54,44 +62,94 @@ template<class C, int ACT, int R> __global__ __maxnreg__(R) void gemm8(__grid_co
   for (int k = 0; k < steps; ++k) {
     for_each(make_int_sequence<KS - 1>{}, [&](auto i) { regs(k, Int<decltype(i)::value + 1>{}); { Tensor xa = rA(_, _, i); Tensor xb = rB(_, _, i); cute::gemm(mma, xa, xb, acc); } });
     fetch(k + S - 1);
-    if (b % rows == 0 && k + AHEAD < steps) for (int u = tidx; u < N * (K / 64); u += T) asm volatile("prefetch.global.L2 [%0];" :: "l"(p.w + col(u / (K / 64)) * p.k + (long)(k + AHEAD) * K + u % (K / 64) * 64));
+    // The first tile to need a stretch of weights or of tokens asks the L2 cache for it, and every tile for its part of the residual.
+    if (k + AHEAD < steps) {
+      if (b % rows == 0) for (int u = tidx; u < N * (K / 64); u += T) ask(p.w + col(u / (K / 64)) * p.k + (long)(k + AHEAD) * K + u % (K / 64) * 64);
+      if (n0 == 0) for (int u = tidx; u < ml * (K / 64); u += T) ask(p.a + (m0 + u / (K / 64)) * p.k + (long)(k + AHEAD) * K + u % (K / 64) * 64);
+    } else if (k + AHEAD == steps && p.residual) for (int u = tidx; u < ml * (NO / 32); u += T) ask(p_residual + (m0 + u / (NO / 32)) * no + n0 + min(u % (NO / 32) * 32, nl - 1));
     cp_async_wait<S - 2>(); __syncthreads(); if (k + 1 < steps) regs(k + 1, Int<0>{});
     { Tensor xa = rA(_, _, Int<KS - 1>{}); Tensor xb = rB(_, _, Int<KS - 1>{}); cute::gemm(mma, xa, xb, acc); }
   }
   cp_async_wait<0>(); __syncthreads();
-  // Last step.  The residual comes in and the result goes out through shared memory, 16 bytes at a time.
+  // Last step.  The residual comes in and the result goes out through shared memory, 16 bytes at a time.  A thread's results are pairs of neighbouring columns
+  // in 2 I rows and 2 J columns, so what belongs to a row or a column is looked up once.
   E* st = (E*)sm;
-  if (p.residual) { const E* g = p.residual + m0 * no + n0;
+  if (ACT == 0 && p_residual) { const E* g = p_residual + m0 * no + n0;
     for (int u = tidx; u < M * NO / 8; u += T) { const int r = u / (NO / 8), q = u % (NO / 8) * 8; if (r < ml && q < nl) *(uint4*)(st + r * NO + q) = *(const uint4*)(g + (long)r * no + q); }
     __syncthreads(); }
-  Tensor id = make_identity_tensor(Shape<Int<M>, Int<N>>{}); Tensor cC = thr.partition_C(id);
-  auto value = [&](int e, int i, int j, int r, long c) { float v = float(acc(e, i, j)) * p.sa[m0 + r] * p.sw[c * p.sw_step]; return p.bias ? v + float(p.bias[c]) : v; };
-  constexpr int J = decltype(size<2>(acc))::value / F;
+  Tensor id = make_identity_tensor(Shape<Int<M>, Int<N>>{}); Tensor cC = thr.partition_C(id); constexpr int I = decltype(size<1>(acc))::value, J = decltype(size<2>(acc))::value / F;
+  int r_[2 * I], q_[J]; long gr[2 * I]; float sa[2 * I], sw[F][2 * J], bias[F][2 * J], gate[2 * J]; bool one = true;
   #pragma unroll
-  for (int j = 0; j < J; ++j)
+  for (int i = 0; i < 2 * I; ++i) { const int r = r_[i] = get<0>(cC(i % 2 * 2, i / 2, 0)), at = min(r, ml - 1); sa[i] = p.sa[m0 + at]; gr[i] = p_gate && p.row ? (long)p.row[m0 + at] * no : 0; one &= gr[i] == gr[0]; }
+  #pragma unroll
+  for (int j = 0; j < J; ++j) { q_[j] = get<1>(cC(0, 0, j));
     #pragma unroll
-    for (int i = 0; i < size<1>(acc); ++i)
+    for (int e = 0; e < 2; ++e) { const long c = n0 + min(q_[j] + e, nl - 1); gate[2 * j + e] = p_gate && one ? float(p_gate[gr[0] + c]) : 1.f;
       #pragma unroll
-      for (int e = 0; e < size<0>(acc); ++e) { auto x = cC(e, i, j); const int r = get<0>(x), q = get<1>(x); if (r >= ml || q >= nl) continue;
-        float v = value(e, i, j, r, n0 + q);
+      for (int f = 0; f < F; ++f) { sw[f][2 * j + e] = p.sw[(c + f * no) * p.sw_step]; bias[f][2 * j + e] = p_bias ? float(p_bias[c + f * no]) : 0.f; } } }
+  if constexpr (ACT == 4) { constexpr int CELLS = N / D, P = D * 3 / 8, JOBS = P / 8 + (D - 2 * P) / 8, ROW = CELLS * JOBS, H = M / 2, SIDE = N / (2 * J); static_assert(N == 128 && SIDE == 8);
+    auto kind = [&](int c) { const int at = n0 / D + c; return p.weave ? at % 3 : at / (no / D / 3); };  // 0 queries, 1 keys, 2 values
+    // Half of the rows at a time: their values, eight partial sums of squares per row and head and the cosines and sines meet in shared memory; then a
+    // thread turns eight pairs of a row, or passes on eight of the values that do not turn.
+    if (CELLS > 1 || kind(0) < 2) { const int slot = q_[0] / 2 % SIDE;
+      float *fs = (float*)sm, *red = fs + H * N; E* tab = (E*)(red + H * CELLS * SIDE); static_assert(H * N * 4 + H * CELLS * SIDE * 4 + H * 2 * P * 2 <= C::bytes); E* g = p_out + m0 * no + n0;
+      for (int h = 0; h < M; h += H) {
+        #pragma unroll
+        for (int i = 0; i < 2 * I; ++i) if (r_[i] >= h && r_[i] < h + H) { float sum[CELLS];
+          #pragma unroll
+          for (int c = 0; c < CELLS; ++c) sum[c] = 0;
+          #pragma unroll
+          for (int j = 0; j < J; ++j) { float2 x; x.x = float(acc(i % 2 * 2, i / 2, j)) * sa[i] * sw[0][2 * j] + bias[0][2 * j]; x.y = float(acc(i % 2 * 2 + 1, i / 2, j)) * sa[i] * sw[0][2 * j + 1] + bias[0][2 * j + 1];
+            sum[j * CELLS / J] += x.x * x.x + x.y * x.y; *(float2*)(fs + (r_[i] - h) * N + q_[j]) = x; }
+          #pragma unroll
+          for (int c = 0; c < CELLS; ++c) red[((r_[i] - h) * CELLS + c) * SIDE + slot] = sum[c]; }
+        for (int u = tidx; u < H * P / 4; u += T) if (h + u / (P / 4) < ml) *(uint4*)(tab + u * 8) = *(const uint4*)((const E*)p.turn + (m0 + h) * 2 * P + u * 8);
+        __syncthreads();
+        for (int u = tidx; u < H * ROW; u += T) { const int r = u / ROW, c = u / JOBS % CELLS, job = u % JOBS, q = job < P / 8 ? job * 8 : 2 * P + (job - P / 8) * 8, what = kind(c); if (h + r >= ml) continue;
+          const float *x = fs + r * N + c * D + q, *part = red + (r * CELLS + c) * SIDE; const float4 a = ((const float4*)part)[0], b = ((const float4*)part)[1]; E* o = g + (long)(h + r) * no + c * D + q;
+          const E* norm = what < 2 ? (const E*)p.norm[what] : nullptr; const float inv = what < 2 ? rsqrtf(((a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w))) / D + p.eps) : 1.f;
+          auto take = [&](float* v, int at) { *(float4*)v = *(const float4*)(x + at); *(float4*)(v + 4) = *(const float4*)(x + at + 4); uint4 w; if (norm) w = *(const uint4*)(norm + q + at);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) { v[e] *= inv; if (norm) v[e] *= float(((const E*)&w)[e]); } };
+          auto give = [&](const float* v, int at) { uint4 w;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) ((E*)&w)[e] = E(v[e]);
+            *(uint4*)(o + at) = w; };
+          float l[8]; take(l, 0);
+          if (job < P / 8) { float w[8]; take(w, P);
+            if (what < 2) { const uint4 c4 = *(const uint4*)(tab + r * 2 * P + q), s4 = *(const uint4*)(tab + r * 2 * P + P + q);
+              #pragma unroll
+              for (int e = 0; e < 8; ++e) { const float co = float(((const E*)&c4)[e]), si = float(((const E*)&s4)[e]), y = si * l[e] + co * w[e]; l[e] = co * l[e] - si * w[e]; w[e] = y; } }
+            give(w, P); }
+          give(l, 0); }
+        __syncthreads(); }
+      return; } }
+  #pragma unroll
+  for (int i = 0; i < 2 * I; ++i) if (r_[i] < ml)
+    #pragma unroll
+    for (int j = 0; j < J; ++j) if (q_[j] < nl) { E* at = st + r_[i] * NO + q_[j]; unsigned pair = ACT == 0 && p_residual ? *(unsigned*)at : 0u; E* two = (E*)&pair;
+      #pragma unroll
+      for (int e = 0; e < 2; ++e) { auto value = [&](int f) { return float(acc(i % 2 * 2 + e, i / 2, j + f * J)) * sa[i] * sw[f][2 * j + e] + bias[f][2 * j + e]; }; float v = value(0);
         if constexpr (ACT == 2) v = .5f * v * (1.f + tanhf(.7978845608028654f * (v + .044715f * v * v * v)));
-        if constexpr (ACT == 3) v = v / (1.f + expf(-v)) * value(e, i, j + J, r, n0 + no + q);
-        if constexpr (ACT == 0) { if (p.gate) v *= float(p.gate[(p.row ? (long)p.row[m0 + r] * no : 0) + n0 + q]); if (p.residual) v += float(st[r * NO + q]); }
-        st[r * NO + q] = E(v); }
-  __syncthreads(); E* g = p.out + m0 * no + n0;
+        if constexpr (ACT == 3) v = v / (1.f + expf(-v)) * value(1);
+        if constexpr (ACT == 0) { v *= p_gate && !one ? float(p_gate[gr[i] + n0 + q_[j] + e]) : gate[2 * j + e]; if (p_residual) v += float(two[e]); }
+        two[e] = E(v); }
+      *(unsigned*)at = pair; }
+  __syncthreads(); E* g = p_out + m0 * no + n0;
   for (int u = tidx; u < M * NO / 8; u += T) { const int r = u / (NO / 8), q = u % (NO / 8) * 8; if (r < ml && q < nl) *(uint4*)(g + (long)r * no + q) = *(const uint4*)(st + r * NO + q); }
 }
-template<int M, int N, int K, int S, int WM, int WN, int ACT, int R> int run8(const Gemm8& p, void* stream) {
-  using C = Shape8<M, N, K, S, WM, WN>; if (p.k % K || p.n % (ACT == 3 ? 16 : 8) || p.m <= 0) return cudaErrorInvalidValue;
-  return launch("gemm8", &gemm8<C, ACT, R>, p, dim3(unsigned((p.m + M - 1) / M * ((p.n + N - 1) / N))), 32 * WM * WN, C::bytes, stream);
+template<class E, int ACT, int D = 0> int run8(const Gemm8& p, void* stream) {
+  using C = Shape8<128, 128, 64, 3, 2, 2>; if (p.k % C::K || p.n % (ACT == 4 ? 3 * 128 : ACT == 3 ? 16 : 8) || p.m <= 0) return cudaErrorInvalidValue;
+  return launch("gemm8", &gemm8<C, E, ACT, D, 255>, p, dim3(unsigned((p.m + C::M - 1) / C::M * ((p.n + C::N - 1) / C::N))), 32 * C::W, C::bytes, stream);
 }
-}  // namespace vb
-extern "C" int vb_gemm8(const vb::Gemm8* p, void* stream) {
-  using namespace vb;
-  switch (p->act) {
-    case 0: return run8<128, 128, 64, 3, 2, 2, 0, 255>(*p, stream);
-    case 2: return run8<128, 128, 64, 3, 2, 2, 2, 255>(*p, stream);
-    case 3: return run8<128, 128, 64, 3, 2, 2, 3, 255>(*p, stream);
+template<class E> int typed8(const Gemm8& p, void* stream) {
+  switch (p.act) {
+    case 0: return run8<E, 0>(p, stream);
+    case 2: return run8<E, 2>(p, stream);
+    case 3: return run8<E, 3>(p, stream);
+    case 4: return p.head == 128 ? run8<E, 4, 128>(p, stream) : p.head == 64 ? run8<E, 4, 64>(p, stream) : cudaErrorInvalidValue;
   }
   return cudaErrorInvalidValue;
 }
+}  // namespace vb
+extern "C" int vb_gemm8(const vb::Gemm8* p, void* stream) { return p->half ? vb::typed8<cutlass::half_t>(*p, stream) : vb::typed8<cutlass::bfloat16_t>(*p, stream); }

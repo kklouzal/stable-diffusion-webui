@@ -4,7 +4,6 @@ The formulas are those of comfy.ldm.minimax.model.DiTBlock.  Its tokens come in 
 modulation table; here a token carries its row's number instead, so one pass covers them all.
 """
 import comfy.model_management
-import comfy.quant_ops
 import torch
 from comfy.ldm.minimax import model
 from comfy.ops import CastBiasWeightContext
@@ -28,11 +27,18 @@ def rows_of(segments, tokens, device):
     return _rows["row"]
 
 
+def turn_of(rope):
+    """Cosines, then sines, per token from the engine's 2x2 rotations; made once per model call."""
+    if not hasattr(rope, "_speed_turn"):
+        rope._speed_turn = rope[0, :, 0, :, :, 0].transpose(1, 2).flatten(1).contiguous()
+    return rope._speed_turn
+
+
 def fits(block, x, rope_freqs, attention, options):
     if not hasattr(block, "_speed_fits"):
         attn, mlp = block.attn, block.mlp
         block._speed_fits = attn.head_dim == 128 and attn.heads * attn.head_dim % 256 == 0 and all(rotated_int8(layer) and layer.bias is None for layer in (attn.qkv_proj, attn.out_proj, mlp.fc1, mlp.fc2))
-    return (block._speed_fits and type(block) is Block and attention is None and rope_freqs is not None and x.is_cuda and x.dim() == 2 and x.dtype == torch.bfloat16 and not torch.is_grad_enabled()
+    return (block._speed_fits and type(block) is Block and attention is None and rope_freqs is not None and rope_freqs.dtype == torch.bfloat16 and rope_freqs.shape[-3] == 48 and x.is_cuda and x.dim() == 2 and x.dtype == torch.bfloat16 and not torch.is_grad_enabled()
             and not options.get("torus") and "optimized_attention_override" not in options)
 
 
@@ -46,11 +52,9 @@ def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, at
 
     with CastBiasWeightContext(self.norm1, x, offloadable=True) as (weight, _):
         q8, s = native.quantize(x, norm_eps=self.norm1.eps, weight=weight, scale=scale1, shift=shift1, row=row)
-    q, k, v = project(attn.qkv_proj, q8, s, x).split(inner, dim=-1)
+    cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device, dtype=x.dtype)
+    q, k, v = project(attn.qkv_proj, q8, s, x, heads=(128, False, cast(attn.q_norm), cast(attn.k_norm), attn.q_norm.eps, turn_of(rope_freqs))).split(inner, dim=-1)
     del q8, s
-    heads = lambda t: t.view(1, x.shape[0], attn.heads, 128)
-    cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device)
-    comfy.quant_ops.ck.rms_rope_split_half_(heads(q), heads(k), rope_freqs, cast(attn.q_norm), cast(attn.k_norm), epsilon=attn.q_norm.eps, rot_dim=rope_freqs.shape[-3] * 2)
     out = attend(q, k, v, attn.heads)
     del q, k, v
     q8, s = native.quantize(out)

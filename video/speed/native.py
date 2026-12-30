@@ -14,11 +14,12 @@ class _Attention(ctypes.Structure):
 
 
 class _Quant(ctypes.Structure):
-    _fields_ = [(n, _P) for n in ("x", "weight", "scale", "shift", "heads", "head_bias", "row", "gates", "q", "s")] + [("n", _L), ("width", _I), ("act", _I), ("head", _I), ("eps", _F)]
+    _fields_ = [(n, _P) for n in ("x", "weight", "scale", "shift", "heads", "head_bias", "row", "gates", "q", "s")] + [("n", _L), ("width", _I), ("act", _I), ("head", _I), ("eps", _F), ("half", _I)]
 
 
 class _Product(ctypes.Structure):
-    _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I)]
+    _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I), ("half", _I)]
+    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I)]
 
 
 class _Before(ctypes.Structure):
@@ -68,7 +69,7 @@ ACT = {None: 1, "gelu_tanh": 2, "swiglu": 3}
 
 
 def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, row=None, heads=None, gates=None):
-    """[n, K] bf16 -> rotated int8 [n, K] and its scale [n, 1].
+    """[n, K] bf16 or fp16 -> rotated int8 [n, K] and its scale [n, 1].
 
     With norm_eps the row is normalised first: y = rms_norm(x) * weight * (1 + scale[row]) + shift[row].  heads = (weight [32, K], bias) then also returns
     the 32 gates 2 sigmoid(y @ weight.T + bias) as [n, 32]; given back as gates, each multiplies its head's part of x.
@@ -77,11 +78,11 @@ def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, ro
     width //= 2 if act == "swiglu" else 1
     q, s = torch.empty(n, width, dtype=torch.int8, device=x.device), torch.empty(n, 1, dtype=torch.float32, device=x.device)
     head, head_bias = None, None
-    if heads is not None:  # in the order in which the kernel's threads hold a row
-        head, head_bias = heads[0].reshape(32, -1, 16, 16).transpose(2, 3).contiguous(), heads[1]
+    if heads is not None:
+        head, head_bias = heads[0].contiguous(), heads[1]
         gates = torch.empty(n, 32, dtype=torch.float32, device=x.device)
     call("vb_quant", ctypes.byref(_Quant(ptr(x), ptr(weight), ptr(scale), ptr(shift), ptr(head), ptr(head_bias), ptr(row), ptr(gates), ptr(q), ptr(s), n, width,
-                                         ACT[act] if norm_eps is None else 0, 0 if gates is None else width // gates.shape[1], norm_eps or 0.0)))
+                                         ACT[act] if norm_eps is None else 0, 0 if gates is None else width // gates.shape[1], norm_eps or 0.0, x.dtype == torch.float16)))
     return (q, s) if heads is None else (q, s, gates)
 
 
@@ -92,15 +93,21 @@ def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0):
     return x
 
 
-def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None):
-    """int8 q @ weight.T with its scales and bias, as bf16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
+def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16):
+    """int8 q @ weight.T with its scales and bias, as bf16 or fp16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
+
+    heads = (size 128 or 64, woven, norm weight of q, of k, eps, cosines and sines [n, 2 P]) says that the result is q, k and v in heads of that size, one after the
+    other or, woven, taking turns head by head, and has q and k normalised per head (weights may be None) and their pairs (i, i + P), P = 3/8 size, rotated.
 
     With a residual: residual + gate[row] * product, written over the residual.
     """
     width = weight.shape[0] // (2 if act == "swiglu" else 1)
-    out = torch.empty(q.shape[0], width, dtype=torch.bfloat16, device=q.device) if residual is None else residual
+    # Rows of tiles that stay in the L2 cache while the weights stream past them; found by trial on the GB10, where 9 x 32 tiles are three full loads of its processors.
+    chunk = 10 if q.shape[1] < 8192 else 9 if width == 4096 else 8
+    out = torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
     call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
-                                           int(weight_scale.numel() > 1), 8 if q.shape[1] >= 8192 else 10, 0 if act is None else ACT[act])))
+                                           int(weight_scale.numel() > 1), chunk, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
+                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1]) if heads else ()))))
     return out
 
 
