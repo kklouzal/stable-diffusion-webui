@@ -7,11 +7,13 @@
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
+#include "rope.h"
 #include "tile.h"
 namespace vb {
 using namespace cute;
 using E = cutlass::bfloat16_t;
-struct Att { const E *q, *k, *v; E* o; int Sq, Sk, H; long qr, kr, vr, orr, hs; float scale_log2; };  // row strides, head stride (elements)
+struct Att { const E *q, *k, *v; E* o; int Sq, Sk, H; long qr, kr, vr, orr, hs; float scale_log2; const float* sums; Turn turn; };  // row strides, head stride (elements)
+// sums [Sq, 32], if any: the queries are as the matrix product left them, with the sums of the squares of 128 columns each, and are normalised and turned here.
 
 template<class T, bool RING, bool SCALED> __global__ __maxnreg__(255) void att(__grid_constant__ const Att p) {
   constexpr int M = T::kBlockM, N = T::kBlockN, D = T::kHeadDim, W = T::kNWarps, RW = M / (16 * W), SLOT = N * D * 2; extern __shared__ char sm[];
@@ -29,6 +31,19 @@ template<class T, bool RING, bool SCALED> __global__ __maxnreg__(255) void att(_
   auto scQ = make_tiled_copy_A(typename T::SmemCopyAtom{}, mma); auto stQ = scQ.get_thread_slice(tidx); Tensor sqQ = stQ.partition_S(sQ);
   auto scK = make_tiled_copy_B(typename T::SmemCopyAtom{}, mma); auto stK = scK.get_thread_slice(tidx); Tensor sqK = stK.partition_S(sK);
   auto scV = make_tiled_copy_B(typename T::SmemCopyAtomTransposed{}, mma); auto stV = scV.get_thread_slice(tidx); Tensor sqV = stV.partition_S(sVt);
+  if (p.sums) { constexpr int JOBS = D / 16, EACH = M * JOBS / (32 * W);  // 8 pairs of a row each.  All reading comes first: one memory latency for a block, not one per job.
+    const int j = tidx % JOBS * 8, a = blockIdx.y * D + j; uint4 X[EACH], Y[EACH]; float sum[EACH]; Angles angles[EACH];
+    #pragma unroll
+    for (int i = 0; i < EACH; ++i) { const long row = row0 + min(tidx / JOBS + i * 32 * W / JOBS, ql - 1); const E* x = p.q + head + row * p.qr + j; X[i] = *(const uint4*)x; Y[i] = *(const uint4*)(x + D / 2);
+      const float4 s = *(const float4*)(p.sums + row * 4 * JOBS + j / 2); sum[i] = (s.x + s.y) + (s.z + s.w); angles[i].read(p.turn, row, blockIdx.y * (D / 2) + j); }
+    #pragma unroll
+    for (int i = 0; i < EACH; ++i) { float l[8], r[8];
+      #pragma unroll
+      for (int d = JOBS / 2; d; d >>= 1) sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], d);
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) { l[e] = float(((const E*)&X[i])[e]); r[e] = float(((const E*)&Y[i])[e]); }
+      const int m = tidx / JOBS + i * 32 * W / JOBS; uint4 A, B; turn8(A, B, l, r, p.turn, angles[i], a, D / 2, rsqrtf(sum[i] / p.turn.K + p.turn.eps) * p.turn.gain); *(uint4*)&sQ(m, j) = A; *(uint4*)&sQ(m, j + D / 2) = B; }
+  } else
   #pragma unroll
   for (int m = 0; m < size<1>(tQ); ++m) { const E* r = p.q + head + (row0 + min(get<0>(cQ(0, m, 0)), ql - 1)) * p.qr;
     #pragma unroll
@@ -134,4 +149,4 @@ template<int M, int W, bool RING> int start(const Att& p, void* stream) {
   return launch("att", p.scale_log2 == 1.f ? &att<T, RING, false> : &att<T, RING, true>, p, dim3((p.Sq + M - 1) / M, p.H), T::kNThreads, T::kSmemQSize + (RING ? 2 : 1) * T::kSmemKVSize + 16, stream);
 }
 }  // namespace vb
-extern "C" int vb_att(const vb::Att* p, void* stream) { return p->Sk >= 4096 ? vb::start<256, 8, true>(*p, stream) : vb::start<128, 4, false>(*p, stream); }
+extern "C" int vb_att(const vb::Att* p, void* stream) { if (p->sums && p->turn.K != 4096) return cudaErrorInvalidValue; return p->Sk >= 4096 ? vb::start<256, 8, true>(*p, stream) : vb::start<128, 4, false>(*p, stream); }

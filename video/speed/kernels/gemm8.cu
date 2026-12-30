@@ -9,10 +9,10 @@
 #include "tile.h"
 namespace vb {
 using namespace cute;
-struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const void *bias, *gate, *residual; const int* row; void* out; long m; int n, k, sw_step, chunk, act, half; const void *turn, *norm[2]; float eps; int head, weave; float gain; };
+struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const void *bias, *gate, *residual; const int* row; void* out; long m; int n, k, sw_step, chunk, act, half; const void *turn, *norm[2]; float eps; int head, weave; float gain; float* sums; };
 // act: 0 none, 2 tanh GELU, 3 SwiGLU (n counts both halves), 4 norm and turn.  half: fp16 instead of bf16.  For 4: heads of 128 or 64 columns; weave: q, k and v
 // alternate head by head instead of following each other; turn [m, 2 P] holds the cosines and sines of a head's pairs (i, i + P), i < P = 3/8 head; norm: weights
-// for q and k, if any; gain: a further factor of q.
+// for q and k, if any; gain: a further factor of q.  sums [m, tiles of n]: where the sum of the squares of a row's results in a tile goes, if anywhere.
 
 template<int M_, int N_, int K_, int S_, int WM, int WN> struct Shape8 {  // WM x WN warps share the tile
   static constexpr int M = M_, N = N_, K = K_, S = S_, W = WM * WN, bits = K == 64 ? 2 : 3;
@@ -137,6 +137,12 @@ template<class C, class E, int ACT, int D, int R> __global__ __maxnreg__(R) void
       *(unsigned*)at = pair; }
   __syncthreads(); E* g = p_out + m0 * no + n0;
   for (int u = tidx; u < M * NO / 8; u += T) { const int r = u / (NO / 8), q = u % (NO / 8) * 8; if (r < ml && q < nl) *(uint4*)(g + (long)r * no + q) = *(const uint4*)(st + r * NO + q); }
+  if (ACT == 0 && p.sums) for (int u = tidx; u < M * NO / 8; u += T) { const int r = u / (NO / 8); const E* x = st + u * 8; float sum = 0;  // a row belongs to NO / 8 neighbouring threads of a warp
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) if (u % (NO / 8) * 8 + e < nl) sum += float(x[e]) * float(x[e]);
+    #pragma unroll
+    for (int d = NO / 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (u % (NO / 8) == 0 && r < ml) p.sums[(m0 + r) * NT + n0 / NO] = sum; }
 }
 template<class E, int ACT, int D = 0> int run8(const Gemm8& p, void* stream) {
   using C = Shape8<128, 128, 64, 3, 2, 2>; if (p.k % C::K || p.n % (ACT == 4 ? 3 * 128 : ACT == 3 ? 16 : 8) || p.m <= 0) return cudaErrorInvalidValue;

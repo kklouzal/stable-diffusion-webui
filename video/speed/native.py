@@ -10,8 +10,12 @@ LOG2_E = 1.4426950408889634
 UNIT = 1 / LOG2_E  # the attention's scale for queries that carry fold(dim): the softmax's weights are then plain powers of two of q k
 
 
+class _Turned(ctypes.Structure):
+    _fields_ = [("weight", _P), ("tab", _P * 3), ("pos", _P * 3), ("width", _I), ("lead", _I), ("eps", _F), ("gain", _F)]
+
+
 class _Attention(ctypes.Structure):
-    _fields_ = [(n, _P) for n in "qkvo"] + [(n, _I) for n in ("rows_q", "rows_k", "heads")] + [(n, _L) for n in ("step_q", "step_k", "step_v", "step_o", "step_head")] + [("scale_log2", _F)]
+    _fields_ = [(n, _P) for n in "qkvo"] + [(n, _I) for n in ("rows_q", "rows_k", "heads")] + [(n, _L) for n in ("step_q", "step_k", "step_v", "step_o", "step_head")] + [("scale_log2", _F), ("sums", _P), ("turn", _Turned)]
 
 
 class _Quant(ctypes.Structure):
@@ -20,7 +24,7 @@ class _Quant(ctypes.Structure):
 
 class _Product(ctypes.Structure):
     _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I), ("half", _I)]
-    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I), ("gain", _F)]
+    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I), ("gain", _F), ("sums", _P)]
 
 
 class _Before(ctypes.Structure):
@@ -36,7 +40,7 @@ class _Norm(ctypes.Structure):
 
 
 class _Rope(ctypes.Structure):
-    _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("tab", _P * 3), ("pos", _P * 3), ("n", _L), ("width", _I), ("head", _I), ("skip", _I), ("eps", _F), ("gain", _F)]
+    _fields_ = [("x", _P), ("o", _P), ("n", _L), ("turn", _Turned), ("head", _I)]
 
 
 def call(name, *args):
@@ -66,12 +70,21 @@ def fold(dim):
     return dim ** -0.5 * LOG2_E
 
 
-def attention(q, k, v, scale=None):
-    """Dense attention over [tokens, heads, 128] bf16 tensors (any row stride, one head stride)."""
+def turned(width, weight, eps, tables=(), positions=(), lead=0, gain=1.0):
+    """What the kernels need to know of gain times the RMS norm over a whole row, and the split-half rotary embedding: tables [entries, width / 2, 2]
+    of cosines and sines, one or three that take turns pair by pair, starting with table `lead`, and the entry of each row in them."""
+    pad = lambda ts: (_P * 3)(*([ptr(t) for t in ts] + [None] * (3 - len(ts))))
+    return _Turned(ptr(weight), pad(tables), pad(positions), width, lead, eps, gain)
+
+
+def attention(q, k, v, scale=None, sums=None, turn=None):
+    """Dense attention over [tokens, heads, 128] bf16 tensors (any row stride, one head stride).
+
+    With the sums that product() made for q, and turned(...), the queries are normalised and rotated on the way in."""
     n, heads, dim = q.shape
     out = torch.empty(n, heads, dim, dtype=q.dtype, device=q.device)
     call("vb_att", ctypes.byref(_Attention(ptr(q), ptr(k), ptr(v), ptr(out), n, k.shape[0], heads, q.stride(0), k.stride(0), v.stride(0), out.stride(0), dim,
-                                              (dim ** -0.5 if scale is None else scale) * LOG2_E)))
+                                              (dim ** -0.5 if scale is None else scale) * LOG2_E, ptr(sums), turn or _Turned())))
     return out
 
 
@@ -112,20 +125,19 @@ def rms_norm(x, weight=None, eps=1e-6):
     return out
 
 
-def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0, gain=1.0):
-    """gain times the RMS norm over the whole row, and the split-half rotary embedding, in place on [n, K] bf16."""
-    pad = lambda ts: (_P * 3)(*([ptr(t) for t in ts] + [None] * (3 - len(ts))))
-    call("vb_norm_rope", ctypes.byref(_Rope(ptr(x), ptr(weight), ptr(x), pad(tables), pad(positions), x.shape[0], x.shape[1], head, skip, eps, gain)))
+def norm_rope(x, head, turn):
+    """turned(...) in place on [n, K] bf16 with heads of that size"""
+    call("vb_norm_rope", ctypes.byref(_Rope(ptr(x), ptr(x), x.shape[0], turn, head)))
     return x
 
 
-def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16):
+def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16, sums=None):
     """int8 q @ weight.T with its scales and bias, as bf16 or fp16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
 
     heads = (size 128 or 64, woven, norm weight of q, of k, eps, cosines and sines [n, 2 P], gain of q) says that the result is q, k and v in heads of that size, one after the
     other or, woven, taking turns head by head, and has q and k normalised per head (weights may be None) and their pairs (i, i + P), P = 3/8 size, rotated.
 
-    With a residual: residual + gate[row] * product, written over the residual.
+    With a residual: residual + gate[row] * product, written over the residual.  sums [n, width / 128] receives the sums of the squares of 128 columns each.
     """
     width = weight.shape[0] // (2 if act == "swiglu" else 1)
     # Rows of tiles that stay in the L2 cache while the weights stream past them; found by trial on the GB10, where 9 x 32 tiles are three full loads of its processors.
@@ -133,7 +145,7 @@ def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual
     out = torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
     call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
                                            int(weight_scale.numel() > 1), chunk, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
-                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()))))
+                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()), sums=ptr(sums))))
     return out
 
 

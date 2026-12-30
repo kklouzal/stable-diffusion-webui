@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include "launch.h"
+#include "rope.h"
 namespace vb {
 constexpr int TH = 128;
 __device__ __forceinline__ float f32(__nv_bfloat16 v) { return __bfloat162float(v); }
@@ -15,7 +16,7 @@ __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
 struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; };  // half: fp16 instead of bf16; eps below 0: the row keeps its size
 // act: 0 norm + modulation, 1 as is, 2 tanh GELU, 3 SwiGLU
 using BF = __nv_bfloat16;
-struct Rope { const BF *x, *weight; BF* o; const float2* tab[3]; const int* pos[3]; long n; int K, D, skip; float eps, gain; };
+struct Rope { const BF* x; BF* o; long n; Turn turn; int D; };
 
 // H4 of the "regular" Hadamard matrix is s - 2 x[3 - i]; its Kronecker powers are radix-4 passes.  Each call covers two digits, scaled by 1/4.
 __device__ __forceinline__ void h4(float& a, float& b, float& c, float& d) { float s = a + b + c + d, A = s - 2 * d, B = s - 2 * c, C = s - 2 * b, D = s - 2 * a; a = A; b = B; c = C; d = D; }
@@ -159,21 +160,14 @@ template<class E, int ACT> __global__ void quant_act(const __grid_constant__ Qua
   finish(p, n, sm, red);
 }
 template<int U> __global__ void norm_rope(const __grid_constant__ Rope p) { __shared__ float red[4];  // a thread owns 8 pairs per unit
-  const int t = threadIdx.x, half = p.D / 2, units = p.K / 16; const long n = blockIdx.x; const BF* x = p.x + n * p.K; BF* o = p.o + n * p.K; float v[16 * U], sum = 0;
+  const int t = threadIdx.x, K = p.turn.K, half = p.D / 2, units = K / 16; const long n = blockIdx.x; const BF* x = p.x + n * K; BF* o = p.o + n * K; float v[16 * U], sum = 0; Angles angles[U];
   #pragma unroll
-  for (int k = 0; k < U; ++k) { const int u = t + k * TH, j = 8 * u, a = (j / half) * p.D + j % half; if (u < units) { const uint4 A = *(const uint4*)(x + a), B = *(const uint4*)(x + a + half); const BF *pa = (const BF*)&A, *pb = (const BF*)&B;
+  for (int k = 0; k < U; ++k) { const int u = t + k * TH, j = 8 * u, a = (j / half) * p.D + j % half; if (u < units) { angles[k].read(p.turn, n, j); const uint4 A = *(const uint4*)(x + a), B = *(const uint4*)(x + a + half); const BF *pa = (const BF*)&A, *pb = (const BF*)&B;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) { v[16 * k + i] = __bfloat162float(pa[i]); v[16 * k + 8 + i] = __bfloat162float(pb[i]); sum += v[16 * k + i] * v[16 * k + i] + v[16 * k + 8 + i] * v[16 * k + 8 + i]; } } }
-  const float inv = rsqrtf(all<false>(sum, red) / p.K + p.eps) * p.gain; const float2* tab[3];
+    for (int i = 0; i < 8; ++i) { v[16 * k + i] = f32(pa[i]); v[16 * k + 8 + i] = f32(pb[i]); sum += v[16 * k + i] * v[16 * k + i] + v[16 * k + 8 + i] * v[16 * k + 8 + i]; } } }
+  const float scale = rsqrtf(all<false>(sum, red) / K + p.turn.eps) * p.turn.gain;
   #pragma unroll
-  for (int a = 0; a < 3; ++a) tab[a] = p.tab[a] ? p.tab[a] + (long)p.pos[a][n] * (p.K / 2) : nullptr;
-  #pragma unroll
-  for (int k = 0; k < U; ++k) { const int u = t + k * TH, j = 8 * u, a = (j / half) * p.D + j % half; if (u < units) { uint4 A, B; BF *pa = (BF*)&A, *pb = (BF*)&B;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) { float l = v[16 * k + i] * inv * __bfloat162float(p.weight[a + i]), r = v[16 * k + 8 + i] * inv * __bfloat162float(p.weight[a + half + i]);
-      if (p.tab[0]) { const int c = j + i; const float2 cs = c < p.skip ? make_float2(1, 0) : tab[p.tab[1] ? (c - p.skip) % 3 : 0][c]; const float m = cs.x * l - cs.y * r; r = cs.y * l + cs.x * r; l = m; }
-      pa[i] = __float2bfloat16(l); pb[i] = __float2bfloat16(r); }
-    *(uint4*)(o + a) = A; *(uint4*)(o + a + half) = B; } }
+  for (int k = 0; k < U; ++k) { const int u = t + k * TH, j = 8 * u, a = (j / half) * p.D + j % half; if (u < units) { uint4 A, B; turn8(A, B, v + 16 * k, v + 16 * k + 8, p.turn, angles[k], a, half, scale); *(uint4*)(o + a) = A; *(uint4*)(o + a + half) = B; } }
 }
 }  // namespace vb
 extern "C" int vb_quant(const vb::Quant* p, void* stream) {
@@ -185,6 +179,6 @@ extern "C" int vb_quant(const vb::Quant* p, void* stream) {
   return f ? launch("quant", f, *p, dim3((unsigned)p->n), TH, (room(p->K) + 4) * sizeof(float), stream) : cudaErrorInvalidValue;
 }
 extern "C" int vb_norm_rope(const vb::Rope* p, void* stream) {
-  using namespace vb; if (p->K <= 0 || p->K > 4096 || p->K % 16 || p->D % 16 || p->K % p->D) return cudaErrorInvalidValue;
-  return p->n ? launch("norm_rope", p->K <= 2048 ? norm_rope<1> : norm_rope<2>, *p, dim3((unsigned)p->n), TH, 0, stream) : 0;
+  using namespace vb; const int K = p->turn.K; if (K <= 0 || K > 4096 || K % 16 || p->D % 16 || K % p->D) return cudaErrorInvalidValue;
+  return p->n ? launch("norm_rope", K <= 2048 ? norm_rope<1> : norm_rope<2>, *p, dim3((unsigned)p->n), TH, 0, stream) : 0;
 }

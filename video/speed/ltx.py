@@ -35,23 +35,21 @@ class Rotary:
     """Cosine and sine per token pair as one small table per axis.  The engine hands over a 2x2 matrix per token and pair; most rows repeat."""
 
     def __init__(self, matrix):  # [1, tokens, heads, pairs, 2, 2]
-        turn = torch.stack([matrix[0, ..., 0, 0], matrix[0, ..., 1, 0]], -1).float().flatten(1, 2)  # [tokens, width / 2, 2]
-        width = turn.shape[1]
-        self.head, self.skip = matrix.shape[3] * 2, width % 3
-        still = turn.new_tensor([1.0, 0.0])
-        for axes, skip in ((3, self.skip), (1, 0)):
-            pairs = [torch.arange(skip + a, width, axes, device=turn.device) for a in range(axes)]
+        turn = torch.stack([matrix[0, ..., 0, 0], matrix[0, ..., 1, 0]], -1).flatten(1, 2)  # [tokens, width / 2, 2]
+        width, still = turn.shape[1], turn.new_tensor([1.0, 0.0])
+        for axes, skip in ((3, width % 3), (1, 0)):  # three axes take turns, behind the pairs that are left over and do not turn
             if skip and not (turn[:, :skip] == still).all():
                 continue
-            self.tables, self.positions, self.skip = [], [], skip
-            for own in pairs:
+            self.tables, self.positions, self.lead = [], [], -skip % 3
+            for axis in range(axes):
+                own = torch.arange(skip + axis, width, axes, device=turn.device)
                 part = turn[:, own].flatten(1)
                 key = part.double() @ torch.rand(part.shape[1], dtype=torch.float64, device=turn.device, generator=torch.Generator(turn.device).manual_seed(0))
                 _, index = torch.unique(key, return_inverse=True)
                 first = torch.full((int(index.max()) + 1,), turn.shape[0], device=turn.device).scatter_reduce_(0, index, torch.arange(turn.shape[0], device=turn.device), "amin")
                 if axes > 1 and not torch.equal(part[first][index], part):
                     break
-                table = turn.new_zeros(first.shape[0], width, 2)
+                table = still.repeat(first.shape[0], width, 1)
                 table[:, own] = turn[first][:, own]
                 self.tables.append(table)
                 self.positions.append(index.int())
@@ -74,27 +72,33 @@ def heads(attn):
         return weight, bias
 
 
-def normed(x, norm, head, turn=None, gain=1.0):
-    """gain times the norm over all heads, turned if there is a rotation, in place"""
+def turned(x, norm, turn, gain=1.0):
+    """gain times the norm over all heads, and the rotation if there is one"""
     with CastBiasWeightContext(norm, x, offloadable=True) as (weight, _):
-        return native.norm_rope(x, weight, norm.eps, head, *(turn.tables, turn.positions, turn.skip) if turn else (), gain=gain)
+        return native.turned(x.shape[1], weight, norm.eps, *(turn.tables, turn.positions, turn.lead) if turn else (), gain=gain)
 
 
-def attend(q, k, v, count):
-    """[tokens, count * dim] -> the same, through the engine's attention entry.  The queries carry native.fold(dim)."""
-    split = lambda t: t.view(1, t.shape[0], count, -1).transpose(1, 2)
-    return av_model.comfy.ops.scaled_dot_product_attention(split(q), split(k), split(v), attn_mask=None, dropout_p=0.0, is_causal=False, scale=native.UNIT)[0].transpose(0, 1).reshape(q.shape[0], -1)
+def attend(attn, q, k, v, sums, turn, its_turn):
+    """[tokens, heads * dim] -> the same, from what the matrix products made.  The queries carry the attention's scale."""
+    count, dim = attn.heads, attn.dim_head
+    how = turned(q, attn.q_norm, turn, native.fold(dim))
+    native.norm_rope(k, dim, turned(k, attn.k_norm, its_turn))
+    if sums is not None:
+        return native.attention(*(t.view(t.shape[0], count, dim) for t in (q, k, v)), native.UNIT, sums, how).flatten(1)
+    q, k, v = (t.view(1, t.shape[0], count, dim).transpose(1, 2) for t in (native.norm_rope(q, dim, how), k, v))
+    return av_model.comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=native.UNIT)[0].transpose(0, 1).reshape(q.shape[2], -1)
 
 
 def attention(attn, stream, how, gate, row, turn=None, other=None, its=None, its_turn=None):
     """stream += gate[row] * attention from the stream, modulated as how says, to the other tokens, modulated as its says, or to itself"""
     q8, s, gates = native.quantize(stream, **how, heads=heads(attn))
-    q = project(attn.to_q, q8, s, stream)
+    sums = torch.empty(stream.shape[0], attn.heads, device=stream.device) if attn.dim_head == 128 else None  # the own attention norms and turns its queries itself
+    q = project(attn.to_q, q8, s, stream, sums=sums)
     if other is not None:
         q8, s = native.quantize(other, **its)
     k, v = project(attn.to_k, q8, s, stream), project(attn.to_v, q8, s, stream)
     del q8, s
-    out = attend(normed(q, attn.q_norm, attn.dim_head, turn, native.fold(attn.dim_head)), normed(k, attn.k_norm, attn.dim_head, its_turn if other is not None else turn), v, attn.heads)
+    out = attend(attn, q, k, v, sums, turn, its_turn if other is not None else turn)
     del q, k, v
     q8, s = native.quantize(out, gates=gates)
     project(attn.to_out[0], q8, s, stream, residual=stream, gate=gate, row=row)
@@ -107,7 +111,7 @@ def fits(block, x, contexts, timesteps, pes, masks, options):
         block._speed_fits = block.cross_attention_adaln and all(rotated_int8(layer) for layer in layers) and all(attn.to_gate_logits is not None and attn.heads == 32 for attn in attns)
     tensors = (*x, *contexts)
     return (block._speed_fits and all(t is not None and t.is_cuda and t.dtype == torch.bfloat16 and t.shape[0] == 1 and t.numel() for t in tensors) and all(mask is None for mask in masks)
-            and all(pe[1] for pe in pes) and all(isinstance(t, av_model.CompressedTimestep) for t in timesteps[:3]) and all(t.shape[1] in (1, x[1].shape[1]) for t in timesteps[3:])
+            and all(pe[1] and pe[0].dtype == torch.bfloat16 for pe in pes) and all(isinstance(t, av_model.CompressedTimestep) for t in timesteps[:3]) and all(t.shape[1] in (1, x[1].shape[1]) for t in timesteps[3:])
             and not torch.is_grad_enabled() and not options.get("stg_skip_self_attn") and all(options.get(k, True) for k in ("run_vx", "run_ax", "a2v_cross_attn", "v2a_cross_attn")))
 
 
@@ -161,7 +165,7 @@ def rotations(self, coords, frame_rate, dtype):
             kept = self._speed_rotations = None  # room for the new ones
             made = _rotations(self, coords, frame_rate, dtype)
             for pe in (*made[0], *made[1]):
-                if pe[1]:  # the layout that this file's block takes
+                if pe[1] and pe[0].dtype == torch.bfloat16:  # what this file's block takes
                     Rotary.of(pe)
             self._speed_rotations = kept = (own, frame_rate, dtype, made)
         return kept[3]
