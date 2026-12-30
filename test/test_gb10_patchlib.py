@@ -175,7 +175,7 @@ def test_write_failing_midway_leaves_the_target_intact(tmp_path: Path):
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
 
-    result = subprocess.run([sys.executable, "-c", script, str(GB10), str(target)], capture_output=True, text=True, preexec_fn=limit_file_size)
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(GB10), str(target)], capture_output=True, text=True, preexec_fn=limit_file_size)
 
     assert result.returncode != 0 and "File too large" in result.stderr
     assert snapshot(tmp_path) == before

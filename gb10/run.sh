@@ -310,6 +310,7 @@ mkdir "${PATCH_REHEARSAL_ROOT}" "${EXTENSION_BACKUP_ROOT}"
 # patcher accepts its patched text. Images and tags are not touched.
 DEPLOY_PHASE=checks
 PREVIOUS_IMAGE_ID=""
+PREVIOUS_ENV=""
 PREVIOUS_PORT="${PORT}"
 NEW_OWNED_EXTENSIONS=()
 # Marks the container this run creates, so a rollback never removes one it did not create.
@@ -433,7 +434,8 @@ found=0; container_exists "${CONTAINER_NAME}" || found=$?
 require_answer "${found}"
 if (( found == 0 )); then
   PREVIOUS_IMAGE_ID="$(sudo "${DOCKER_BIN}" inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
-  PREVIOUS_PORT="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" | sed -n 's/^A1111_PORT=//p')"
+  PREVIOUS_ENV="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}")"
+  PREVIOUS_PORT="$(sed -n 's/^A1111_PORT=//p' <<<"${PREVIOUS_ENV}")"
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
 fi
 # With host networking another server on a port would answer the readiness and smoke checks for the new container.
@@ -447,6 +449,11 @@ require_free_port() {  # $1 port, $2 the variable that sets it
 if [[ -z "${PREVIOUS_IMAGE_ID}" || "${PREVIOUS_PORT}" != "${PORT}" ]]; then
   require_free_port "${PORT}" PORT
 fi
+for name in VIDEO_PORT VIDEO_ENGINE_PORT; do
+  if ! grep -qx "${name}=${!name}" <<<"${PREVIOUS_ENV}"; then
+    require_free_port "${!name}" "${name}"
+  fi
+done
 DEPLOY_PHASE=replacing
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
   sudo "${DOCKER_BIN}" stop -t "${STOP_TIMEOUT}" "${CONTAINER_NAME}" >/dev/null
