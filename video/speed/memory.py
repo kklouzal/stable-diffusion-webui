@@ -49,10 +49,31 @@ _decode = MiniMaxH3VideoVAE.decode
 
 
 def decode(self, z, output_buffer=None):
-    """The decoder writes its pictures piece by piece into a channels-first clip, each through a temporary copy; so let it do that on the GPU."""
-    if output_buffer is None or output_buffer.device == z.device:
+    """The decoder finishes a few frames at a time and copies them into a channels-first clip, each time through a temporary copy.  So it gets a buffer on the
+    GPU, and from there each channel of the new frames goes to its place in one piece.  The model's attribute finished_frames, if it has one, is then called with
+    the clip [1, 3, frames, height, width] and the number of frames that are there."""
+    if output_buffer is None or output_buffer.device == z.device or z.shape[0] != 1 or z.shape[2] == 1:
         return _decode(self, z, output_buffer)
-    return touched(output_buffer).copy_(_decode(self, z, torch.empty_like(output_buffer, device=z.device)))
+    touched(output_buffer)
+    done, finalize, tell = 0, self._finalize_pixels, getattr(self, "finished_frames", None)
+
+    def finished(part):
+        nonlocal done
+        part = finalize(part)
+        count = min(part.shape[2], output_buffer.shape[2] - done)
+        for to, source in zip(output_buffer[0], part[0]):
+            to[done:done + count].copy_(source[:count])
+        done += count
+        if tell:
+            tell(output_buffer, done)
+        return part
+
+    self._finalize_pixels = finished
+    try:
+        _decode(self, z, torch.empty_like(output_buffer, device=z.device))
+    finally:
+        del self._finalize_pixels
+    return output_buffer
 
 
 _copy_from = BaseLayoutParams.copy_from

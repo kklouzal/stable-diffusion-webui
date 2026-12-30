@@ -107,7 +107,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             for name in model.files:
                 (self.root / "models" / name).parent.mkdir(exist_ok=True)
                 (self.root / "models" / name).touch()
-        self.app = service.build_app()
+        self.app, self.key = service.build_app(), service.SERVICE
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -143,6 +143,27 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.status())["engine_running"])
         self.assertEqual((await self.until(await self.make(), "done"))["state"], "done")  # and it starts again
 
+    async def test_asking_for_the_models_starts_the_engine_for_the_first_job(self):
+        await self.client.get("/video/v1/models")
+        while not (await self.status())["engine_running"]:
+            await asyncio.sleep(0.02)
+        service = self.app[self.key]
+        early = service.engine.process
+        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
+        self.assertIs(service.engine.process, early)
+        await asyncio.sleep(1.5)
+        self.assertFalse((await self.status())["engine_running"])  # expected or not, an idle engine stops
+
+    async def test_an_engine_started_early_starts_anew_when_memory_has_become_scarce(self):
+        await self.client.get("/video/v1/models")
+        while not (await self.status())["engine_running"]:
+            await asyncio.sleep(0.02)
+        service = self.app[self.key]
+        early, self.free_gb = service.engine.process, 36.0
+        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
+        self.assertIsNot(service.engine.process, early)
+        self.assertEqual(service.engine.leaves_gb, 12.0)
+
     async def test_cancel_stops_only_that_job(self):
         running, waiting, last = await self.make("slow"), await self.make(), await self.make()
         await self.until(running, "running")
@@ -165,6 +186,14 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         job = await self.make()
         await unload
         self.assertEqual((await self.until(job, "done", "failed"))["state"], "done")
+
+    async def test_an_engine_unloaded_while_it_starts_early_does_not_stop_the_service(self):
+        for pause in (0, 0.05, 0.3):
+            await self.client.get("/video/v1/models")
+            await asyncio.sleep(pause)
+            await self.client.post("/video/v1/unload")
+            self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
+            await self.client.post("/video/v1/unload")
 
     async def test_the_engine_leaves_memory_to_other_programs(self):
         import service

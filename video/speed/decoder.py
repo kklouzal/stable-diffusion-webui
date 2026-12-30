@@ -12,8 +12,35 @@ from comfy.ldm.lightricks.vae import na_diffusion_decoder as engine
 from . import native
 from .memory import touched
 
-BYTES_PER_TOKEN = 2048  # of the last stage at its peak: the stream, the context and a slab's queries, keys and values
-SLAB = 16
+SLAB = 16  # frames
+WIDTH = 256 * 2  # bytes per token of the last stage
+
+
+class Pass:
+    """One block's way through the clip.  It pulls the block before it along where that has not finished the frames it needs."""
+
+    def __init__(self, stage, block, rings, source=None):
+        self.stage, (self.window, before, after), self.rings, self.source = stage, block, rings, source
+        self.before, self.after = ({n: t.data_ptr() for n, t in part.items()} for part in (before, after))
+        self.ready = self.done = 0  # frames whose queries, keys and values were made, and frames that are finished
+
+    def advance(self, to):
+        frames, height, width = self.stage.size
+        plane, (q, k, v, out) = height * width, self.rings
+        x, context = self.stage.x.data_ptr(), self.stage.context.data_ptr()
+        while self.done < min(to, frames):
+            a, b = self.done, min(self.done + SLAB, frames)
+            need = min(frames, max(b + self.window[0] // 2, self.window[0]))
+            if need > self.ready:
+                if self.source:
+                    self.source.advance(need)
+                turn = {f"rope_{axis}": t.data_ptr() for axis, t in zip("thw", self.stage.rope)}
+                native.decoder_before((need - self.ready) * plane, x=x, context=context + self.ready * plane * WIDTH, q=q.data_ptr(), k=k.data_ptr(), v=v.data_ptr(), **self.before, **turn,
+                                      first=self.ready, height=height, width=width, ring=q.shape[0])
+                self.ready = need
+            native.neighbours(q, k, v, out, (frames, height, width), 4, (a, b), self.window, q.shape[0], q.shape[0])
+            native.decoder_after((b - a) * plane, x=x + a * plane * WIDTH, out=out.data_ptr(), **self.after)
+            self.done = b
 
 
 class LastStage:
@@ -41,68 +68,55 @@ class LastStage:
         return (decoder.default_inference_timesteps.shape[0] == 1 and decoder.model_output_type == "x0" and decoder.conv_out.weight.shape[1] == 256 and decoder.patch_size == 4
                 and all(b.attn.head_dim == 64 and b.context_proj.weight.shape == (256, 256) and b.mlp.w_up.weight.shape[0] == 1024 and max(b.attn.kernel_size) <= 11 for b in decoder.diff_blocks))
 
-    def run(self, context, x):
-        """All blocks on x [frames, height, width, 256], in place."""
-        frames, height, width, _ = x.shape
-        plane = height * width
-        ring, step = min(frames, SLAB + 10), plane * 256 * x.element_size()
-        rope = [torch.stack(t, -1).contiguous() for t in engine._rope_tables((frames, height, width), self.turns, "cuda")]
-        q, k, v = (x.new_empty(ring, height, width, 256) for _ in range(3))
-        out = x.new_empty(min(frames, SLAB), height, width, 256)
-        for window, before, after in self.blocks:
-            before, after = ({n: t.data_ptr() for n, t in part.items()} for part in (before, after))
-            ready = 0
-            for a in range(0, frames, SLAB):
-                b = min(a + SLAB, frames)
-                need = min(frames, max(b + window[0] // 2, window[0]))
-                if need > ready:
-                    native.decoder_before((need - ready) * plane, x=x.data_ptr(), context=context.data_ptr() + ready * step, q=q.data_ptr(), k=k.data_ptr(), v=v.data_ptr(), **before,
-                                          rope_t=rope[0].data_ptr(), rope_h=rope[1].data_ptr(), rope_w=rope[2].data_ptr(), first=ready, height=height, width=width, ring=ring)
-                    ready = need
-                native.neighbours(q, k, v, out, (frames, height, width), 4, (a, b), window, ring, ring)
-                native.decoder_after((b - a) * plane, x=x.data_ptr() + a * step, out=out.data_ptr(), **after)
-        return x
+    @staticmethod
+    def memory(frames, plane):
+        """Bytes for a clip: the stream, the context and the noise, and two sets of rings."""
+        return plane * (frames * (2 * WIDTH + 96) + 2 * WIDTH * (3 * min(frames, SLAB + 10) + min(frames, SLAB)))
 
-    def pictures(self, context, noise, into):
-        """noise [1, 3, frames, 4 height, 4 width] -> pictures from 0 to 1 in into [frames, 4 height, 4 width, 3]"""
-        d = self.decoder
-        parts = range(0, noise.shape[2], SLAB)
-        x = torch.cat([d.conv_in_x_t(engine.patchify(noise[:, :, i:i + SLAB], 4).permute(0, 2, 3, 4, 1)) for i in parts], 1)[0]
-        self.run(context, x)
-        for i in parts:
-            part = d.conv_out(d.norm_out(x[i:i + SLAB]))
-            n, height, width, _ = part.shape
+    def pictures(self, context, noise, into, have):
+        """noise [1, 3, frames, 4 height, 4 width] -> pictures from 0 to 1 in into [frames, 4 height, 4 width, 3].  Calls have(into, n) when the first n are there."""
+        d, self.context = self.decoder, context
+        self.size = frames, height, width = context.shape[:3]
+        self.x = torch.empty_like(context)
+        for i in range(0, frames, SLAB):
+            self.x[i:i + SLAB] = d.conv_in_x_t(engine.patchify(noise[:, :, i:i + SLAB], 4).permute(0, 2, 3, 4, 1))[0]
+        self.rope = [torch.stack(t, -1).contiguous() for t in engine._rope_tables(self.size, self.turns, "cuda")]
+        rings = [[context.new_empty(min(frames, n), height, width, 256) for n in (SLAB + 10, SLAB + 10, SLAB + 10, SLAB)] for _ in range(2)]
+        *whole, first, second = self.blocks
+        for block in whole:
+            Pass(self, block, rings[0]).advance(frames)
+        # The last two blocks take turns, so that the first pictures come out early and the file is written meanwhile.
+        last = Pass(self, second, rings[1], Pass(self, first, rings[0]))
+        for i in range(0, frames, SLAB):
+            last.advance(i + SLAB)
+            part = d.conv_out(d.norm_out(self.x[i:i + SLAB]))
+            n = part.shape[0]
             part = part.view(n, height, width, 3, 4, 4).permute(0, 1, 5, 2, 4, 3).reshape(n, height * 4, width * 4, 3)
             into[i:i + n].copy_(part.float().add_(1).div_(2).clamp_(0, 1))
+            have(into, i + n)
         return into
 
 
-class SpeedVideoDecode:
-    """Decodes an LTX-2.5 clip whole.  A clip too large for the free memory, or another decoder, goes through the engine's tiles as before."""
+def is_ltx(vae):
+    return isinstance(getattr(vae.first_stage_model, "decoder", None), engine.NADiffusionDecoder)
 
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"samples": ("LATENT",), "vae": ("VAE",)}}
 
-    RETURN_TYPES, FUNCTION, CATEGORY = ("IMAGE",), "decode", "gb10"
-
-    def decode(self, samples, vae):
-        latent = samples["samples"]
-        latent = latent.unbind()[0] if latent.is_nested else latent
-        model, memory = vae.first_stage_model, comfy.model_management
-        decoder = getattr(model, "decoder", None)
-        if isinstance(decoder, engine.NADiffusionDecoder) and latent.shape[0] == 1 and LastStage.fits(decoder):
-            frames, height, width = (latent.shape[2] - 1) * 8 + 1, latent.shape[3] * 8, latent.shape[4] * 8
-            need = frames * height * width * BYTES_PER_TOKEN
-            memory.load_models_gpu([vae.patcher], memory_required=need, force_full_load=True)
-            if memory.get_free_memory(vae.device) > need:
-                with torch.inference_mode():
-                    context = decoder.forward_pre_diffusion(model.per_channel_statistics.un_normalize(latent.to(vae.device, vae.vae_dtype)))[0]
-                    if context.shape[0] == frames:
-                        noise = torch.randn(1, 3, frames, height * 4, width * 4, dtype=vae.vae_dtype, device=vae.device, generator=torch.Generator(vae.device).manual_seed(0))
-                        return (LastStage(decoder).pictures(context, noise, touched(torch.empty(frames, height * 4, width * 4, 3))),)
-        import nodes
-        return nodes.VAEDecodeTiled().decode(vae, samples, 512, 64, 64, 16)
+def pictures(latent, vae, have):
+    """An LTX-2.5 clip decoded whole, or None where that does not fit: another decoder, or a clip too large for the free memory."""
+    if not is_ltx(vae) or latent.shape[0] != 1 or not LastStage.fits(vae.first_stage_model.decoder):
+        return None
+    decoder, memory = vae.first_stage_model.decoder, comfy.model_management
+    frames, height, width = (latent.shape[2] - 1) * 8 + 1, latent.shape[3] * 8, latent.shape[4] * 8
+    need = LastStage.memory(frames, height * width) * 11 // 10
+    memory.load_models_gpu([vae.patcher], memory_required=need, force_full_load=True)
+    if memory.get_free_memory(vae.device) < need:
+        return None
+    with torch.inference_mode():
+        context = decoder.forward_pre_diffusion(vae.first_stage_model.per_channel_statistics.un_normalize(latent.to(vae.device, vae.vae_dtype)))[0]
+        if context.shape[:3] != (frames, height, width):
+            return None
+        noise = torch.randn(1, 3, frames, height * 4, width * 4, dtype=vae.vae_dtype, device=vae.device, generator=torch.Generator(vae.device).manual_seed(0))
+        return LastStage(decoder).pictures(context, noise, touched(torch.empty(frames, height * 4, width * 4, 3)), have)
 
 
 _na3d = comfy_kitchen.na3d

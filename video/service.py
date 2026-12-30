@@ -1,7 +1,7 @@
 """The image-to-video service: a small JSON API in front of a headless ComfyUI process.
 
-Jobs run one at a time. The engine process starts with the first job and stops after VIDEO_IDLE_SECONDS without one, which
-returns all of its memory: on the GB10 the GPU shares system memory with everything else on the machine.
+Jobs run one at a time. The engine process starts when someone asks for the models, or with the first job, and stops after
+VIDEO_IDLE_SECONDS without a job, which returns all of its memory: on the GB10 the GPU shares system memory with everything else on the machine.
 """
 import asyncio
 import base64
@@ -99,10 +99,11 @@ class Engine:
     def __init__(self):
         self.process = None
         self.model_id = None  # the model whose files the engine may still hold in memory
+        self.leaves_gb = 0.0  # the memory this process leaves to other programs
         self.client = secrets.token_hex(8)
         self.url = f"http://127.0.0.1:{ENGINE_PORT}/api"
         self.http = None
-        self.stopping = asyncio.Lock()
+        self.changing = asyncio.Lock()  # held while the process is started or stopped
 
     @property
     def running(self) -> bool:
@@ -110,54 +111,60 @@ class Engine:
 
     async def start(self) -> None:
         """Starts the engine unless it runs; refuses when the machine has too little memory for a video."""
-        if self.running:
-            return
-        await self.stop()
-        free_gb = await asyncio.to_thread(available_memory_gb)
-        if free_gb < ENGINE_GB + LEAST_FREE_GB:
-            raise JobFailed(f"Not enough free memory: a video needs about {ENGINE_GB + LEAST_FREE_GB} GB and {free_gb:.0f} GB is free. "
-                            "Stop another program that holds a lot of memory, then try again.")
-        for name in ("input", "output", "temp", "user"):
-            shutil.rmtree(RUN_ROOT / name, ignore_errors=True)
-            (RUN_ROOT / name).mkdir(parents=True)
-        await asyncio.to_thread(drop_file_cache)
-        self.process = await asyncio.create_subprocess_exec(
-            "python", str(ENGINE_ROOT / "main.py"), "--listen", "127.0.0.1", "--port", str(ENGINE_PORT),
-            "--models-directory", str(MODEL_ROOT), "--input-directory", str(RUN_ROOT / "input"),
-            "--output-directory", str(RUN_ROOT / "output"), "--temp-directory", str(RUN_ROOT / "temp"),
-            "--user-directory", str(RUN_ROOT / "user"), "--front-end-root", "/opt/video/no-web-page",
-            "--disable-all-custom-nodes", "--whitelist-custom-nodes", "gb10_speed",
-            "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
-            # the engine leaves another sixteenth of the machine's memory of its own accord
-            "--vram-headroom", f"{max(0.0, memory_to_leave(free_gb) - memory_gb('MemTotal') / 16):.1f}",
-            "--database-url", "sqlite:///:memory:", cwd=RUN_ROOT, start_new_session=True)
-        self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
-        deadline = time.monotonic() + ENGINE_READY_SECONDS
-        while time.monotonic() < deadline:
-            if not self.running:
-                raise JobFailed("The video engine did not start; its log says why")
-            with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
-                async with self.http.get(f"{self.url}/queue") as response:
-                    if response.status == 200:
-                        return
-            await asyncio.sleep(0.3)
-        await self.stop()
-        raise JobFailed(f"The video engine did not answer within {ENGINE_READY_SECONDS} seconds")
+        async with self.changing:
+            free_gb = await asyncio.to_thread(available_memory_gb)
+            if self.running and (self.model_id is not None or abs(memory_to_leave(free_gb) - self.leaves_gb) < 2):
+                return  # one that has done nothing yet starts anew when the machine's free memory has changed since
+            await self.end()
+            if free_gb < ENGINE_GB + LEAST_FREE_GB:
+                raise JobFailed(f"Not enough free memory: a video needs about {ENGINE_GB + LEAST_FREE_GB} GB and {free_gb:.0f} GB is free. "
+                                "Stop another program that holds a lot of memory, then try again.")
+            for name in ("input", "output", "temp", "user"):
+                shutil.rmtree(RUN_ROOT / name, ignore_errors=True)
+                (RUN_ROOT / name).mkdir(parents=True)
+            await asyncio.to_thread(drop_file_cache)
+            self.leaves_gb = memory_to_leave(free_gb)
+            self.process = await asyncio.create_subprocess_exec(
+                "python", str(ENGINE_ROOT / "main.py"), "--listen", "127.0.0.1", "--port", str(ENGINE_PORT),
+                "--models-directory", str(MODEL_ROOT), "--input-directory", str(RUN_ROOT / "input"),
+                "--output-directory", str(RUN_ROOT / "output"), "--temp-directory", str(RUN_ROOT / "temp"),
+                "--user-directory", str(RUN_ROOT / "user"), "--front-end-root", "/opt/video/no-web-page",
+                "--disable-all-custom-nodes", "--whitelist-custom-nodes", "gb10_speed",
+                "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
+                # the engine leaves another sixteenth of the machine's memory of its own accord
+                "--vram-headroom", f"{max(0.0, self.leaves_gb - memory_gb('MemTotal') / 16):.1f}",
+                "--database-url", "sqlite:///:memory:", cwd=RUN_ROOT, start_new_session=True)
+            self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
+            deadline = time.monotonic() + ENGINE_READY_SECONDS
+            while time.monotonic() < deadline:
+                if not self.running:
+                    raise JobFailed("The video engine did not start; its log says why")
+                with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                    async with self.http.get(f"{self.url}/queue") as response:
+                        if response.status == 200:
+                            return
+                await asyncio.sleep(0.1)
+            await self.end()
+            raise JobFailed(f"The video engine did not answer within {ENGINE_READY_SECONDS} seconds")
 
     async def stop(self) -> None:
-        self.model_id = None  # at once: a job that begins meanwhile must wait for the end and start a new engine
-        async with self.stopping:
-            if self.http is not None:
-                await self.http.close()
-                self.http = None
-            if self.running:
-                for sig, patience in ((signal.SIGTERM, 15), (signal.SIGKILL, 15)):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(self.process.pid, sig)
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(self.process.wait(), patience)
-                        break
-            self.process = None
+        self.model_id = None
+        async with self.changing:  # a job that begins meanwhile waits here for the end, then starts a new engine
+            await self.end()
+
+    async def end(self) -> None:
+        self.model_id = None
+        if self.http is not None:
+            await self.http.close()
+            self.http = None
+        if self.running:
+            for sig, patience in ((signal.SIGTERM, 15), (signal.SIGKILL, 15)):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, sig)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.process.wait(), patience)
+                    break
+        self.process = None
 
     async def post(self, path: str, body: dict) -> dict:
         async with self.http.post(f"{self.url}/{path}", json=body) as response:
@@ -167,6 +174,13 @@ class Engine:
                 log.error("engine %s: %s", path, text[:4000])
                 raise JobFailed(f"The video engine refused the job: {engine_error(data)}")
             return data
+
+    async def ended(self) -> str:
+        """What to say about an engine that is gone, or whose connection is."""
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self.process.wait(), 5)
+        log.error("the engine ended during a job, exit code %s", self.process.returncode)
+        return "The video engine stopped unexpectedly" + (", most likely because memory ran out" if self.process.returncode == -signal.SIGKILL else "; its log says why")
 
     async def run(self, graph: dict, job: "Job") -> Path:
         """Runs a graph to its end and returns the file its "save" node wrote."""
@@ -185,10 +199,10 @@ class Engine:
                     message = await ws.receive(timeout=1)
                 except asyncio.TimeoutError:
                     if not self.running:
-                        raise JobFailed("The video engine stopped unexpectedly, most likely because memory ran out") from None
+                        raise JobFailed(await self.ended()) from None
                     continue
                 if message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
-                    raise JobFailed("The video engine stopped unexpectedly, most likely because memory ran out")
+                    raise JobFailed(await self.ended())
                 if message.type != aiohttp.WSMsgType.TEXT:
                     continue
                 event = json.loads(message.data)
@@ -260,6 +274,12 @@ class Service:
         self.engine = Engine()
         self.jobs = collections.OrderedDict()
         self.wake = asyncio.Event()
+        self.expected = False  # a video will probably be asked for soon
+
+    def expect(self) -> None:
+        """Has the engine started before the first job needs it, 4 seconds that nobody then waits for."""
+        self.expected = True
+        self.wake.set()
 
     def waiting(self) -> list[Job]:
         return [job for job in self.jobs.values() if job.state == "waiting"]
@@ -268,19 +288,26 @@ class Service:
         while True:
             self.wake.clear()
             job = next(iter(self.waiting()), None)
-            if job is None:
+            expected, self.expected = self.expected, False
+            if job is None and expected:
+                try:
+                    await self.engine.start()
+                except (JobFailed, OSError) as exc:
+                    log.info("the engine was not started ahead of a job: %s", exc)
+                    await self.engine.stop()
+            elif job is None:
                 try:
                     await asyncio.wait_for(self.wake.wait(), IDLE_SECONDS if self.engine.running else None)
                 except asyncio.TimeoutError:
                     log.info("idle for %.0f s: stopping the engine to return its memory", IDLE_SECONDS)
                     await self.engine.stop()
-                continue
-            await self.run(job)
+            else:
+                await self.run(job)
 
     async def run(self, job: Job) -> None:
         job.state, job.phase, job.started = "running", "Starting the video engine", time.time()
         try:
-            if self.engine.model_id != job.request.model.id:
+            if self.engine.model_id not in (None, job.request.model.id):
                 await self.engine.stop()  # drops the other model's files
             await self.engine.start()
             if job.cancel_requested:
@@ -343,6 +370,9 @@ async def json_errors(request, handler):
         return web.json_response({"error": exc.reason}, status=exc.status)
 
 
+SERVICE = web.AppKey("service", Service)
+
+
 def build_app() -> web.Application:
     service = Service()
     routes = web.RouteTableDef()
@@ -355,6 +385,7 @@ def build_app() -> web.Application:
 
     @routes.get("/video/v1/models")
     async def models(request):
+        service.expect()
         return web.json_response({"models": [model.describe(MODEL_ROOT) for model in MODELS.values()], "max_seed": MAX_SEED})
 
     @routes.get("/video/v1/jobs")
@@ -410,6 +441,7 @@ def build_app() -> web.Application:
         await service.engine.stop()
 
     app = web.Application(client_max_size=MAX_BODY_BYTES, middlewares=[json_errors])
+    app[SERVICE] = service
     app.add_routes(routes)
     app.cleanup_ctx.append(lifespan)
     return app

@@ -17,9 +17,8 @@ PHASES = {
     "transformer": "Loading the video model",
     "sample": "Drawing the video",
     "sample2": "Adding detail",
-    "frames": "Turning it into frames",
     "sound": "Making the sound",
-    "save": "Saving the file",
+    "save": "Turning it into a video file",
 }
 
 
@@ -249,13 +248,11 @@ def _node(class_type: str, **inputs) -> dict:
     return {"class_type": class_type, "inputs": inputs}
 
 
-def _output(request: VideoRequest, images: list, audio: list, prefix: str) -> dict:
-    video = _node("CreateVideo", images=images, fps=float(request.fps), bit_depth=8)
+def _output(request: VideoRequest, video: list, vae: list, audio: list, prefix: str) -> dict:
+    save = _node("SpeedVideoFile", samples=video, vae=vae, fps=float(request.fps), filename_prefix=prefix)
     if request.keep_sound:
-        video["inputs"]["audio"] = audio
-    save = _node("SaveVideo", video=["video", 0], filename_prefix=prefix)
-    save["inputs"] |= {"format": "mp4", "format.codec": "h264"}
-    return {"video": video, "save": save}
+        save["inputs"]["audio"] = audio
+    return {"save": save}
 
 
 def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, prefix: str) -> dict:
@@ -286,12 +283,11 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
         "noise": _node("RandomNoise", noise_seed=request.seed),
         "sample": _node("SamplerCustomAdvanced", noise=["noise", 0], guider=["guider", 0], sampler=["sampler", 0],
                         sigmas=["sigmas", 0], latent_image=["text", 1]),
-        "frames": _node("VAEDecode", samples=["sample", 0], vae=["video_vae", 0]),
     }
     if request.keep_sound:
         graph["audio_vae"] = _node("VAELoader", vae_name=H3_AUDIO_VAE)
         graph["sound"] = _node("VAEDecodeAudio", samples=["sample", 0], vae=["audio_vae", 0])
-    return graph | _output(request, ["frames", 0], ["sound", 0], prefix)
+    return graph | _output(request, ["sample", 0], ["video_vae", 0], ["sound", 0], prefix)
 
 
 LTX_STAGE_1 = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
@@ -320,8 +316,7 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
         "video_vae": _node("VAELoader", vae_name=LTX_VIDEO_VAE),
         "audio_vae": _node("VAELoader", vae_name=LTX_AUDIO_VAE),
         "text": _node("CLIPTextEncode", clip=["clip", 0], text=ltx_prompt(request)),
-        "negative_text": _node("CLIPTextEncode", clip=["clip", 0], text=request.negative_prompt),
-        "conditioning": _node("LTXVConditioning", positive=["text", 0], negative=["negative_text", 0], frame_rate=float(request.fps)),
+        "conditioning": _node("LTXVConditioning", positive=["text", 0], negative=["negative_text" if request.guidance > 1 else "text", 0], frame_rate=float(request.fps)),
         "start_image": _node("LoadImage", image=start_image),
         "start": _node("LTXVPreprocess", image=["start_image", 0], img_compression=18),
         "empty_video": _node("EmptyLTXVLatentVideo", width=request.width // scale, height=request.height // scale,
@@ -329,6 +324,8 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
         "empty_audio": _node("LTXVEmptyLatentAudio", audio_vae=["audio_vae", 0], frames_number=request.frames,
                              frame_rate=float(request.fps), batch_size=1),
     }
+    if request.guidance > 1:  # at 1 the model never looks at what to avoid
+        graph["negative_text"] = _node("CLIPTextEncode", clip=["clip", 0], text=request.negative_prompt)
     if end_image:
         graph |= {
             "sampler": _node("SamplerEulerAncestral", eta=0.0, s_noise=1.0),
@@ -358,10 +355,9 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
         }
         graph |= stage("sample2", [["start_full", 0], ["sample_parts", 1]], LTX_STAGE_2, request.seed, *text)
         video, audio = ["sample2_parts", 0], ["sample2_parts", 1]
-    graph["frames"] = _node("SpeedVideoDecode", samples=video, vae=["video_vae", 0])
     if request.keep_sound:
         graph["sound"] = _node("LTXVAudioVAEDecode", samples=audio, audio_vae=["audio_vae", 0])
-    return graph | _output(request, ["frames", 0], ["sound", 0], prefix)
+    return graph | _output(request, video, ["video_vae", 0], ["sound", 0], prefix)
 
 
 GRAPHS = {"minimax-h3": h3_graph, "ltx-2.5": ltx_graph}

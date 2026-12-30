@@ -6,10 +6,10 @@ SPEED_OFF lists parts to leave out ("attention,ltx"), for comparisons.
 import importlib
 import os
 
-for _part in ("attention", "ltx", "h3", "decoder", "memory", "reader", "process"):
+for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "reader", "process"):
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .decoder import SpeedVideoDecode
+from .writer import SpeedVideoFile
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoDecode": SpeedVideoDecode}
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile}

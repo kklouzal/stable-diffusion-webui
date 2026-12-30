@@ -94,6 +94,13 @@ def test_graphs_are_complete(models, model, changes, end_image):
     assert {name for name in files if name.endswith(".safetensors")} <= known
 
 
+def test_the_negative_prompt_is_read_only_when_it_counts(models):
+    def texts(guidance):
+        graph = models.build_graph(request(models, "ltx-2.5", guidance=guidance, negative_prompt="blurry"), "start.png", None, "clip")
+        return [node["inputs"]["text"] == "blurry" for node in graph.values() if node["class_type"] == "CLIPTextEncode"]
+    assert (texts(1), texts(1.5)) == ([False], [False, True])
+
+
 def test_each_fast_mode_uses_its_own_adapter(models):
     def adapters(mode):
         graph = models.build_graph(request(models, "minimax-h3", mode=mode), "start.png", None, "clip")
