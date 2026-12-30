@@ -25,7 +25,11 @@ if [[ ! -d "${VIDEO_MODEL_ROOT}" ]]; then
   echo "ERROR: no video models at ${VIDEO_MODEL_ROOT}" >&2
   exit 1
 fi
-sudo install -d -o 2323 -g 2323 "${VIDEO_OUTPUT_ROOT}"
+if [[ ! -d "$(dirname "${VIDEO_OUTPUT_ROOT}")" ]]; then
+  echo "ERROR: no folder for ${VIDEO_OUTPUT_ROOT} (NAS not mounted?)" >&2
+  exit 1
+fi
+sudo mkdir -p "${VIDEO_OUTPUT_ROOT}"
 if ! sudo setpriv --reuid=2323 --regid=2323 --clear-groups test -w "${VIDEO_OUTPUT_ROOT}"; then
   echo "ERROR: ${VIDEO_OUTPUT_ROOT} is not writable by the runtime user 2323" >&2
   exit 1
