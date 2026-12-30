@@ -7,6 +7,7 @@
 !webui.py
 !launch.py
 !modules
+!controller
 !scripts
 !extensions-builtin
 !configs
@@ -22,3 +23,4 @@
 **/*.pyc
 **/.DS_Store
 modules/video/speed/kernels.so
+controller/state

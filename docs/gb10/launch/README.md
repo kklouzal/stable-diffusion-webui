@@ -10,9 +10,11 @@ The scripts are the authority for these defaults, overrides and deployment steps
 - host data root `/opt/gb10/stable-diffusion`
 - central model root `/models/local/stable-diffusion`
 - `--network host`, so the API is at `http://<GB10-LAN-IP>:7860/sdapi/v1/...`
+  and the controller page at `http://<GB10-LAN-IP>:8871`
 - `--gpus all`, `--ipc host` and `--init`
 - `--cpuset-cpus 5-9,15-19`, the performance cores
 - `--restart unless-stopped`
+- `--log-opt max-size=50m --log-opt max-file=3`: the newest 150 MB of the log are kept
 
 ## Build: `gb10/build.sh`
 
@@ -74,6 +76,7 @@ Environment overrides:
 | `HF_MODEL_ROOT` | `/models/hf` | Hugging Face hub, module, and Xet caches |
 | `TORCH_MODEL_ROOT` | `/models/local/torch` | torch.hub and torchvision model cache |
 | `PORT` | `7860` | passed as `A1111_PORT` to the launcher |
+| `CONTROLLER_PORT` | `8871` | port of the controller page, passed as `A1111_CONTROLLER_PORT` |
 | `OUTPUTS_TARGET` | `/mnt/nas-warehouse/StableDiffusion/Outputs` | target of the `${HOST_ROOT}/Outputs` symlink. run.sh creates the link and fails if it points elsewhere |
 | `DOCKER_BIN` | `/usr/bin/docker` | docker binary |
 | `CPUSET_CPUS` | `5-9,15-19` | `--cpuset-cpus` |
@@ -110,7 +113,7 @@ touches production.
 
 Order of operations:
 
-1. Create the host directories, the `Outputs` symlink and the `config/` files. Check runtime access to the central
+1. Create the host directories, the `Outputs` symlink and the `config/` files. Check that a `Gallery` link leads somewhere. Check runtime access to the central
    model directories and aliases.
 2. Discover the owned extensions under `extensions/`.
 3. Run the checks that can fail without touching production:
@@ -158,13 +161,14 @@ removes the failed container and exits non-zero.
 
 run.sh never deletes an owned extension that was removed from the checkout. Remove its host copy by hand.
 
-`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `DOCKER_BIN`, `BASE_URL`, `EXPECTED_SCRIPTS`,
+`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `CONTROLLER_PORT`, `DOCKER_BIN`, `BASE_URL`, `EXPECTED_SCRIPTS`,
 `WARMUP_TIMEOUT`) first waits until `/sdapi/v1/openclaw/warmup` is no longer `pending` or `running` and prints its
-outcome, then checks the running container in three parts:
+outcome, then checks the running container in four parts (without the page or the video engine for an older image that lacks them):
 - GET requests to `/sdapi/v1/progress`, `/sd-models`, `/scripts`, `/openclaw/precision-map` and
   `/openclaw/vae-decode-graphs`. Every name in `EXPECTED_SCRIPTS` (comma-separated, as `/sdapi/v1/scripts` lists it,
   in txt2img or img2img) must be loaded. The default lists ControlNet, Incantations, Dynamic Thresholding, TeaCache, the
   two openclaw scripts, Tiled Diffusion, Tiled VAE, Ultimate SD upscale and Detail Daemon.
+- the controller page: it must open, and must get an answer from A1111
 - the video engine: asked for its models, the webui must start it and have it set up the usual one, which takes no GPU memory;
   then the engine is stopped again. With too little free memory for a video this is only a warning
 - a `docker exec` check that fails when torch in the container cannot use CUDA, checks the imports, and runs one small
@@ -207,7 +211,8 @@ traceback (`*** OpenClaw warm-up failed ...`) and never affects later requests.
 
 ## Launch flags
 
-Inside the image, the entrypoint drops to user `a1111` and runs the launcher (`docker/launch-a1111.sh`). The launcher
+Inside the image, the entrypoint drops to user `a1111` and runs `docker/supervise.py`, which starts the launcher
+(`docker/launch-a1111.sh`) and the controller page ([CONTROLLER.md](../CONTROLLER.md#how-it-runs)). The launcher
 runs `python launch.py --skip-prepare-environment --skip-python-version-check`. Those two flags are accepted no-ops now
 that the bootstrap is gone. A1111 itself appends `COMMANDLINE_ARGS` to its arguments (`modules/paths_internal.py`).
 
@@ -249,12 +254,16 @@ These direct bind mounts use the host paths below. Relative container paths are 
 | `${HOST_ROOT}/Extensions` | `extensions` |
 | `${HOST_ROOT}/Outputs` | `outputs` |
 | `${HOST_ROOT}/Caches/app` | `cache` |
+| `${HOST_ROOT}/Controller` | `controller/state` |
+| `${HOST_ROOT}/Gallery` | `gallery/pictures` (read-only) |
+| `${HOST_ROOT}/GalleryThumbnails` | `gallery/thumbnails` |
 | `${OPENCLAW_COMPILE_CACHE_ROOT}` | `cache/compile` (nested inside the `cache` mount) |
 | `${HOST_ROOT}/config/config.json` | `config.json` |
 | `${HOST_ROOT}/config/styles.csv` | `styles.csv` |
 | `${HOST_ROOT}/config/generation-last` | `generation-last` (`GENERATION_LAST_DIR`, see [generation-last-api.md](../generation-last-api.md)) |
 
-`${HOST_ROOT}/Outputs` links to `${OUTPUTS_TARGET}`. The central model store can use aliases into the read-only remote
+`${HOST_ROOT}/Outputs` links to `${OUTPUTS_TARGET}`. `Gallery` and `GalleryThumbnails` may be links too; run.sh never changes
+anything behind `Gallery`, and without that entry it mounts neither. The central model store can use aliases into the read-only remote
 model store. On the GB10, `Embeddings`, `Hypernetworks`, and `Lora` use those aliases.
 
 Anything written outside the mounts, including `tmp/`, is lost when the container is replaced. A bare container

@@ -1,14 +1,15 @@
 # GB10 A1111 runtime
 
-This repo builds AUTOMATIC1111 as a GB10-native, API-only container appliance for Schwi's NVIDIA GB10 host.
+This repo builds AUTOMATIC1111 as a GB10-native container appliance, an API and the page to use it with, for Schwi's NVIDIA GB10 host.
 
 - The image (`local/gb10-a1111:latest`) is built on the GB10 host from this checkout.
 - It runs as the container `gb10-a1111-latest`, with its API at `http://<GB10-LAN-IP>:7860/sdapi/v1/...`.
-- There is no browser UI.
+- The controller page ([CONTROLLER.md](CONTROLLER.md)) is at `http://<GB10-LAN-IP>:8871`. Upstream's Gradio UI is gone.
 
 Other docs:
 - Operations (script overrides, launch flags, host mounts): [launch/README.md](launch/README.md).
 - What is deployed now: [STATUS.md](STATUS.md).
+- The controller page: [CONTROLLER.md](CONTROLLER.md).
 - Extensions: [EXTENSIONS.md](EXTENSIONS.md).
 - Image to video, in the same API: [VIDEO.md](VIDEO.md).
 - Dated records: [notes/](notes/README.md).
@@ -35,7 +36,8 @@ The design keeps the system reproducible and reviewable:
     `cache/config-recovery/config.json.corrupt-<UTC time>` (fsynced) and reset to `{}`, so the settings revert to
     their defaults instead of the container crash-looping. `cache/` is the host mount `${HOST_ROOT}/Caches/app`, so
     the copy survives the container's replacement and a rollback.
-  - It then drops to user `a1111` (UID/GID 2323) and runs the launcher (`docker/launch-a1111.sh`).
+  - It then drops to user `a1111` (UID/GID 2323) and runs `docker/supervise.py`, which starts the launcher
+    (`docker/launch-a1111.sh`) and the controller page, and restarts A1111 when the page asks for it.
   - The launcher's default flags and the override rules are in [launch/README.md](launch/README.md#launch-flags).
 - **User data** (models, outputs, config, embeddings, extensions) stays on the host. It reaches the container through
   direct bind mounts, with no `/data` indirection and no symlink remapping in the container.

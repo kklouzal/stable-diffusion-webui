@@ -7,7 +7,7 @@ extensions in it are of two kinds:
   the host directory (see [launch/README.md](launch/README.md#deploy-gb10runsh)). The image does not contain them.
 - **Third-party**: installed only on the host. run.sh patches them in place at deploy time.
 
-A1111-Controller is the frontend. UI-only extensions do not belong here. Any extension that affects generation quality,
+The [controller page](CONTROLLER.md) is the frontend. UI-only extensions do not belong here. Any extension that affects generation quality,
 callback ordering or model loading should be owned source, not an opaque host checkout.
 
 ## Owned extensions
@@ -64,7 +64,7 @@ be removed by hand.
 
 ## Third-party extensions
 
-A1111-Controller uses these, so they stay installed on the host:
+The controller page uses these, so they stay installed on the host:
 
 | Directory | Deploy-time patch (`gb10/`, on the `patchlib.py` contract) |
 |---|---|

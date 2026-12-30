@@ -395,6 +395,55 @@ def test_a_healthy_image_replaces_the_running_container(deploy):
         assert check in sudo_commands
 
 
+def _mounts(deploy):
+    args = deploy.state()["containers"]["gb10-a1111-latest"]["run_args"]
+    return [args[i + 1] for i, arg in enumerate(args) if arg == "-v"]
+
+
+def test_the_page_gets_its_port_and_state_and_reads_the_gallery_only(deploy, tmp_path):
+    pictures = tmp_path / "pictures"
+    pictures.mkdir()
+    (pictures / "a.png").write_bytes(b"picture")
+    before = (pictures / "a.png").stat()
+    (deploy.host / "Gallery").symlink_to(pictures)
+
+    result = deploy.run()
+
+    assert result.returncode == 0, result.stdout
+    app = "/opt/stable-diffusion-webui"
+    assert [mount for mount in _mounts(deploy) if "/gallery/" in mount] == [f"{deploy.host}/Gallery:{app}/gallery/pictures:ro", f"{deploy.host}/GalleryThumbnails:{app}/gallery/thumbnails"]
+    assert f"{deploy.host}/Controller:{app}/controller/state" in _mounts(deploy)
+    assert "A1111_CONTROLLER_PORT=8871" in deploy.state()["containers"]["gb10-a1111-latest"]["env"]
+    # No command names the pictures but to look whether they are there.
+    assert {command for command in deploy.sudo_commands() if command.split()[-1].endswith("/Gallery")} == {f"test -d {deploy.host}/Gallery"}
+    assert (pictures / "a.png").stat() == before
+
+
+def test_without_a_gallery_there_is_no_gallery_mount(deploy):
+    result = deploy.run()
+
+    assert result.returncode == 0 and "Gallery: none" in result.stdout
+    assert not any("/gallery/" in mount for mount in _mounts(deploy))
+
+
+def test_an_unreachable_gallery_stops_the_deploy_before_anything_changes(deploy, tmp_path):
+    (deploy.host / "Gallery").symlink_to(tmp_path / "unmounted")
+
+    result = deploy.run()
+
+    assert result.returncode != 0 and "remove the link to deploy without a gallery" in result.stdout
+    assert not any(call[:1] in (["stop"], ["rename"], ["run"]) for call in deploy.state()["calls"])
+
+
+def test_another_server_on_the_page_s_port_stops_the_deploy_before_production_does(deploy):
+    """The replaced container has no page, so whoever answers there now would answer for the new one too."""
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        result = deploy.run(CONTROLLER_PORT=str(other.getsockname()[1]))
+
+    assert result.returncode != 0 and "choose another CONTROLLER_PORT or stop it" in result.stdout
+    assert not any(call[:1] in (["stop"], ["rename"], ["run"]) for call in deploy.state()["calls"])
+
+
 def test_the_caller_can_turn_the_layout_switches_off(deploy):
     result = deploy.run(OPENCLAW_GN_FAST_TRANSPOSE="0", OPENCLAW_LAYOUT_FOLDS="0", OPENCLAW_NHWC_GROUPNORM="off")
 
@@ -440,10 +489,10 @@ def test_a_failed_smoke_test_rolls_back(deploy):
 def test_an_api_that_never_answers_rolls_back_after_the_timeout(deploy):
     deploy.set(unready_images=[NEW_ID])
 
-    result = deploy.run(READY_TIMEOUT="1")
+    result = deploy.run(READY_TIMEOUT="2")  # whole seconds: 1 could be over before the first look
 
     _assert_rolled_back(deploy, result)
-    assert "did not answer /sdapi/v1/progress on port 7860 within 1 s" in result.stdout
+    assert "did not answer /sdapi/v1/progress on port 7860 within 2 s" in result.stdout
 
 
 def test_a_failure_with_nothing_to_roll_back_to_removes_the_new_container(deploy):
@@ -628,7 +677,7 @@ def test_a_lost_caller_does_not_stop_the_deploy_or_its_rollback(deploy, smoke_fa
         _assert_rolled_back(deploy, subprocess.CompletedProcess(proc.args, returncode, output, ""))
     else:
         assert returncode == 0, output
-        assert output.rstrip().endswith("this image is API/headless only.")
+        assert output.rstrip().split("\n")[-1].startswith("Gallery: ")
         assert deploy.state()["containers"]["gb10-a1111-latest"]["image"] == NEW_ID
 
 

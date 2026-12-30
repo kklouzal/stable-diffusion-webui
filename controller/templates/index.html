@@ -894,10 +894,10 @@
                   <button class="training-subtab-button" type="button" role="tab" id="trainingTabGuide" aria-controls="trainingPanelGuide" aria-selected="false" data-training-subtab="guide" title="Training tips">Guide</button>
                 </div>
                 <div class="training-subpanel active" role="tabpanel" id="trainingPanelDatasetStudio" aria-labelledby="trainingTabDatasetStudio" data-training-subpanel="dataset-studio">
-                  <div class="workflow-note">Dataset Studio is the front door: audit first, then write a prepared copy. The source path is read on the controller host; the output path should also be visible inside the A1111 container before you train from it.</div>
+                  <div class="workflow-note">Dataset Studio is the front door: audit first, then write a prepared copy. Put the raw images into a folder of the Outputs share and enter it as outputs/&lt;folder name&gt;; the prepared copy goes there too.</div>
                   <div class="settings-grid">
-                    <label class="setting-pill" title="Folder with the raw images (read on the controller host)"><span class="setting-pill-label">Source dataset directory</span><input id="datasetPrepSourceInput" type="text" placeholder="/path/to/raw/images"></label>
-                    <label class="setting-pill" title="New or empty folder the prepared copy is written to; it must also be visible inside the A1111 container to train from it"><span class="setting-pill-label">Prepared output directory</span><input id="datasetPrepOutputInput" type="text" placeholder="/path/to/prepared/training-set"></label>
+                    <label class="setting-pill" title="Folder with the raw images. One in the Outputs share is outputs/ and its name"><span class="setting-pill-label">Source dataset directory</span><input id="datasetPrepSourceInput" type="text" placeholder="outputs/raw-images"></label>
+                    <label class="setting-pill" title="New or empty folder the prepared copy is written to, best in the Outputs share"><span class="setting-pill-label">Prepared output directory</span><input id="datasetPrepOutputInput" type="text" placeholder="outputs/training-set"></label>
                     <label class="setting-pill" title="How each source image is brought to the output size"><span class="setting-pill-label">Prep mode</span><select id="datasetPrepModeInput"><option value="crop" selected>Center crop to size</option><option value="fit">Fit with padding</option><option value="resize">Force resize</option><option value="copy">Copy originals</option></select><span class="setting-help">Crop is usually best for native 1:1 embedding/hypernetwork training; fit preserves full framing but adds borders.</span></label>
                     <div class="setting-pill"><span class="setting-pill-label">Output width / height</span><div class="pair-row"><input id="datasetPrepWidthInput" type="number" min="64" max="2048" step="8" value="512" aria-label="Output width" title="Prepared image width in pixels"><input id="datasetPrepHeightInput" type="number" min="64" max="2048" step="8" value="512" aria-label="Output height" title="Prepared image height in pixels"></div></div>
                     <label class="setting-pill" title="Where the caption for each prepared image comes from"><span class="setting-pill-label">Captions</span><select id="datasetPrepCaptionModeInput"><option value="copy_or_filename" selected>Copy sidecars, fall back to filename tags</option><option value="copy">Copy sidecars only</option><option value="filename">Filename tags only</option><option value="none">No captions</option></select><span class="setting-help">BLIP/DeepBooru captioning remains a future backend bridge; this local prep keeps captions deterministic.</span></label>
@@ -941,7 +941,7 @@
                   <div class="settings-grid">
                     <label class="setting-pill" title="Embedding to train (Train embedding mode)"><span class="setting-pill-label">Embedding</span><select id="trainEmbeddingSelect"></select></label>
                     <label class="setting-pill" title="Hypernetwork to train (Train hypernetwork mode)"><span class="setting-pill-label">Hypernetwork</span><select id="trainHyperSelect"></select></label>
-                    <label class="setting-pill" title="Training images folder as seen from inside the A1111 container"><span class="setting-pill-label">Dataset directory</span><input id="trainDatasetInput" type="text" placeholder="/path/visible/to/A1111/container"></label>
+                    <label class="setting-pill" title="Folder with the training images. One in the Outputs share is outputs/ and its name"><span class="setting-pill-label">Dataset directory</span><input id="trainDatasetInput" type="text" placeholder="outputs/training-set"></label>
                     <label class="setting-pill" title="A1111 folder for training logs, previews and checkpoints"><span class="setting-pill-label">Log directory</span><input id="trainLogDirInput" type="text" value="textual_inversion"><span class="setting-help">Native A1111 default is textual_inversion.</span></label>
                     <label class="setting-pill" title="Template that turns each image's caption/filename into the training prompt"><span class="setting-pill-label">Prompt template</span><select id="trainTemplateInput"><option>style_filewords.txt</option></select></label>
                     <label class="setting-pill" title="Learning rate or step schedule; switching the training mode resets it to that mode's default until you edit it"><span class="setting-pill-label">Learning rate</span><input id="trainLearnRateInput" type="text" value="0.005" data-auto-default="true"><span class="setting-help">Can be a schedule like 0.005:100, 0.0005:1000.</span></label>
@@ -1008,7 +1008,7 @@
             <div class="training-card">
               <div class="pane-header">Dataset audit</div>
               <div class="training-card-body">
-                <div id="trainingDatasetSummary" class="workflow-note">Enter a dataset directory and click Audit dataset. The controller will summarize image counts, captions, aspect ratio risks, and alpha-weight opportunities when the path is visible from the controller host.</div>
+                <div id="trainingDatasetSummary" class="workflow-note">Enter a dataset directory and click Audit dataset. The controller will summarize image counts, captions, aspect ratio risks, and alpha-weight opportunities.</div>
                 <pre id="trainingDatasetOutput" class="diag-json training-dataset-sample"></pre>
               </div>
             </div>
@@ -8472,7 +8472,7 @@
         setStatus(videoLoadError, true);
       }
       refreshGenerateEnabled();
-      await loadVideoHistory().catch(err => setStatus(errorText(err), true)); // also without the service: they are files
+      await loadVideoHistory().catch(err => setStatus(errorText(err), true)); // also without A1111: they are files
     }
 
     async function startVideo() {

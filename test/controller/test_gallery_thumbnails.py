@@ -41,13 +41,6 @@ def test_gallery_thumbnail_caches_transparency_and_revalidates_replaced_source(t
         assert thumb.convert("RGB").tobytes() == _decoded_solid_webp((255, 0, 0))
 
 
-def test_failed_gallery_permission_repair_is_not_recorded_as_success(monkeypatch):
-    monkeypatch.setattr(app, "GALLERY_PERMISSIONS_REPAIR_CMD", "exit 7")
-    monkeypatch.setattr(app, "_GALLERY_REPAIR_STATE", {"started_at": 0.0, "completed_at": 0.0})
-    assert not app.repair_gallery_permissions(failure_observed_at=1.0)
-    assert app._GALLERY_REPAIR_STATE["completed_at"] == 0.0
-
-
 def _gallery(monkeypatch, tmp_path):
     root = tmp_path / "gallery"
     root.mkdir()
@@ -106,3 +99,17 @@ def test_a_stale_mount_is_an_unavailable_gallery(monkeypatch):
 
     monkeypatch.setattr(app, "GALLERY_ROOT", Stale())
     assert app.gallery_available() is False
+
+
+def test_a_picture_the_page_may_not_read_is_refused_and_left_as_it_is(monkeypatch, tmp_path):
+    root = tmp_path / "pictures"
+    root.mkdir()
+    Image.new("RGB", (8, 8)).save(root / "locked.png")
+    (root / "locked.png").chmod(0)
+    before = (root / "locked.png").stat()
+    monkeypatch.setattr(app, "GALLERY_ROOT", root)
+    monkeypatch.setattr(app, "GALLERY_THUMB_ROOT", tmp_path / "thumbnails")
+    monkeypatch.setattr(app.os, "access", lambda *args: False)  # the tests may run as root
+    answer = app.app.test_client().post(f"/api/gallery/select/{app._gallery_id_for_rel(app.Path('locked.png'))}")
+    assert answer.status_code == 403 and "permissions" in answer.json["error"]
+    assert (root / "locked.png").stat() == before and [path.name for path in root.iterdir()] == ["locked.png"]

@@ -40,5 +40,5 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # An empty COMMANDLINE_ARGS selects gb10-a1111-launch's API-only default (--nowebui --api ...).
-echo "Starting container-owned A1111 launch as ${A1111_RUN_AS_USER} with COMMANDLINE_ARGS=${COMMANDLINE_ARGS:-<launcher default>}"
-exec gosu "$A1111_RUN_AS_USER:$A1111_RUN_AS_USER" /usr/local/bin/gb10-a1111-launch
+echo "Starting A1111 and its controller page as ${A1111_RUN_AS_USER} with COMMANDLINE_ARGS=${COMMANDLINE_ARGS:-<launcher default>}"
+exec gosu "$A1111_RUN_AS_USER:$A1111_RUN_AS_USER" /usr/local/bin/gb10-a1111-supervise

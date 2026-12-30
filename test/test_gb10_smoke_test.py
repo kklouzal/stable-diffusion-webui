@@ -25,6 +25,7 @@ VIDEO = {
     "/sdapi/v1/video/jobs": VIDEO_READY,
     "/sdapi/v1/video/unload": {},
 }
+PAGE = {"/": {}, "/api/video/options": {"ok": True, "models": []}}
 # The warm-up states /sdapi/v1/openclaw/warmup answers in turn; the last one repeats.
 WARMUP_STATES = []
 REQUESTED = []
@@ -38,7 +39,7 @@ class _Api(BaseHTTPRequestHandler):
             state = WARMUP_STATES.pop(0) if len(WARMUP_STATES) > 1 else WARMUP_STATES[0]
             body = json.dumps({"mode": "generation-last", "state": state, "seconds": 1.5, "error": "boom" if state == "failed" else None}).encode()
         else:
-            body = json.dumps({**RESPONSES, **VIDEO}[path]).encode()
+            body = json.dumps({**RESPONSES, **VIDEO, **PAGE}[path]).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
@@ -56,7 +57,7 @@ def _script(path: Path, body: str):
     path.chmod(0o755)
 
 
-def _smoke(tmp_path, warmup_states, warmup_timeout="60"):
+def _smoke(tmp_path, warmup_states, warmup_timeout="60", image=("controller/app.py", "modules/video")):
     WARMUP_STATES[:] = warmup_states
     REQUESTED.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Api)
@@ -64,10 +65,11 @@ def _smoke(tmp_path, warmup_states, warmup_timeout="60"):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _script(bin_dir / "sudo", '#!/bin/sh\nexec "$@"\n')
-    # Records its arguments and the script it is handed on stdin.
-    _script(bin_dir / "docker", f'#!{sys.executable}\nimport json, sys\njson.dump([sys.argv[1:], sys.stdin.read()], open({str(tmp_path / "exec.json")!r}, "w"))\n')
+    # Knows what the image has; otherwise records its arguments and the script it is handed on stdin.
+    has = [f"/opt/stable-diffusion-webui/{path}" for path in image]
+    _script(bin_dir / "docker", f'#!{sys.executable}\nimport json, sys\nif sys.argv[3] == "test": sys.exit(sys.argv[-1] not in {has!r})\njson.dump([sys.argv[1:], sys.stdin.read()], open({str(tmp_path / "exec.json")!r}, "w"))\n')
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "DOCKER_BIN": str(bin_dir / "docker"),
-           "BASE_URL": f"http://127.0.0.1:{server.server_address[1]}", "EXPECTED_SCRIPTS": ",".join(EXPECTED), "CONTAINER_NAME": "c",
+           "BASE_URL": f"http://127.0.0.1:{server.server_address[1]}", "CONTROLLER_PORT": str(server.server_address[1]), "EXPECTED_SCRIPTS": ",".join(EXPECTED), "CONTAINER_NAME": "c",
            "WARMUP_TIMEOUT": warmup_timeout}
     try:
         return subprocess.run(["bash", str(ROOT / "gb10" / "smoke-test.sh")], env=env, capture_output=True, text=True, timeout=60)
@@ -130,3 +132,22 @@ def test_a_warmup_still_running_after_the_timeout_fails(tmp_path):
     assert result.returncode != 0
     assert "/sdapi/v1/openclaw/warmup: still running after 0 s" in result.stderr
     assert "/sdapi/v1/openclaw/precision-map" not in REQUESTED
+
+
+def test_the_controller_page_has_to_answer(tmp_path, monkeypatch):
+    assert "controller page: ok" in _smoke(tmp_path, ["done"]).stdout
+    assert {"/", "/api/video/options"} <= set(REQUESTED)
+    monkeypatch.setitem(PAGE, "/api/video/options", {"ok": False, "error": "A1111 is not running"})
+    (tmp_path / "second").mkdir()
+    assert _smoke(tmp_path / "second", ["done"]).returncode != 0
+
+
+def test_an_older_image_is_only_checked_for_what_it_has(tmp_path, monkeypatch):
+    """Going back to it would otherwise fail its smoke test and end in the newer image again."""
+    for path in list(PAGE):
+        monkeypatch.delitem(PAGE, path)
+    for path in list(VIDEO):
+        monkeypatch.delitem(VIDEO, path)
+    result = _smoke(tmp_path, ["done"], image=())
+    assert result.returncode == 0, result.stderr
+    assert "controller page: not in this image" in result.stdout and "video engine: not in this image" in result.stdout

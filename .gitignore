@@ -69,3 +69,5 @@ gb10/warm-delay-*.patch
 .claude/
 /modules/video/speed/kernels.so
 /controller/state/
+# Pictures never belong in this repository: the page only shows them, and keeps copies of its inputs and results in controller/state
+/gallery/

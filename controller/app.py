@@ -17,9 +17,8 @@ import struct
 import os
 import random
 import re
-import shlex
 import shutil
-import subprocess
+import socket
 import tempfile
 import threading
 import time
@@ -33,9 +32,10 @@ import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from flask import Flask, Request, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
+from werkzeug.serving import WSGIRequestHandler
 
 APP_ROOT = Path(__file__).resolve().parent
-WEBUI_ROOT = APP_ROOT.parent
+WEBUI_ROOT = APP_ROOT.parent  # the A1111 this page belongs to; both see the same files
 STATE_DIR = APP_ROOT / "state"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -60,32 +60,20 @@ TRAINING_LOCK = threading.RLock()
 DATASET_PREP_LOCK = threading.RLock()
 _A1111_RUNTIME_LOCK = threading.RLock()
 
-A1111_URL = os.environ.get("A1111_URL", "http://127.0.0.1:7860").rstrip("/")
-# Runtime config, extensions and outputs (gb10/run.sh); models are stored separately, see A1111_MODEL_STORE.
-A1111_HOST_ROOT = Path(os.environ.get("A1111_HOST_ROOT", "/opt/gb10/stable-diffusion")).expanduser()
-OUTPUT_ROOT = Path(os.environ.get("A1111_OUTPUT_ROOT", str(A1111_HOST_ROOT / "Outputs/img2img-images"))).expanduser()
-A1111_CONTAINER_OUTPUT_ROOT = Path(os.environ.get("A1111_CONTAINER_OUTPUT_ROOT", "/opt/stable-diffusion-webui/outputs/img2img-images"))
-TXT2IMG_OUTPUT_ROOT = Path(os.environ.get("A1111_TXT2IMG_OUTPUT_ROOT", str(A1111_HOST_ROOT / "Outputs/txt2img-images"))).expanduser()
-A1111_CONTAINER_TXT2IMG_OUTPUT_ROOT = Path(os.environ.get("A1111_CONTAINER_TXT2IMG_OUTPUT_ROOT", "/opt/stable-diffusion-webui/outputs/txt2img-images"))
-VIDEO_OUTPUT_ROOT = Path(os.environ.get("A1111_VIDEO_OUTPUT_ROOT", str(A1111_HOST_ROOT / "Outputs/img2vid-videos"))).expanduser()
+A1111_URL = os.environ.get("A1111_URL", f"http://127.0.0.1:{os.environ.get('A1111_PORT', '7860')}").rstrip("/")
+OUTPUT_ROOT = WEBUI_ROOT / "outputs/img2img-images"
+TXT2IMG_OUTPUT_ROOT = WEBUI_ROOT / "outputs/txt2img-images"
+VIDEO_OUTPUT_ROOT = WEBUI_ROOT / "outputs/img2vid-videos"
 PORT = int(os.environ.get("A1111_CONTROLLER_PORT", "8871"))
 HOST = os.environ.get("A1111_CONTROLLER_HOST", "0.0.0.0")
-RESTART_LOG = Path(os.environ.get("A1111_RESTART_LOG", "/tmp/a1111-controller-reset.log"))
-A1111_CONTAINER_NAME = os.environ.get("A1111_CONTAINER_NAME", "gb10-a1111-latest")
-# Recovery restarts the deployed container as it is (same image, arguments and extensions); 120 s is gb10/run.sh's stop
-# timeout. Naming an image here would redeploy it, or fail once that tag is gone.
-RESTART_CMD = os.environ.get(
-    "A1111_RESTART_CMD",
-    f"docker restart -t 120 {shlex.quote(A1111_CONTAINER_NAME)} >{shlex.quote(str(RESTART_LOG))} 2>&1",
-)
+# docker/supervise.py runs A1111 and this page, and restarts A1111 when asked through this socket.
+SUPERVISOR_SOCKET = os.environ.get("A1111_SUPERVISOR_SOCKET", "")
 A1111_WEDGE_SECONDS = int(os.environ.get("A1111_WEDGE_SECONDS", "240"))
 A1111_RESTART_COOLDOWN_SECONDS = int(os.environ.get("A1111_RESTART_COOLDOWN_SECONDS", "600"))
 A1111_PROGRESS_EPSILON = float(os.environ.get("A1111_PROGRESS_EPSILON", "0.0001"))
-A1111_MODEL_STORE = Path(os.environ.get("A1111_MODEL_STORE", "/models/local/stable-diffusion")).expanduser()
-A1111_LORA_ROOT = Path(os.environ.get("A1111_LORA_ROOT", str(A1111_MODEL_STORE / "Lora"))).expanduser()
-A1111_CONTAINER_LORA_ROOT = Path(os.environ.get("A1111_CONTAINER_LORA_ROOT", "/opt/stable-diffusion-webui/models/Lora")).expanduser()
-A1111_MODEL_ROOT = Path(os.environ.get("A1111_MODEL_ROOT", str(A1111_MODEL_STORE / "Models"))).expanduser()
-A1111_VAE_ROOT = Path(os.environ.get("A1111_VAE_ROOT", str(A1111_MODEL_STORE / "VAE"))).expanduser()
+A1111_LORA_ROOT = WEBUI_ROOT / "models/Lora"
+A1111_MODEL_ROOT = WEBUI_ROOT / "models/Stable-diffusion"
+A1111_VAE_ROOT = WEBUI_ROOT / "models/VAE"
 MODEL_MANAGEMENT_EXTENSIONS = {".ckpt", ".pt", ".safetensors"}
 MODEL_REFRESH_ENDPOINTS = {"checkpoint": "refresh-checkpoints", "lora": "refresh-loras", "vae": "refresh-vae"}
 MODEL_MANAGEMENT_DIRS = {
@@ -93,14 +81,13 @@ MODEL_MANAGEMENT_DIRS = {
     "lora": A1111_LORA_ROOT,
     "vae": A1111_VAE_ROOT,
 }
-A1111_EXTENSIONS_ROOT = Path(os.environ.get("A1111_EXTENSIONS_ROOT", str(A1111_HOST_ROOT / "Extensions"))).expanduser()
-MULTI_SAMPLER_SNAPSHOT_ROOT = A1111_EXTENSIONS_ROOT / "openclaw-multi-sampler" / "data" / "snapshots"
+MULTI_SAMPLER_SNAPSHOT_ROOT = WEBUI_ROOT / "extensions" / "openclaw-multi-sampler" / "data" / "snapshots"
 CONTROLNET_DEPTH_MODULE = os.environ.get("A1111_CONTROLNET_DEPTH_MODULE", "depth_zoe")
 CONTROLNET_DEPTH_MODEL = os.environ.get("A1111_CONTROLNET_DEPTH_MODEL", "xinsir-controlnet-depth-sdxl-1.0 [e590f04c]")
 _A1111_PROGRESS_WATCH: dict[str, Any] = {"signature": None, "since": 0.0, "last_restart": 0.0, "restarts": 0, "restarting": False}
 _A1111_WATCH_LOCK = threading.Lock()
 _A1111_RESTART_LOCK = threading.Lock()
-_A1111_RESTART_STATE: dict[str, float] = {"completed_at": 0.0}
+_A1111_RESTART_STATE: dict[str, Any] = {"completed_at": 0.0, "error": ""}  # why the last restart failed
 A1111_RESTART_TIMEOUT_SECONDS = int(os.environ.get("A1111_RESTART_TIMEOUT_SECONDS", "900"))
 A1111_GENERATION_TIMEOUT_SECONDS = int(os.environ.get("A1111_GENERATION_TIMEOUT_SECONDS", "1800"))
 A1111_READY_TIMEOUT_SECONDS = int(os.environ.get("A1111_READY_TIMEOUT_SECONDS", "600"))
@@ -118,6 +105,7 @@ _CONTROLLER_ACTIVITY_LOCK = threading.Lock()
 _CONTROLLER_ACTIVITY_STACK: list[dict[str, Any]] = []
 _CONTROLLER_ACTIVITY_TOKEN = 0
 
+# Somebody else's pictures, to choose from: this page only ever reads them. The thumbnails are its own.
 GALLERY_ROOT = WEBUI_ROOT / "gallery/pictures"
 GALLERY_THUMB_ROOT = WEBUI_ROOT / "gallery/thumbnails"
 GALLERY_THUMB_SIZE = int(os.environ.get("A1111_GALLERY_THUMB_SIZE", "320"))
@@ -128,14 +116,10 @@ GALLERY_THUMB_WORKERS = int(os.environ.get("A1111_GALLERY_THUMB_WORKERS", "4"))
 GALLERY_PREFETCH_THUMBS = int(os.environ.get("A1111_GALLERY_PREFETCH_THUMBS", "80"))
 GALLERY_INDEX_PROGRESS_BATCH = int(os.environ.get("A1111_GALLERY_INDEX_PROGRESS_BATCH", "64"))
 GALLERY_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
-GALLERY_PERMISSIONS_REPAIR_CMD = os.environ.get("A1111_GALLERY_PERMISSIONS_REPAIR_CMD", "/usr/bin/sudo -n /usr/local/sbin/a1111-gallery-perms-fix")
-GALLERY_PERMISSIONS_REPAIR_COOLDOWN_SECONDS = float(os.environ.get("A1111_GALLERY_PERMISSIONS_REPAIR_COOLDOWN_SECONDS", "10"))
 _GALLERY_INDEX: dict[str, Any] = {"loaded_at": 0.0, "failed_at": 0.0, "root": None, "items": [], "complete": False}
 _GALLERY_INDEX_REFRESHING = False
 _GALLERY_SORT_CACHE: dict[str, dict[str, Any]] = {}
 _GALLERY_LOCK = threading.Lock()
-_GALLERY_REPAIR_LOCK = threading.Lock()
-_GALLERY_REPAIR_STATE: dict[str, float] = {"started_at": 0.0, "completed_at": 0.0}
 _GALLERY_THUMB_EXECUTOR = ThreadPoolExecutor(max_workers=max(1, GALLERY_THUMB_WORKERS))
 # Striped per-thumbnail locks: bounded memory, and two requests for one thumbnail share a stripe.
 _GALLERY_THUMB_LOCKS = tuple(threading.Lock() for _ in range(64))
@@ -2305,47 +2289,15 @@ def prune_preprocess_cache(*, force: bool = False) -> None:
         _PREPROCESS_CACHE_PRUNE_LOCK.release()
 
 
-def output_roots() -> list[tuple[Path, Path, tuple[str, ...]]]:
-    return [
-        (OUTPUT_ROOT, A1111_CONTAINER_OUTPUT_ROOT, ("outputs/img2img-images", "img2img-images")),
-        (TXT2IMG_OUTPUT_ROOT, A1111_CONTAINER_TXT2IMG_OUTPUT_ROOT, ("outputs/txt2img-images", "txt2img-images")),
-    ]
-
-
 def map_a1111_output_path(path_value: Any) -> Path | None:
+    """The file behind a path A1111 reported; relative ones start at the webui's folder, where it runs."""
     if not path_value:
         return None
-    raw = Path(str(path_value))
-    candidates = []
-    if raw.is_absolute():
-        candidates.append(raw)
-        for host_root, container_root, _prefixes in output_roots():
-            try:
-                rel = raw.relative_to(container_root)
-                candidates.append(host_root / rel)
-            except ValueError:
-                pass
-    else:
-        for host_root, container_root, prefixes in output_roots():
-            candidates.append(host_root / raw)
-            try:
-                rel = raw.relative_to(container_root.relative_to(container_root.anchor))
-                candidates.append(host_root / rel)
-            except ValueError:
-                pass
-            for prefix in prefixes:
-                try:
-                    rel = raw.relative_to(prefix)
-                    candidates.append(host_root / rel)
-                except ValueError:
-                    pass
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
+    path = WEBUI_ROOT / str(path_value)
+    try:
+        return path if path.is_file() else None
+    except OSError:
+        return None
 
 
 def saved_result_format(options: dict[str, Any] | None = None) -> str | None:
@@ -2907,8 +2859,19 @@ def store_loaded_settings(state: dict[str, Any], parameters: dict[str, Any], set
     return preferred_settings_summary({**state, "last_settings": settings})
 
 
+def ask_supervisor_for_restart() -> None:
+    """Returns once A1111 was started again; OSError with the reason when it was not."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(A1111_RESTART_TIMEOUT_SECONDS)
+        connection.connect(SUPERVISOR_SOCKET)
+        connection.sendall(b"restart\n")
+        answer = connection.recv(1024).decode()
+    if answer != "ok":
+        raise OSError(answer or "the container is stopping")
+
+
 def restart_a1111(*, unless_restarted_since: float) -> bool:
-    """Run RESTART_CMD, deduplicated across concurrent callers.
+    """Have A1111 restarted, deduplicated across concurrent callers.
 
     Returns True when A1111 was restarted (and answers again) after
     ``unless_restarted_since`` — by this call, or by a concurrent caller that
@@ -2918,20 +2881,29 @@ def restart_a1111(*, unless_restarted_since: float) -> bool:
         if _A1111_RESTART_STATE["completed_at"] >= unless_restarted_since:
             return True
         try:
-            RESTART_LOG.unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
-            ok = subprocess.run(["bash", "-lc", RESTART_CMD], check=False, timeout=A1111_RESTART_TIMEOUT_SECONDS).returncode == 0
-        except subprocess.TimeoutExpired:
-            ok = False
-        invalidate_runtime_caches()
-        # RESTART_CMD returns once the container is started; A1111 is back only when it answers.
-        # Waiting here (under the lock) keeps concurrent failures from restarting it mid-boot.
-        if ok and wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS):
+            ask_supervisor_for_restart()
+        except OSError as exc:
+            _A1111_RESTART_STATE["error"] = str(exc)
+            app.logger.error("A1111 could not be restarted: %s", exc)
+            return False
+        finally:
+            invalidate_runtime_caches()
+        # A1111 is back only when it answers. Waiting here (under the lock) keeps concurrent failures from restarting
+        # it while it loads.
+        if wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS):
             _A1111_RESTART_STATE["completed_at"] = time.time()
             return True
+        _A1111_RESTART_STATE["error"] = f"it did not answer within {A1111_READY_TIMEOUT_SECONDS} s"
+        app.logger.error("A1111 was restarted, but %s", _A1111_RESTART_STATE["error"])
         return False
+
+
+def await_a1111_start() -> None:
+    """A1111 starts along with this page and takes a while to load: a generation asked for meanwhile waits for it, as for
+    any restart, instead of having it start once more."""
+    with _A1111_RESTART_LOCK:
+        if wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS):
+            _A1111_RESTART_STATE["completed_at"] = time.time()
 
 
 def _a1111_progress_signature(progress: float, state: dict[str, Any]) -> tuple[Any, ...]:
@@ -3197,18 +3169,12 @@ def prepare_multi_sampler_preview(*, samplers: list[str], switch_ats: list[int],
     return data
 
 
-def multi_sampler_snapshot_host_dir(snapshot_dir: str) -> Path:
+def multi_sampler_snapshot_dir(snapshot_dir: str) -> Path:
+    """The run's snapshot folder as A1111 reported it, or the one its name leads to when it is not below the snapshot root."""
     path = Path(str(snapshot_dir or ""))
-    container_prefix = Path("/opt/stable-diffusion-webui/extensions")
-    try:
-        rel = path.relative_to(container_prefix)
-        candidate = A1111_EXTENSIONS_ROOT / rel
-    except ValueError:
-        candidate = path
-
     try:
         root = MULTI_SAMPLER_SNAPSHOT_ROOT.resolve()
-        resolved = candidate.resolve()
+        resolved = path.resolve()
         if resolved == root or root in resolved.parents:
             return resolved
     except OSError:
@@ -3993,14 +3959,6 @@ def _fixed_name_from_temp(stem: str) -> str | None:
     return None
 
 
-def lora_host_path(path: str | Path) -> Path:
-    raw = Path(str(path or "")).expanduser()
-    try:
-        return A1111_LORA_ROOT / raw.relative_to(A1111_CONTAINER_LORA_ROOT)
-    except ValueError:
-        return raw
-
-
 _FILE_DIGEST_CACHE: dict[tuple[Path, str], str] = {}
 _FILE_DIGEST_CACHE_LOCK = threading.Lock()
 _FILE_DIGEST_CACHE_MAX = 512
@@ -4043,22 +4001,6 @@ def lora_mtime_matches(recorded: Any, current: float) -> bool:
 def lora_stat(path: str | Path) -> dict[str, Any]:
     st = Path(path).stat()
     return {"size": st.st_size, "mtime": st.st_mtime}
-
-
-def ensure_lora_artifact_readable(path: str | Path) -> None:
-    """Make a converter-written LoRA readable; only files inside the LoRA root are ever chmod-ed."""
-    file_path = Path(path)
-    try:
-        with file_path.open("rb") as fh:
-            fh.read(1)
-        return
-    except PermissionError:
-        pass
-    resolved = file_path.resolve()
-    root = A1111_LORA_ROOT.resolve()
-    if root not in resolved.parents or resolved.suffix.lower() != ".safetensors":
-        raise PermissionError(f"{file_path} is not readable and is outside {root}")
-    subprocess.run(["sudo", "-n", "chmod", "a+r", str(resolved)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
 
 def lora_choice_map(choices: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
@@ -4136,7 +4078,6 @@ def validate_lora_safetensors(path: str | Path, *, verify_digest: bool = True) -
     file_path = Path(path)
     if file_path.suffix.lower() != ".safetensors":
         raise ValueError("normalized LoRA output must be a safetensors file")
-    ensure_lora_artifact_readable(file_path)
     header, header_bytes = read_safetensors_header(file_path)
     tensor_count = len(safetensors_tensor_entries(header))
     if tensor_count <= 0:
@@ -4223,7 +4164,7 @@ def resolve_lora_choice_path(name: str, available: dict[str, dict[str, Any]]) ->
     entry = available.get(str(name or "").strip())
     if not entry or not entry.get("path"):
         raise ValueError(f"Unknown LoRA: {name}")
-    path = lora_host_path(str(entry["path"]))
+    path = Path(str(entry["path"]))
     if path.suffix.lower() != ".safetensors":
         raise ValueError(f"LoRA must be a safetensors file: {name}")
     if not path.exists():
@@ -4401,7 +4342,7 @@ def merge_lora_safetensors(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _same_lora_path(left: Any, right: str | Path) -> bool:
-    return str(lora_host_path(str(left or ""))) == str(lora_host_path(right))
+    return Path(str(left or "")) == Path(right)
 
 
 def lora_index_entry_valid(entry: dict[str, Any], source_path: str | Path, *, verify_source_hash: bool = True, verify_output_hash: bool = True) -> tuple[bool, str]:
@@ -4411,7 +4352,7 @@ def lora_index_entry_valid(entry: dict[str, Any], source_path: str | Path, *, ve
         return False, str(entry.get("error") or "entry is not valid")
     if entry.get("options_version") != LORA_NORMALIZATION_OPTIONS_VERSION:
         return False, "converter options changed"
-    source_path = lora_host_path(source_path)
+    source_path = Path(source_path)
     if not _same_lora_path(entry.get("source_path"), source_path):
         return False, "source path changed"
     if not source_path.exists():
@@ -4427,7 +4368,7 @@ def lora_index_entry_valid(entry: dict[str, Any], source_path: str | Path, *, ve
                 return False, "source hash changed"
         except OSError as exc:
             return False, f"source hash failed: {exc}"
-    output_path = lora_host_path(str(entry.get("output_path") or ""))
+    output_path = Path(str(entry.get("output_path") or ""))
     if not output_path.exists():
         return False, "fixed output missing"
     output_info = lora_stat(output_path)
@@ -4439,7 +4380,7 @@ def lora_index_entry_valid(entry: dict[str, Any], source_path: str | Path, *, ve
         return False, "fixed output mtime changed"
     try:
         validation = validate_lora_safetensors(output_path, verify_digest=verify_output_hash)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError) as exc:
         return False, f"fixed output invalid: {exc}"
     if verify_output_hash and entry.get("output_sha256") != validation.get("sha256"):
         return False, "fixed output hash changed"
@@ -4508,10 +4449,10 @@ def standalone_fix_result(resolved: dict[str, Any], *, fast_reuse: bool = False)
     source = resolved["fixed_choice"]
     if not source or not source.get("path"):
         return {"name": name, "fixed_name": fixed_name, "status": "source-missing", "error": "fixed LoRA not found"}
-    output_path = lora_host_path(str(source["path"]))
+    output_path = Path(str(source["path"]))
     try:
         validation = validate_lora_safetensors(output_path, verify_digest=not fast_reuse)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError) as exc:
         return {"name": name, "fixed_name": fixed_name, "status": "failed", "error": f"fixed LoRA invalid: {exc}", "output_path": str(output_path)}
     return {"name": name, "fixed_name": fixed_name, "status": "reused", "reason": "already-fixed", "output_path": str(output_path), "output_sha256": validation.get("sha256")}
 
@@ -4540,7 +4481,7 @@ def lora_normalization_plan(loras: Any) -> dict[str, Any]:
             row["warnings"].append("source LoRA not found in A1111 choices")
             planned.append(row)
             continue
-        source_path = lora_host_path(str(source["path"]))
+        source_path = Path(str(source["path"]))
         if source_name != name:
             row["source_name"] = source_name
         row["source_path"] = str(source_path)
@@ -4607,7 +4548,7 @@ def normalize_one_lora_artifact(item: dict[str, Any], available: dict[str, dict[
     source = resolved["source"]
     if not source or not source.get("path"):
         return {"name": name, "fixed_name": fixed_name, "status": "source-missing", "error": "source LoRA not found"}
-    source_path = lora_host_path(str(source["path"]))
+    source_path = Path(str(source["path"]))
     output_path = source_path.with_name(f"{fixed_name}.safetensors")
     if lora_is_fixed_name(source_name) or lora_is_fixed_name(lora_file_stem(source_path)) or lora_fix_suffix_count(fixed_name) != 1:
         # Converting a _FIX file would publish X_FIX_FIX; the resolver never chooses one, so this is a defect.
@@ -4621,7 +4562,7 @@ def normalize_one_lora_artifact(item: dict[str, Any], available: dict[str, dict[
     try:
         source_revision = _file_revision(source_path.stat())
         with long_runtime_job(f"LoRA _FIX conversion ({source_name})"):
-            reported = lora_host_path(convert_lora_via_a1111(str(source["path"]), temp_name))
+            reported = Path(convert_lora_via_a1111(str(source["path"]), temp_name))
         expected = source_path.with_name(f"{temp_name}.safetensors")
         if reported.name != expected.name or reported.parent.resolve() != expected.parent.resolve():
             raise ValueError(f"Converter reported an unexpected output path: {reported}")
@@ -4727,7 +4668,7 @@ def _redundant_lora_fix_keep_reason(path: Path) -> str | None:
         return f"{single.name} is missing, so this may be the only copy of the weights"
     try:
         validate_lora_safetensors(single, verify_digest=False)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError) as exc:
         return f"{single.name} is not a valid safetensors file: {exc}"
     try:
         identical, detail = safetensors_tensors_identical(path, single)
@@ -4814,7 +4755,7 @@ def cleanup_redundant_lora_fixes(*, dry_run: bool = True, available: dict[str, d
     """
     with contextlib.nullcontext() if dry_run else long_runtime_job("LoRA _FIX cleanup"):
         choices = available if available is not None else lora_choice_map()
-        listed = {lora_host_path(str(choice["path"])) for choice in choices.values() if choice.get("path")}
+        listed = {Path(str(choice["path"])) for choice in choices.values() if choice.get("path")}
         report: dict[str, Any] = {"dry_run": dry_run, "deleted": [], "kept": [], "index_entries_removed": [], "state_rewrites": 0, "refresh_error": None, "scan_errors": []}
         files: set[Path] = set()
         for directory in sorted({path.parent for path in listed}):
@@ -4860,7 +4801,7 @@ def cleanup_redundant_lora_fixes(*, dry_run: bool = True, available: dict[str, d
             output = str((entry or {}).get("output_path") or "") if isinstance(entry, dict) else ""
             if not (lora_is_fixed_name(key) or lora_is_fixed_name(str((entry or {}).get("source_name") or ""))) or not output:
                 continue
-            output_path = lora_host_path(output)
+            output_path = Path(output)
             if str(output_path) in deleted or not output_path.exists():
                 report["index_entries_removed"].append(key)
         if report["index_entries_removed"] and not dry_run:
@@ -5167,40 +5108,18 @@ def create_a1111_hypernetwork(payload: dict[str, Any]) -> dict[str, Any]:
     return {"request": request_payload, "result": result}
 
 
-A1111_CONTAINER_ROOT = Path("/opt/stable-diffusion-webui")
-# Host folders the A1111 container mounts (gb10/run.sh): host subdirectory -> container path.
-A1111_CONTAINER_MOUNTS = (
-    ("Outputs", "outputs"),
-    ("Embeddings", "embeddings"),
-    ("Hypernetworks", "models/hypernetworks"),
-    ("Lora", "models/Lora"),
-    ("Models", "models/Stable-diffusion"),
-    ("Extensions", "extensions"),
-)
+def webui_folder(text: Any) -> Path:
+    """A folder as typed on the page; a relative one starts at the webui's folder, so outputs/<name> is in the Outputs share."""
+    return WEBUI_ROOT / Path(str(text).strip()).expanduser()
 
 
-def a1111_container_path(host_path: str | Path) -> str:
-    """The path the A1111 container sees for ``host_path``; ValueError when the container cannot see it."""
-    text = str(host_path).strip()
-    if text.startswith(f"{A1111_CONTAINER_ROOT}/"):
-        container = Path(os.path.normpath(text))  # ".." must not climb out of a mount
-        if any(container == A1111_CONTAINER_ROOT / mount or (A1111_CONTAINER_ROOT / mount) in container.parents for _host, mount in A1111_CONTAINER_MOUNTS):
-            return str(container)
-        raise ValueError(f"{text} is not inside a folder the A1111 container mounts from the host")
-    resolved = Path(text).expanduser().resolve()
-    host_roots = {
-        "Outputs": A1111_HOST_ROOT / "Outputs",
-        "Embeddings": A1111_MODEL_STORE / "Embeddings",
-        "Hypernetworks": A1111_MODEL_STORE / "Hypernetworks",
-        "Lora": A1111_LORA_ROOT,
-        "Models": A1111_MODEL_ROOT,
-        "Extensions": A1111_EXTENSIONS_ROOT,
-    }
-    for host_dir, container_dir in A1111_CONTAINER_MOUNTS:
-        root = host_roots[host_dir].resolve()
-        if resolved == root or root in resolved.parents:
-            return str(A1111_CONTAINER_ROOT / container_dir / resolved.relative_to(root))
-    raise ValueError(f"{text} is not inside a folder the A1111 container mounts; put it under {A1111_HOST_ROOT / 'Outputs'}")
+def training_log_folder(text: Any) -> Path:
+    """Below outputs/, like everything else that has to outlive the container; ValueError for a folder that is not."""
+    outputs = WEBUI_ROOT / "outputs"
+    folder = Path(os.path.normpath(outputs / (str(text or "").strip() or "textual_inversion")))
+    if not folder.is_relative_to(outputs):
+        raise ValueError(f"The log directory {text} is not inside outputs")
+    return folder
 
 
 def normalize_training_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -5218,10 +5137,8 @@ def normalize_training_payload(payload: dict[str, Any]) -> tuple[str, dict[str, 
         "learn_rate": str(payload.get("learn_rate") or ("0.005" if mode == "embedding" else "0.00001")).strip(),
         "batch_size": _coerce_int(payload.get("batch_size"), 1, minimum=1, maximum=128),
         "gradient_step": _coerce_int(payload.get("gradient_step"), 1, minimum=1, maximum=1024),
-        "data_root": a1111_container_path(dataset_directory),
-        # Relative log folders would land in the container's unmounted working tree and vanish on restart.
-        # A relative log directory lives under the container's outputs mount.
-        "log_directory": a1111_container_path(A1111_CONTAINER_ROOT / "outputs" / (str(payload.get("log_directory") or "").strip() or "textual_inversion")),
+        "data_root": str(webui_folder(dataset_directory)),
+        "log_directory": str(training_log_folder(payload.get("log_directory"))),
         "training_width": _coerce_int(payload.get("training_width"), 512, minimum=64, maximum=2048),
         "training_height": _coerce_int(payload.get("training_height"), 512, minimum=64, maximum=2048),
         "varsize": _coerce_bool(payload.get("varsize"), False),
@@ -5338,9 +5255,9 @@ def inspect_training_dataset(path_value: Any, *, sample_limit: int = 40) -> dict
     raw_path = str(path_value or "").strip()
     if not raw_path:
         raise ValueError("Dataset directory is required")
-    path = Path(raw_path).expanduser()
-    if not path.exists() or not path.is_dir():
-        raise ValueError(f"Dataset directory is not visible to the controller host: {raw_path}")
+    path = webui_folder(raw_path)
+    if not path.is_dir():
+        raise ValueError(f"There is no folder {raw_path}. Put the images into the Outputs share and enter outputs/<folder name>")
     images = []
     missing_captions = []
     empty_captions = []
@@ -5501,10 +5418,9 @@ def dataset_prep_request(payload: dict[str, Any]) -> dict[str, Any]:
     output_raw = str(payload.get("output") or payload.get("output_directory") or "").strip()
     if not source_raw or not output_raw:
         raise ValueError("Source and output dataset directories are required")
-    source = Path(source_raw).expanduser()
-    output = Path(output_raw).expanduser()
+    source, output = webui_folder(source_raw), webui_folder(output_raw)
     if not source.is_dir():
-        raise ValueError("Source dataset directory is not visible on the controller host")
+        raise ValueError(f"There is no folder {source_raw}. Put the images into the Outputs share and enter outputs/<folder name>")
     if source.resolve() == output.resolve() or source.resolve() in output.resolve().parents:
         raise ValueError("Output directory must be outside the source; Dataset Studio writes a prepared copy.")
     if output.is_dir() and any(output.iterdir()):
@@ -5598,28 +5514,14 @@ def run_dataset_prep_job(request_payload: dict[str, Any]) -> None:
         save_dataset_prep_state(finished_job_record({"started_at": started, "request": request_payload, "result": None, "error": str(exc), "progress": 0.0, "current": 0, "total": 0}))
 
 
-def _a1111_failure_message(kind: str, status_code: int | str | None, detail: str, *, restarted: bool = False, recovered: bool = True) -> str:
+def _a1111_failure_message(kind: str, status_code: int | str | None, detail: str, *, recovered: bool = True) -> str:
     detail = detail.strip()
     if len(detail) > 1500:
         detail = detail[:1500] + "…"
-    if restarted:
-        try:
-            with RESTART_LOG.open("rb") as log:
-                end = log.seek(0, os.SEEK_END)
-                log.seek(max(0, end - 6000))  # enough UTF-8 bytes for the 1500-character tail
-                tail = log.read(6000).decode("utf-8", errors="replace").strip()
-            if tail:
-                if end > 6000 or len(tail) > 1500:
-                    tail = "…" + tail[-1500:]
-                detail += f"\n\n--- restart log ---\n{tail}"
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            detail += f"\n\nCould not read restart log: {exc}"
     status_label = status_code if status_code is not None else "request error"
     error = f"A1111 {kind} failed ({status_label})"
     if not recovered:
-        error += "; the automatic A1111 restart failed"
+        error += f"; the automatic A1111 restart failed: {_A1111_RESTART_STATE['error']}"
     return f"{error}\n{detail}".strip()
 
 
@@ -5704,7 +5606,7 @@ def _post_a1111_generation(endpoint: str, payload: dict[str, Any], kind: str, mo
                     _prepare_resubmit_after_restart(payload, model, after_restart)
                 return requests.post(url, json=payload, timeout=A1111_GENERATION_TIMEOUT_SECONDS)
             except RuntimeError as reapply_exc:
-                raise RuntimeError(_a1111_failure_message(kind, None, f"{exc}\n\n--- runtime re-apply error ---\n{reapply_exc}", restarted=True)) from reapply_exc
+                raise RuntimeError(_a1111_failure_message(kind, None, f"{exc}\n\n--- runtime re-apply error ---\n{reapply_exc}")) from reapply_exc
             except requests.RequestException as retry_exc:
                 raise RuntimeError(_a1111_failure_message(kind, None, f"{exc}\n\n--- retry error ---\n{retry_exc}")) from retry_exc
         failure, failed_status = str(exc), None
@@ -5720,13 +5622,13 @@ def _post_a1111_generation(endpoint: str, payload: dict[str, Any], kind: str, mo
             try:
                 _prepare_resubmit_after_restart(payload, model, after_restart)
             except RuntimeError as exc:
-                raise RuntimeError(_a1111_failure_message(kind, None, f"{failure}\n\n--- runtime re-apply error ---\n{exc}", restarted=True)) from exc
+                raise RuntimeError(_a1111_failure_message(kind, None, f"{failure}\n\n--- runtime re-apply error ---\n{exc}")) from exc
     if not restarted:
-        raise RuntimeError(_a1111_failure_message(kind, failed_status, failure, restarted=True, recovered=False))
+        raise RuntimeError(_a1111_failure_message(kind, failed_status, failure, recovered=False))
     try:
         return requests.post(url, json=payload, timeout=A1111_GENERATION_TIMEOUT_SECONDS)
     except requests.RequestException as retry_exc:
-        raise RuntimeError(_a1111_failure_message(kind, None, f"{failure}\n\n--- retry error ---\n{retry_exc}", restarted=True)) from retry_exc
+        raise RuntimeError(_a1111_failure_message(kind, None, f"{failure}\n\n--- retry error ---\n{retry_exc}")) from retry_exc
 
 
 _GENERATION_ENDPOINTS = {"img2img": "/sdapi/v1/img2img", "txt2img": "/sdapi/v1/txt2img"}
@@ -6199,36 +6101,6 @@ def _gallery_root_resolved() -> Path:
     return GALLERY_ROOT.resolve()
 
 
-def repair_gallery_permissions(*, failure_observed_at: float | None = None) -> bool:
-    """Best-effort repair for NFS-imported gallery files that arrive unreadable.
-
-    Some external writers create files in the gallery as nobody:nogroup mode 700.
-    The controller can index those filenames but cannot read the bytes to make
-    thumbnails. A tiny sudoers-limited helper fixes only image readability.
-
-    Single-flight: concurrent callers wait for a running repair, and a caller
-    whose failure predates the last completed repair reuses it. Without
-    ``failure_observed_at`` (opportunistic repairs) the cooldown applies.
-    """
-    cmd = GALLERY_PERMISSIONS_REPAIR_CMD.strip()
-    if not cmd:
-        return False
-    with _GALLERY_REPAIR_LOCK:
-        now = time.time()
-        if failure_observed_at is not None and _GALLERY_REPAIR_STATE["completed_at"] >= failure_observed_at:
-            return True
-        if failure_observed_at is None and now - _GALLERY_REPAIR_STATE["started_at"] < GALLERY_PERMISSIONS_REPAIR_COOLDOWN_SECONDS:
-            return False
-        _GALLERY_REPAIR_STATE["started_at"] = now
-        try:
-            subprocess.run(cmd, shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        except (OSError, subprocess.SubprocessError) as exc:
-            app.logger.warning("Gallery permission repair failed: %s", exc)
-            return False
-        _GALLERY_REPAIR_STATE["completed_at"] = time.time()
-        return True
-
-
 def _gallery_id_for_rel(rel_path: Path) -> str:
     raw = rel_path.as_posix().encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -6498,8 +6370,6 @@ def _prefetch_gallery_thumbnail_item(item: dict[str, Any]) -> None:
         ensure_gallery_thumbnail(source_path, rel)
         with _GALLERY_THUMB_PREFETCH_LOCK:
             _GALLERY_THUMB_FRESH[image_id] = item["thumb_url"]
-    except PermissionError:
-        repair_gallery_permissions()
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         app.logger.debug("Gallery thumbnail prefetch failed for %s: %s", item.get("rel_path"), exc)
     except Exception:  # nobody reads this task's result
@@ -6545,11 +6415,7 @@ def api_gallery_list():
 def api_gallery_thumb(image_id: str):
     try:
         source_path, rel = _gallery_path_for_id(image_id)
-        try:
-            thumb_path = ensure_gallery_thumbnail(source_path, rel)
-        except PermissionError:
-            repair_gallery_permissions(failure_observed_at=time.time())
-            thumb_path = ensure_gallery_thumbnail(source_path, rel)
+        thumb_path = ensure_gallery_thumbnail(source_path, rel)
         response = send_file(thumb_path, mimetype="image/webp", max_age=31536000, conditional=True, etag=True)
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
@@ -6561,8 +6427,6 @@ def api_gallery_thumb(image_id: str):
 def api_gallery_source(image_id: str):
     try:
         source_path, _rel = _gallery_path_for_id(image_id)
-        if not os.access(source_path, os.R_OK):
-            repair_gallery_permissions(failure_observed_at=time.time())
         response = send_file(source_path, max_age=31536000, conditional=True, etag=True)
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
@@ -6575,9 +6439,7 @@ def api_gallery_select(image_id: str):
     try:
         source_path, rel = _gallery_path_for_id(image_id)
         if not os.access(source_path, os.R_OK):
-            repair_gallery_permissions(failure_observed_at=time.time())
-            if not os.access(source_path, os.R_OK):
-                raise ApiError(403, "Gallery image is not readable")
+            raise ApiError(403, "This picture's file permissions do not let the page read it")
         source_stat = source_path.stat()
     except FileNotFoundError as exc:
         raise ApiError(404, str(exc)) from exc
@@ -7839,7 +7701,7 @@ def api_generate_multi_sampler():
         "last_input_original_url": staged.original_url,
         "settings_summary": preferred_settings_summary(load_state()),
         "last_generation": compact_last_generation(record),
-        "snapshots": _multi_sampler_snapshot_urls(multi_sampler_snapshot_host_dir(preview["snapshot_dir"])),
+        "snapshots": _multi_sampler_snapshot_urls(multi_sampler_snapshot_dir(preview["snapshot_dir"])),
         "multi_sampler": chain,
     })
 
@@ -8067,11 +7929,20 @@ def _startup_maintenance() -> None:
         app.logger.exception("Startup maintenance failed")
 
 
+class RequestLog(WSGIRequestHandler):
+    """Leaves out what went well: the page asks for the progress every second, and the log is shared with A1111's."""
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        if not str(code).startswith(("2", "3")):
+            super().log_request(code, size)
+
+
 if __name__ == "__main__":
     load_gallery_index_cache_file()
     _schedule_gallery_index_refresh()
+    threading.Thread(target=await_a1111_start, daemon=True, name="a1111-start").start()
     threading.Thread(target=_startup_maintenance, daemon=True, name="startup-maintenance").start()
     # Threaded serving keeps gallery/thumbnail/status requests responsive while a
     # generation waits on A1111; runtime-mutating work is serialized by
     # _A1111_RUNTIME_LOCK (serialized_a1111_runtime / long_runtime_job).
-    app.run(host=HOST, port=PORT, debug=False, threaded=True)
+    app.run(host=HOST, port=PORT, debug=False, threaded=True, request_handler=RequestLog)

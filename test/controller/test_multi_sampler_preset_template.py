@@ -3,7 +3,7 @@ from pathlib import Path
 import app
 
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "index.html"
+TEMPLATE = Path(__file__).resolve().parents[2] / "controller" / "templates" / "index.html"
 
 
 def test_page_presets_persist_multi_sampler_chain():

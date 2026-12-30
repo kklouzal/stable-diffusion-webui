@@ -1,0 +1,4 @@
+# What the controller page (controller/app.py) needs beyond A1111's own packages.
+blinker==1.9.0
+flask==3.1.3
+itsdangerous==2.2.0

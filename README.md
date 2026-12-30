@@ -1,9 +1,9 @@
 # Stable Diffusion web UI: GB10 API fork
 
 This is a fork of [AUTOMATIC1111/stable-diffusion-webui](https://github.com/AUTOMATIC1111/stable-diffusion-webui),
-branched from upstream `dev` at `1937682a` (2026-03-02). It runs only as an API server in a Docker image on an NVIDIA GB10
-(aarch64, NVIDIA NGC PyTorch base). The HTTP API (`/sdapi/v1/*`, plus this fork's `/sdapi/v1/openclaw/*` routes) listens
-on port 7860. There is no browser UI.
+branched from upstream `dev` at `1937682a` (2026-03-02). It runs in a Docker image on an NVIDIA GB10 (aarch64, NVIDIA
+NGC PyTorch base). The HTTP API (`/sdapi/v1/*`, plus this fork's `/sdapi/v1/openclaw/*` routes) listens on port 7860, and
+the page to use it with, [the controller](docs/gb10/CONTROLLER.md), on port 8871. Upstream's Gradio UI is gone.
 
 ## Build
 
@@ -82,9 +82,9 @@ After the checks it:
 - bind-mounts the host data under `/opt/gb10/stable-diffusion`
 - mirrors the owned extensions (`extensions/*`) into the host `Extensions/` directory
 - patches the host-installed third-party extensions with `gb10/patch-*.py`
-- starts the image's API-only launcher with host networking and `--gpus all`
+- starts A1111 and the controller page with host networking and `--gpus all`; the page's gallery is mounted read-only
 
-`gb10/smoke-test.sh` checks a running container without generating anything. `gb10/stop.sh` removes the container.
+`gb10/smoke-test.sh` checks a running container, the page included, without generating anything. `gb10/stop.sh` removes the container.
 
 ## Test
 
@@ -102,7 +102,7 @@ IMAGE_TAG="$image" gb10/build.sh
 
 app=/opt/stable-diffusion-webui
 mounts=()
-for path in test extensions docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
+for path in test extensions controller docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
   mounts+=(--mount "type=bind,source=$PWD/$path,target=$app/$path,readonly")
 done
 host_extensions=/opt/gb10/stable-diffusion/Extensions
@@ -126,6 +126,7 @@ settings, so use an isolated test server.
 - [docs/gb10/README.md](docs/gb10/README.md): architecture, image layout and dependency policy
 - [docs/gb10/launch/README.md](docs/gb10/launch/README.md): operations (script overrides, launch flags, host mounts)
 - [docs/gb10/STATUS.md](docs/gb10/STATUS.md): what is deployed, rollback images and open items
+- [docs/gb10/CONTROLLER.md](docs/gb10/CONTROLLER.md): the controller page
 - [docs/gb10/EXTENSIONS.md](docs/gb10/EXTENSIONS.md): owned and third-party extensions
 - [docs/gb10/notes/](docs/gb10/notes/README.md): dated records of audits, performance passes and cleanups
 
@@ -133,7 +134,7 @@ settings, so use an isolated test server.
 
 Removed:
 
-- **The browser UI.** Gradio and the front end are gone. `webui.py` exits unless it is started with `--nowebui`; the
+- **Upstream's browser UI.** Gradio and its front end are gone; the controller page takes their place. `webui.py` exits unless it is started with `--nowebui`; the
   image launcher's default flags include `--nowebui --api`.
 - **The upstream bootstrap.** That covers `prepare_environment`, `webui.sh`, `webui-user.*` and the `.bat` launchers.
   The image owns its Python environment. Bootstrap flags such as `--skip-prepare-environment` are still accepted and

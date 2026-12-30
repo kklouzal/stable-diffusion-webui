@@ -273,12 +273,18 @@ RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked
     && python -m pip install --break-system-packages --no-deps --no-index --find-links=/opt/build/wheels /opt/build/wheels/clip-*.whl dctorch \
     && /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 \
     && /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
+# The controller page needs Flask on top; A1111 brings the rest. The check fails the build when they do not fit each other.
+COPY docker/requirements-controller.txt /opt/build/requirements-controller.txt
+RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
+    python -m pip install --break-system-packages --no-deps --only-binary :all: -r /opt/build/requirements-controller.txt \
+    && python -c "import flask, PIL, numpy, requests"
 RUN /usr/local/bin/gb10-a1111-check-protected-stack --compare /opt/protected-packages-before.json --released-floors /opt/build/base-python-released-floors.txt --out /opt/stable-diffusion-webui/PROTECTED_PACKAGES.json
 
 COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-sd-webui-controlnet-image.txt
 COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest
 COPY docker/entrypoint.sh /usr/local/bin/gb10-a1111-entrypoint
 COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
+COPY docker/supervise.py /usr/local/bin/gb10-a1111-supervise
 COPY --from=repositories --chown=a1111:a1111 /opt/build/repositories /opt/stable-diffusion-webui/repositories
 # The check fails the build when a package of the video engine needs something that this image does not have.
 COPY --from=video-engine --chown=a1111:a1111 /opt/build/ComfyUI /opt/stable-diffusion-webui/repositories/ComfyUI
@@ -290,12 +296,12 @@ COPY --from=video-kernels --chown=a1111:a1111 /opt/build/kernels.so /opt/stable-
 # The runtime user owns the app tree: the copies above arrive owned, and a chown -R would store every file again.
 # Precompile the app's bytecode as that user (forced, so no stale bytecode can survive) so the container never
 # compiles at start. Timestamp pycs stay valid because nothing modifies these sources after this layer.
-RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest /usr/local/bin/gb10-a1111-entrypoint /usr/local/bin/gb10-a1111-launch \
+RUN chmod +x /usr/local/bin/gb10-a1111-render-build-manifest /usr/local/bin/gb10-a1111-entrypoint /usr/local/bin/gb10-a1111-launch /usr/local/bin/gb10-a1111-supervise \
     && /usr/local/bin/gb10-a1111-render-build-manifest \
     && cd /opt/stable-diffusion-webui \
     && mkdir -p tmp cache models \
     && chown a1111:a1111 . tmp cache models BUILD_MANIFEST.txt BUILD_MANIFEST.json PROTECTED_PACKAGES.json \
-    && gosu a1111 python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules scripts repositories extensions-builtin
+    && gosu a1111 python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules controller scripts repositories extensions-builtin
 
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV A1111_HOME=/opt/stable-diffusion-webui
@@ -309,5 +315,5 @@ ENV PYTHONUNBUFFERED=1
 ENV TORCH_HOME=/opt/stable-diffusion-webui/cache/torch
 ENV HF_HOME=/opt/stable-diffusion-webui/cache/huggingface
 
-EXPOSE 7860
+EXPOSE 7860 8871
 ENTRYPOINT ["/usr/local/bin/gb10-a1111-entrypoint"]

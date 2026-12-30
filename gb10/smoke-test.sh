@@ -3,6 +3,7 @@ set -euo pipefail
 
 CONTAINER_NAME="${CONTAINER_NAME:-gb10-a1111-latest}"
 PORT="${PORT:-7860}"
+CONTROLLER_PORT="${CONTROLLER_PORT:-8871}"
 DOCKER_BIN="${DOCKER_BIN:-/usr/bin/docker}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:${PORT}}"
 # Scripts the deployment must load (names as /sdapi/v1/scripts lists them, in txt2img or img2img), comma-separated:
@@ -84,8 +85,23 @@ for path in (
         print(f'{path}: ok (progress={payload.get("progress")})')
 PY
 
+# An older image, deployed to go back, may lack a part; only what the image has is checked.
+image_has() {  # $1 path in the app folder
+  sudo "${DOCKER_BIN}" exec "${CONTAINER_NAME}" test -e "/opt/stable-diffusion-webui/$1"
+}
+
+if image_has controller/app.py; then
+  # The page itself, and its answer after it has asked A1111.
+  curl -fsS --max-time 30 --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "http://127.0.0.1:${CONTROLLER_PORT}/"
+  curl -fsS --max-time 60 "http://127.0.0.1:${CONTROLLER_PORT}/api/video/options" | grep -q '"ok": *true'
+  echo "controller page: ok (port ${CONTROLLER_PORT})"
+else
+  echo "controller page: not in this image"
+fi
+
 # The video engine. Asking for its models has it start and set up the usual one, which takes no GPU memory; then it is
 # stopped again.
+if image_has modules/video; then
 python3 - "${BASE_URL}" <<'PY'
 import json
 import sys
@@ -126,6 +142,9 @@ except urllib.error.HTTPError as error:
     if error.code != 409:  # somebody is making a video already
         raise
 PY
+else
+  echo "video engine: not in this image"
+fi
 
 # As the app's UID/GID: the Triton kernels this check compiles land in the mounted compile cache, which must stay
 # writable by the app (a root exec would leave root-owned entries there).

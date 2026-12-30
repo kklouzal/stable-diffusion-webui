@@ -103,23 +103,62 @@ def test_training_info_classification_matches_the_fork_formats():
     assert app.a1111_training_info_error("train embedding complete: filename:  error: CUDA out of memory") == "CUDA out of memory"
 
 
-def test_container_paths_must_be_mounted(monkeypatch, tmp_path):
-    monkeypatch.setattr(app, "A1111_HOST_ROOT", tmp_path)
-    (tmp_path / "Outputs" / "data").mkdir(parents=True)
-    assert app.a1111_container_path(tmp_path / "Outputs" / "data") == "/opt/stable-diffusion-webui/outputs/data"
-    assert app.a1111_container_path("/opt/stable-diffusion-webui/outputs/textual_inversion") == "/opt/stable-diffusion-webui/outputs/textual_inversion"
-    assert app.a1111_container_path("/opt/stable-diffusion-webui/outputs/logs/../ti") == "/opt/stable-diffusion-webui/outputs/ti"
-    for path in ("/opt/stable-diffusion-webui/textual_inversion", str(tmp_path / "elsewhere"), "/opt/stable-diffusion-webui/outputs/../textual_inversion", app.A1111_CONTAINER_ROOT / "outputs" / "../../tmp/ti"):
-        with pytest.raises(ValueError):
-            app.a1111_container_path(path)
+def test_training_folders_are_the_webui_s_own(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "WEBUI_ROOT", tmp_path)
+    (tmp_path / "outputs" / "data").mkdir(parents=True)
+    payload = {"embedding_name": "style", "data_root": "outputs/data", "log_directory": "logs/../ti"}
+    request = app.normalize_training_payload(payload)[1]
+    assert request["data_root"] == str(tmp_path / "outputs" / "data") and request["log_directory"] == str(tmp_path / "outputs" / "ti")
+    assert app.normalize_training_payload({**payload, "log_directory": ""})[1]["log_directory"] == str(tmp_path / "outputs" / "textual_inversion")
+    for outside in ("../ti", "/tmp/ti", str(tmp_path / "ti")):
+        with pytest.raises(ValueError, match="not inside outputs"):
+            app.normalize_training_payload({**payload, "log_directory": outside})
+    with pytest.raises(ValueError, match="There is no folder outputs/none"):
+        app.inspect_training_dataset("outputs/none")
 
 
 def test_restart_is_deduplicated_after_a_completed_restart(monkeypatch):
     calls = []
     monkeypatch.setitem(app._A1111_RESTART_STATE, "completed_at", 100.0)
-    monkeypatch.setattr(app.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(app, "ask_supervisor_for_restart", lambda: calls.append(1))
     assert app.restart_a1111(unless_restarted_since=50.0) is True
     assert calls == []
+
+
+def test_a_generation_during_the_start_waits_for_a1111_instead_of_restarting_it(monkeypatch):
+    monkeypatch.setattr(app, "_A1111_RESTART_STATE", {"completed_at": 0.0, "error": ""})
+    asked, loading, loaded = [], app.threading.Event(), app.threading.Event()
+    monkeypatch.setattr(app, "ask_supervisor_for_restart", lambda: asked.append(1))
+    monkeypatch.setattr(app, "wait_for_a1111_ready", lambda timeout: loading.set() or loaded.wait(10))
+    app.threading.Thread(target=app.await_a1111_start, daemon=True).start()
+    assert loading.wait(10)
+    failed_at = app.time.time()
+    app.threading.Timer(.1, loaded.set).start()
+    assert app.restart_a1111(unless_restarted_since=failed_at) is True
+    assert asked == []
+
+
+@pytest.mark.parametrize("answer, error", [("ok", None), ("A1111 did not end, not even when killed", "not even when killed"), ("", "the container is stopping"), (None, "No such file")])
+def test_a_restart_is_asked_of_the_supervisor(monkeypatch, tmp_path, answer, error):
+    monkeypatch.setattr(app, "SUPERVISOR_SOCKET", str(tmp_path / "s"))
+    monkeypatch.setattr(app, "_A1111_RESTART_STATE", {"completed_at": 0.0, "error": ""})
+    monkeypatch.setattr(app, "wait_for_a1111_ready", lambda timeout: True)
+    asked = []
+    if answer is not None:
+        listener = app.socket.socket(app.socket.AF_UNIX)
+        listener.bind(str(tmp_path / "s"))
+        listener.listen()
+
+        def serve():
+            connection, _ = listener.accept()
+            with connection, listener:
+                asked.append(connection.recv(100))
+                connection.sendall(answer.encode())
+        app.threading.Thread(target=serve, daemon=True).start()
+    assert app.restart_a1111(unless_restarted_since=1.0) is (error is None)
+    assert asked == ([] if answer is None else [b"restart\n"])
+    if error:
+        assert error in app._A1111_RESTART_STATE["error"] and error in app._a1111_failure_message("img2img", 500, "CUDA error", recovered=False)
 
 
 @pytest.mark.parametrize("probe_answers", [False, True])
@@ -347,18 +386,3 @@ def test_watchdog_is_fed_while_a_generation_waits(monkeypatch):
     fed = len(ticks)
     app.time.sleep(0.1)
     assert fed >= 3 and len(ticks) == fed  # ticks while waiting, none after
-
-
-def test_host_model_mapping_uses_separate_central_store(monkeypatch, tmp_path):
-    state = tmp_path / "state"
-    models = tmp_path / "central-models"
-    monkeypatch.setattr(app, "A1111_HOST_ROOT", state)
-    monkeypatch.setattr(app, "A1111_MODEL_STORE", models)
-    monkeypatch.setattr(app, "A1111_LORA_ROOT", models / "Lora")
-    monkeypatch.setattr(app, "A1111_MODEL_ROOT", models / "Models")
-    assert app.a1111_container_path(models / "Embeddings" / "style.pt") == "/opt/stable-diffusion-webui/embeddings/style.pt"
-    assert app.a1111_container_path(models / "Hypernetworks" / "network.pt") == "/opt/stable-diffusion-webui/models/hypernetworks/network.pt"
-    assert app.a1111_container_path(models / "Lora" / "style.safetensors") == "/opt/stable-diffusion-webui/models/Lora/style.safetensors"
-    assert app.a1111_container_path(models / "Models" / "base.safetensors") == "/opt/stable-diffusion-webui/models/Stable-diffusion/base.safetensors"
-    with pytest.raises(ValueError):
-        app.a1111_container_path(state / "Models" / "base.safetensors")

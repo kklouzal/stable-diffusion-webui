@@ -13,6 +13,8 @@ MODEL_HOST_ROOT="${MODEL_HOST_ROOT:-/models/local/stable-diffusion}"
 HF_MODEL_ROOT="${HF_MODEL_ROOT:-/models/hf}"
 TORCH_MODEL_ROOT="${TORCH_MODEL_ROOT:-/models/local/torch}"
 PORT="${PORT:-7860}"
+# The controller page (docs/gb10/CONTROLLER.md).
+CONTROLLER_PORT="${CONTROLLER_PORT:-8871}"
 OUTPUTS_TARGET="${OUTPUTS_TARGET:-/mnt/nas-warehouse/StableDiffusion/Outputs}"
 DOCKER_BIN="${DOCKER_BIN:-/usr/bin/docker}"
 CPUSET_CPUS="${CPUSET_CPUS:-5-9,15-19}"
@@ -80,6 +82,7 @@ MODEL_DIR_MOUNTS=(
 HOST_DIR_MOUNTS=(
   Extensions:extensions
   Caches/app:cache
+  Controller:controller/state
 )
 HOST_DIRS=("${HOST_DIR_MOUNTS[@]%%:*}" config)
 MODEL_DIRS=("${MODEL_DIR_MOUNTS[@]%%:*}")
@@ -128,6 +131,22 @@ fi
 # not mounted) stops the deploy here, while production still runs.
 if ! sudo test -d "${HOST_ROOT}/Outputs"; then
   echo "ERROR: ${HOST_ROOT}/Outputs -> ${OUTPUTS_TARGET} is not a reachable directory (NAS not mounted?)" >&2
+  exit 1
+fi
+
+# The pictures the controller page offers as inputs: a link like Outputs, or no entry for no gallery. They are mounted
+# read-only, so that nothing in the container can change them; the page's thumbnails of them go into a folder of their own.
+GALLERY_MOUNTS=()
+if sudo test -d "${HOST_ROOT}/Gallery"; then
+  if ! sudo test -L "${HOST_ROOT}/GalleryThumbnails" && ! sudo test -d "${HOST_ROOT}/GalleryThumbnails"; then
+    sudo install -d -o 2323 -g 2323 "${HOST_ROOT}/GalleryThumbnails"
+  fi
+  GALLERY_MOUNTS=(
+    -v "${HOST_ROOT}/Gallery:/opt/stable-diffusion-webui/gallery/pictures:ro"
+    -v "${HOST_ROOT}/GalleryThumbnails:/opt/stable-diffusion-webui/gallery/thumbnails"
+  )
+elif sudo test -L "${HOST_ROOT}/Gallery"; then
+  echo "ERROR: ${HOST_ROOT}/Gallery -> $(sudo readlink "${HOST_ROOT}/Gallery") is not a reachable directory; remove the link to deploy without a gallery" >&2
   exit 1
 fi
 
@@ -299,6 +318,7 @@ mkdir "${PATCH_REHEARSAL_ROOT}" "${EXTENSION_BACKUP_ROOT}"
 DEPLOY_PHASE=checks
 PREVIOUS_IMAGE_ID=""
 PREVIOUS_PORT="${PORT}"
+PREVIOUS_CONTROLLER_PORT=""
 NEW_OWNED_EXTENSIONS=()
 # Marks the container this run creates, so a rollback never removes one it did not create.
 DEPLOY_LABEL="gb10.deploy=$(basename "${SCRATCH_ROOT}")"
@@ -421,26 +441,32 @@ found=0; container_exists "${CONTAINER_NAME}" || found=$?
 require_answer "${found}"
 if (( found == 0 )); then
   PREVIOUS_IMAGE_ID="$(sudo "${DOCKER_BIN}" inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
-  PREVIOUS_PORT="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" | sed -n 's/^A1111_PORT=//p')"
+  previous_env="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}")"
+  PREVIOUS_PORT="$(sed -n 's/^A1111_PORT=//p' <<<"${previous_env}")"
+  PREVIOUS_CONTROLLER_PORT="$(sed -n 's/^A1111_CONTROLLER_PORT=//p' <<<"${previous_env}")"  # empty: it has no page
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
 fi
-# With host networking another server on the port would answer the readiness and smoke checks for the new container.
+# With host networking another server on a port would answer the readiness and smoke checks for the new container.
 # Only a live container on the same port has to stop before this can be told.
-require_free_port() {
-  if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
-    echo "ERROR: port ${PORT} is in use by something other than ${CONTAINER_NAME}; choose another PORT or stop it." >&2
+require_free_port() {  # $1 the name of the setting
+  if (exec 3<>"/dev/tcp/127.0.0.1/${!1}") 2>/dev/null; then
+    echo "ERROR: port ${!1} is in use by something other than ${CONTAINER_NAME}; choose another ${1} or stop it." >&2
     exit 1
   fi
 }
 if [[ -z "${PREVIOUS_IMAGE_ID}" || "${PREVIOUS_PORT}" != "${PORT}" ]]; then
-  require_free_port
+  require_free_port PORT
+fi
+if [[ "${PREVIOUS_CONTROLLER_PORT}" != "${CONTROLLER_PORT}" ]]; then
+  require_free_port CONTROLLER_PORT
 fi
 DEPLOY_PHASE=replacing
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
   sudo "${DOCKER_BIN}" stop -t "${STOP_TIMEOUT}" "${CONTAINER_NAME}" >/dev/null
   sudo "${DOCKER_BIN}" rename "${CONTAINER_NAME}" "${PREVIOUS_CONTAINER_NAME}"
 fi
-require_free_port
+require_free_port PORT
+require_free_port CONTROLLER_PORT
 
 for extension_name in "${OWNED_EXTENSIONS[@]}"; do
   sudo mkdir -p "${HOST_ROOT}/Extensions/${extension_name}"
@@ -458,10 +484,12 @@ DOCKER_ARGS=(
   --label "${DEPLOY_LABEL}"
   --cpuset-cpus "${CPUSET_CPUS}"
   --restart unless-stopped
+  --log-opt max-size=50m --log-opt max-file=3
   --gpus all
   --network host
   --ipc host
   -e A1111_PORT="${PORT}"
+  -e A1111_CONTROLLER_PORT="${CONTROLLER_PORT}"
   -e A1111_COMMIT_HASH="${A1111_COMMIT_HASH}"
   -e A1111_VERSION_TAG="${A1111_VERSION_TAG}"
   # Empty selects the image launcher's API-only default flags (gb10-a1111-launch), with --port A1111_PORT.
@@ -506,6 +534,7 @@ DOCKER_ARGS+=(
   -v "${HOST_ROOT}/config/config.json:/opt/stable-diffusion-webui/config.json"
   -v "${HOST_ROOT}/config/styles.csv:/opt/stable-diffusion-webui/styles.csv"
   -v "${HOST_ROOT}/config/generation-last:/opt/stable-diffusion-webui/generation-last"
+  "${GALLERY_MOUNTS[@]}"
 )
 
 if ! sudo "$DOCKER_BIN" run "${DOCKER_ARGS[@]}" "${TARGET_IMAGE_ID}" >/dev/null; then
@@ -520,7 +549,7 @@ fi
 echo "Started ${CONTAINER_NAME} from ${IMAGE_TAG} (${TARGET_IMAGE_ID}); waiting up to ${READY_TIMEOUT} s for the API"
 
 wait_ready "${CONTAINER_NAME}" "${PORT}"
-CONTAINER_NAME="${CONTAINER_NAME}" PORT="${PORT}" DOCKER_BIN="${DOCKER_BIN}" "${PROJECT_ROOT}/gb10/smoke-test.sh"
+CONTAINER_NAME="${CONTAINER_NAME}" PORT="${PORT}" CONTROLLER_PORT="${CONTROLLER_PORT}" DOCKER_BIN="${DOCKER_BIN}" "${PROJECT_ROOT}/gb10/smoke-test.sh"
 
 DEPLOY_PHASE=deployed
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]] && ! sudo "${DOCKER_BIN}" rm "${PREVIOUS_CONTAINER_NAME}" >/dev/null; then
@@ -543,4 +572,5 @@ echo "OpenClaw startup warm-up: ${OPENCLAW_WARMUP}"
 echo "CUDA allocator: PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF}"
 echo "Compile/kernel cache namespace: ${OPENCLAW_COMPILE_CACHE_NAMESPACE} root=${OPENCLAW_COMPILE_CACHE_ROOT}"
 echo "API: http://<GB10-LAN-IP>:${PORT}/sdapi/v1/progress (host networking)"
-echo "Browser UI has been removed; this image is API/headless only."
+echo "Controller page: http://<GB10-LAN-IP>:${CONTROLLER_PORT}"
+echo "Gallery: $(if (( ${#GALLERY_MOUNTS[@]} )); then echo "${HOST_ROOT}/Gallery, read-only"; else echo "none (no ${HOST_ROOT}/Gallery)"; fi)"

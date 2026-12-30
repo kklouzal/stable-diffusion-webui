@@ -1,6 +1,6 @@
 from pathlib import Path
 
-COMPILE = "python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules scripts repositories extensions-builtin"
+COMPILE = "python -m compileall -q -f -j 0 --invalidation-mode timestamp webui.py launch.py modules controller scripts repositories extensions-builtin"
 
 
 def test_runtime_stage_precompiles_app_bytecode_as_the_runtime_user():
