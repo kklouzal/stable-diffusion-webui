@@ -17,8 +17,7 @@ PHASES = {
     "transformer": "Loading the video model",
     "sample": "Drawing the video",
     "sample2": "Adding detail",
-    "sound": "Making the sound",
-    "save": "Turning it into a video file",
+    "save": "Making the video file",
 }
 
 
@@ -248,10 +247,10 @@ def _node(class_type: str, **inputs) -> dict:
     return {"class_type": class_type, "inputs": inputs}
 
 
-def _output(request: VideoRequest, video: list, vae: list, audio: list, prefix: str) -> dict:
-    save = _node("SpeedVideoFile", samples=video, vae=vae, fps=float(request.fps), filename_prefix=prefix)
+def _output(request: VideoRequest, video: list, sound: list, prefix: str) -> dict:
+    save = _node("SpeedVideoFile", samples=video, vae=["video_vae", 0], fps=float(request.fps), filename_prefix=prefix)
     if request.keep_sound:
-        save["inputs"]["audio"] = audio
+        save["inputs"] |= {"sound": sound, "sound_vae": ["audio_vae", 0]}
     return {"save": save}
 
 
@@ -286,8 +285,7 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
     }
     if request.keep_sound:
         graph["audio_vae"] = _node("VAELoader", vae_name=H3_AUDIO_VAE)
-        graph["sound"] = _node("VAEDecodeAudio", samples=["sample", 0], vae=["audio_vae", 0])
-    return graph | _output(request, ["sample", 0], ["video_vae", 0], ["sound", 0], prefix)
+    return graph | _output(request, ["sample", 0], ["sample", 0], prefix)
 
 
 LTX_STAGE_1 = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
@@ -355,9 +353,7 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
         }
         graph |= stage("sample2", [["start_full", 0], ["sample_parts", 1]], LTX_STAGE_2, request.seed, *text)
         video, audio = ["sample2_parts", 0], ["sample2_parts", 1]
-    if request.keep_sound:
-        graph["sound"] = _node("LTXVAudioVAEDecode", samples=audio, audio_vae=["audio_vae", 0])
-    return graph | _output(request, video, ["video_vae", 0], ["sound", 0], prefix)
+    return graph | _output(request, video, audio, prefix)
 
 
 GRAPHS = {"minimax-h3": h3_graph, "ltx-2.5": ltx_graph}

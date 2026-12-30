@@ -1,13 +1,18 @@
 """Decodes a clip and writes its file at the same time.  Encoding the video takes the processor more than a second in which the GPU has nothing left to do;
-this way most of it passes while the decoder is still at work.  Encoder, settings and file are the engine's own."""
+this way most of it passes while the decoder is still at work, and the sound is decoded in the rest.  Encoder, settings and file are the engine's own."""
 import os
 import threading
+from concurrent.futures import Future
 from fractions import Fraction
 
+import comfy.model_management
 import folder_paths
 import nodes
 from comfy.cli_args import args
+from comfy.ldm.lightricks.vae.audio_vae import AudioVAE
 from comfy_api.latest import InputImpl, Types
+from comfy_extras.nodes_audio import vae_decode_audio
+from comfy_extras.nodes_lt_audio import LTXVAudioVAEDecode
 
 from . import decoder
 
@@ -44,22 +49,47 @@ class Arriving:
             yield self.wait(i + 1)[i]
 
 
+class Sound:
+    """A clip's sound as the encoder sees it: the number of channels at once, the values (of the part it wants) when they are there."""
+
+    def __init__(self, samples, vae):
+        self.samples, self.vae, self.values = samples, vae, Future()
+        self.rate = int(getattr(vae, "audio_sample_rate_output", vae.audio_sample_rate))
+
+    def decode(self):
+        try:
+            made = LTXVAudioVAEDecode.execute(self.samples, self.vae).args[0] if isinstance(self.vae.first_stage_model, AudioVAE) else vae_decode_audio(self.vae, self.samples)
+            assert (made["sample_rate"], made["waveform"].shape[1]) == (self.rate, self.vae.output_channels), "the sound differs from what its file was begun with"
+            self.values.set_result(made["waveform"])
+        except BaseException as error:
+            self.values.set_exception(error)
+            raise
+
+    def __getitem__(self, part):
+        self.part, self.shape = part, (self.vae.output_channels,)
+        return self
+
+    def float(self):
+        return self.values.result()[self.part].float()
+
+
 class SpeedVideoFile:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"samples": ("LATENT",), "vae": ("VAE",), "fps": ("FLOAT",), "filename_prefix": ("STRING",)}, "optional": {"audio": ("AUDIO",)}, "hidden": {"prompt": "PROMPT"}}
+        return {"required": {"samples": ("LATENT",), "vae": ("VAE",), "fps": ("FLOAT",), "filename_prefix": ("STRING",)}, "optional": {"sound": ("LATENT",), "sound_vae": ("VAE",)}, "hidden": {"prompt": "PROMPT"}}
 
     RETURN_TYPES, OUTPUT_NODE, FUNCTION, CATEGORY = (), True, "write", "gb10"
 
-    def write(self, samples, vae, fps, filename_prefix, audio=None, prompt=None):
+    def write(self, samples, vae, fps, filename_prefix, sound=None, sound_vae=None, prompt=None):
         latent = samples["samples"]
         latent = latent.unbind()[0] if latent.is_nested else latent
-        clip, problems = Arriving(), []
+        clip, sound, problems = Arriving(), sound and Sound(sound, sound_vae), []
         folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, folder_paths.get_output_directory())
         file = f"{name}_{counter:05}_.mp4"
 
         def encode():
             try:
+                audio = sound and {"waveform": sound, "sample_rate": sound.rate}
                 video = InputImpl.VideoFromComponents(Types.VideoComponents(images=clip, audio=audio, frame_rate=Fraction(fps)), bit_depth=8, color_space="sRGB")
                 video.save_to(os.path.join(folder, file), format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, metadata=None if args.disable_metadata or not prompt else {"prompt": prompt})
             except Exception as error:
@@ -69,6 +99,9 @@ class SpeedVideoFile:
         thread.start()
         try:
             self.decode(latent, vae, clip.have)
+            if sound:
+                sound.decode()
+            comfy.model_management.soft_empty_cache()  # the engine does it after the node, when nothing is left to wait for
         except BaseException:
             clip.fail()
             raise
