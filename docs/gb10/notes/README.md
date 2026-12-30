@@ -8,6 +8,7 @@ These notes are dated records, named `topic-YYYY-MM-DD.md`. Each one describes t
 
 | Date | Note |
 |---|---|
+| 2026-12-29 | [layout-retry-2026-12-29.md](layout-retry-2026-12-29.md): NHWC GroupNorm kernels adopted, 6-7% faster requests, all-NCHW rejected |
 | 2026-12-24 | [finalize-pass-2026-12-24.md](finalize-pass-2026-12-24.md): sampler, checkpoint, LoRA and extension fixes, 5-7% faster generation, loading in a quarter of the time, a smaller image |
 | 2026-10-10 | [correctness-quality-speed-pass-2-2026-10-10.md](correctness-quality-speed-pass-2-2026-10-10.md): second pass: exact GroupNorm layout kernels, startup warm-up, request-lifecycle fixes, GPU A/B on the operator's current settings |
 | 2026-10-09 | [correctness-quality-speed-pass-2026-10-09.md](correctness-quality-speed-pass-2026-10-09.md): end-to-end correctness, quality and speed pass, with GPU A/B on the operator's workload |

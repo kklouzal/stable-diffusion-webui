@@ -61,6 +61,10 @@ interrupt.
 
 ## Re-evaluating the layout work
 
+Update 2026-12-29: done. The NHWC kernels are adopted and all-NCHW is rejected, see
+[layout-retry-2026-12-29.md](layout-retry-2026-12-29.md). Open detail 4 is settled: the ControlNet requests gave the same
+pixels in separate server processes.
+
 Worth 8.5-16% (NCHW) or 21-30% (NHWC GroupNorm) per request once the host is stable under sustained load. Before
 retrying:
 1. Make a hang leave evidence: pstore/ramoops or netconsole and a hardware watchdog on the host; check for a newer GB10

@@ -25,6 +25,8 @@ OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX="${OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX:-4}"
 # code defaults (1), passed explicitly so a deploy states them and a caller can turn either off with 0.
 OPENCLAW_GN_FAST_TRANSPOSE="${OPENCLAW_GN_FAST_TRANSPOSE:-1}"
 OPENCLAW_LAYOUT_FOLDS="${OPENCLAW_LAYOUT_FOLDS:-1}"
+# NHWC GroupNorm kernels (modules/openclaw_nhwc_groupnorm.py): 6-7% faster requests; "off" restores the NCHW GroupNorm path and its pixels.
+OPENCLAW_NHWC_GROUPNORM="${OPENCLAW_NHWC_GROUPNORM:-all}"
 # Startup warm-up: replay the last generation at the common sizes before production traffic (modules/openclaw_warmup.py); "off" disables.
 OPENCLAW_WARMUP="${OPENCLAW_WARMUP:-generation-last}"
 OPENCLAW_COMPILE_CACHE_ROOT="${OPENCLAW_COMPILE_CACHE_ROOT:-${HOST_ROOT}/Caches/compile}"
@@ -470,6 +472,7 @@ DOCKER_ARGS=(
   -e OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX="${OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX}"
   -e OPENCLAW_GN_FAST_TRANSPOSE="${OPENCLAW_GN_FAST_TRANSPOSE}"
   -e OPENCLAW_LAYOUT_FOLDS="${OPENCLAW_LAYOUT_FOLDS}"
+  -e OPENCLAW_NHWC_GROUPNORM="${OPENCLAW_NHWC_GROUPNORM}"
   -e OPENCLAW_WARMUP="${OPENCLAW_WARMUP}"
   -e PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF}"
   -e TORCHINDUCTOR_CACHE_DIR="/opt/stable-diffusion-webui/cache/compile/torchinductor/${OPENCLAW_COMPILE_CACHE_NAMESPACE}"
@@ -482,7 +485,7 @@ DOCKER_ARGS=(
   -e TORCH_HOME=/models/local/torch
 )
 # Switches without a deploy default reach the container only when the caller sets them.
-for name in OPENCLAW_FUSED_GEGLU OPENCLAW_NHWC_GROUPNORM OPENCLAW_GENERATION_PROFILE_CACHE_MAX OPENCLAW_TORCHAO_CACHE_MAX_BYTES OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN; do
+for name in OPENCLAW_FUSED_GEGLU OPENCLAW_GENERATION_PROFILE_CACHE_MAX OPENCLAW_TORCHAO_CACHE_MAX_BYTES OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN; do
   if [[ -v "${name}" ]]; then
     DOCKER_ARGS+=(-e "${name}=${!name}")
   fi
@@ -534,7 +537,7 @@ echo "Outputs symlink target: ${OUTPUTS_TARGET}"
 echo "OpenClaw SDPA backend: ${OPENCLAW_SDPA_BACKEND}"
 echo "OpenClaw CUDA graphs: ${OPENCLAW_CUDA_GRAPHS} cache=${OPENCLAW_CUDA_GRAPH_CACHE_MAX}"
 echo "OpenClaw VAE decode graphs: ${OPENCLAW_VAE_DECODE_GRAPHS} cache=${OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX}"
-echo "OpenClaw GroupNorm fast transpose: ${OPENCLAW_GN_FAST_TRANSPOSE}, layout folds: ${OPENCLAW_LAYOUT_FOLDS}"
+echo "OpenClaw GroupNorm fast transpose: ${OPENCLAW_GN_FAST_TRANSPOSE}, layout folds: ${OPENCLAW_LAYOUT_FOLDS}, NHWC GroupNorm: ${OPENCLAW_NHWC_GROUPNORM}"
 echo "OpenClaw startup warm-up: ${OPENCLAW_WARMUP}"
 echo "CUDA allocator: PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF}"
 echo "Compile/kernel cache namespace: ${OPENCLAW_COMPILE_CACHE_NAMESPACE} root=${OPENCLAW_COMPILE_CACHE_ROOT}"

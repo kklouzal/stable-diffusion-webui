@@ -85,9 +85,9 @@ Environment overrides:
 | `OPENCLAW_VAE_DECODE_GRAPH_CACHE_MAX` | `4` | VAE decode graph cache size |
 | `OPENCLAW_GN_FAST_TRANSPOSE` | `1` | Use the tiled, bit-exact NHWC -> NCHW copy for eligible CUDA GroupNorm inputs and retain their NCHW reduction. A value of `0` passes the input through to ATen, which can select a different layout and reduction on NGC 26.11. |
 | `OPENCLAW_LAYOUT_FOLDS` | `1` | elementwise ops write the layout their consumer reads, saving its copy (`modules/openclaw_layout_folds.py`; same default in the code, `0` disables) |
+| `OPENCLAW_NHWC_GROUPNORM` | `all` | GroupNorm kernels that read and write the channels-last layout (`modules/openclaw_nhwc_groupnorm.py`): 6-7% faster requests. `off`, which is the default in the code, restores the NCHW GroupNorm path and its pixels |
 | `OPENCLAW_WARMUP` | `generation-last` | after startup, replay the last generation in the background, once per common size, so the first production requests are warm (`off` disables; the image default is `off`). See [Startup warm-up](#startup-warm-up) |
 | `OPENCLAW_FUSED_GEGLU` | unset (on) | `0` restores the unfused GEGLU feed-forward (`modules/openclaw_fused_geglu.py`; same output) |
-| `OPENCLAW_NHWC_GROUPNORM` | unset (off) | `1` turns the parked NHWC GroupNorm kernels on. Leave it off: see [STATUS.md](../STATUS.md#parked-work) |
 | `OPENCLAW_GENERATION_PROFILE_CACHE_MAX` | unset (`16`) | sigma schedules kept per process |
 | `OPENCLAW_TORCHAO_CACHE_MAX_BYTES` | unset (256 GiB) | size limit of the on-disk cache of quantized weights; the oldest files not in use are deleted beyond it |
 | `OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN` | unset (off) | `1` logs what that limit would delete, and deletes nothing |
@@ -222,8 +222,8 @@ A non-empty `COMMANDLINE_ARGS` replaces this whole list. It must keep `--nowebui
 `webui.py` exits ("The browser UI has been removed ..."), and `--restart unless-stopped` then restarts the container in
 a loop.
 
-Keep `--opt-channelslast`. Dropping it (all-NCHW) measured 8.5-16% faster, but it hard-locked the host twice under
-sustained load on 2026-10-07 ([performance pass 2](../notes/performance-pass-2-2026-10-07.md)).
+Keep `--opt-channelslast`: all-NCHW is slower in every block since the layout kernels
+([layout retry](../notes/layout-retry-2026-12-29.md)).
 
 ## Host mounts
 

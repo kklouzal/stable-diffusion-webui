@@ -125,7 +125,7 @@ settings, so use an isolated test server.
 
 - [docs/gb10/README.md](docs/gb10/README.md): architecture, image layout and dependency policy
 - [docs/gb10/launch/README.md](docs/gb10/launch/README.md): operations (script overrides, launch flags, host mounts)
-- [docs/gb10/STATUS.md](docs/gb10/STATUS.md): what is deployed, rollback images and parked work
+- [docs/gb10/STATUS.md](docs/gb10/STATUS.md): what is deployed, rollback images and open items
 - [docs/gb10/EXTENSIONS.md](docs/gb10/EXTENSIONS.md): owned and third-party extensions
 - [docs/gb10/notes/](docs/gb10/notes/README.md): dated records of audits, performance passes and cleanups
 

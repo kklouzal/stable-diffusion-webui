@@ -53,9 +53,10 @@ host.
     Hugging Face caches under `/models/hf`
   - `PYTORCH_ALLOC_CONF=expandable_segments:True`
   - `OPENCLAW_GN_FAST_TRANSPOSE=1`, `OPENCLAW_LAYOUT_FOLDS=1` (exact GroupNorm layout kernels)
+  - `OPENCLAW_NHWC_GROUPNORM=all` (channels-last GroupNorm kernels, [layout retry](notes/layout-retry-2026-12-29.md))
   - `OPENCLAW_WARMUP=generation-last` (replays the last generation once per common size after a start)
 - **Text encoders** run in fp32 (autocast off, IEEE matmul); the UNet and VAE stay bf16.
-- **NHWC GroupNorm kernels** are off (`/sdapi/v1/openclaw/nhwc-groupnorm`). TeaCache is off by default.
+- **NHWC GroupNorm kernels** can be switched at runtime (`/sdapi/v1/openclaw/nhwc-groupnorm`). TeaCache is off by default.
 - **Build CPU placement.** Builds run in `gb10build.slice` (performance cores 5-9,15-19). No CPU is boot-isolated any
   more; if one of those were, `gb10/build.sh` would use the default efficiency-core placement.
 
@@ -149,23 +150,12 @@ The SDXL ControlNet decoder writes the skip residual directly into its concatena
 the validated BF16 layouts. Six warm pairs at each resolution gave **12.462 → 12.413 s** at 1280² and
 **7.668 → 7.651 s** at 1024². All paired pixels matched. The requests kept the same 23-LoRA depth-ControlNet recipe.
 
-## Parked work
-
-- **NHWC GroupNorm Triton kernels** were 21-30% faster per request. The code and the runtime switch are kept, with the
-  switch off.
-- **All-NCHW layout** (no `--opt-channelslast`) was 8.5-16% faster.
-- Both hard-locked the host under sustained load on 2026-10-07. Keep `--opt-channelslast` on and the NHWC switch off
-  until the host is stable under sustained GPU load. The retry protocol is under "Re-evaluating the layout work" in
-  [performance pass 2](notes/performance-pass-2-2026-10-07.md).
-
 ## Open items
 
 1. The owner items the cleanup pass deferred are listed in [notes/cleanup-pass-2026-10-09.md](notes/cleanup-pass-2026-10-09.md).
 2. Owner decisions on host leftovers: the directories listed above that run.sh does not mount, and the quarantine copy
    `Extensions.quarantine/20260503-194044/sd-webui-prompt-all-in-one`.
 3. Adopt or replace the third-party extensions, starting with MultiDiffusion and detail-daemon (EXTENSIONS.md).
-4. The VAE-only layout re-evaluation (NHWC GroupNorm or an NCHW VAE), deferred by the owner on 2026-10-09; see
-   [notes/correctness-quality-speed-pass-2026-10-09.md](notes/correctness-quality-speed-pass-2026-10-09.md).
 
 The API has no authentication by design: it is a local container on a trusted LAN.
 

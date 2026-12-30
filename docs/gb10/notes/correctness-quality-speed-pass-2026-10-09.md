@@ -305,6 +305,8 @@ All of these were checked on the GPU. Sample sheets were shown to the operator.
 
 ## VAE-only layout
 
+Update 2026-12-29: settled by [layout-retry-2026-12-29.md](layout-retry-2026-12-29.md), which covers the VAE.
+
 The owner decided the parked NHWC GroupNorm / all-NCHW work stays parked, and deferred the VAE-only layout
 re-evaluation (about 1.1 s of strided copies per n-w1 request at the VAE's full-resolution sizes, per the profile above)
 to a later date. Nothing in this pass changes the layout.

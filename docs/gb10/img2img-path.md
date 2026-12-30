@@ -9,7 +9,8 @@ Current records:
 - [`notes/correctness-audit-2026-10-07.md`](notes/correctness-audit-2026-10-07.md): the image-affecting fixes and their
   live verification.
 - [`notes/performance-pass-2-2026-10-07.md`](notes/performance-pass-2-2026-10-07.md): the exact (bitwise) performance
-  changes and the parked layout work.
+  changes. The layout work it parked was adopted in
+  [`notes/layout-retry-2026-12-29.md`](notes/layout-retry-2026-12-29.md).
 
 Historical record, from 2026-05-06:
 - [`notes/mxfp8-img2img-final-baseline-2026-05-06.md`](notes/mxfp8-img2img-final-baseline-2026-05-06.md) is the MXFP8
