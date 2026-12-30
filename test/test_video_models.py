@@ -1,0 +1,111 @@
+"""video/models.py: what the video service accepts, and the engine graphs it makes of it."""
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+SOURCE = Path(__file__).resolve().parents[1] / "video" / "models.py"
+
+
+@pytest.fixture(scope="module")
+def models():
+    spec = importlib.util.spec_from_file_location("video_models", SOURCE)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules[spec.name] = module  # dataclasses look their module up while it loads
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        del sys.modules[spec.name]
+
+
+def request(models, model, **changes):
+    body = {"model": model, "prompt": "waves", "width": 1024, "height": 1024, **changes}
+    return models.VideoRequest.parse(body, random_seed=7)
+
+
+@pytest.mark.parametrize("model,seconds,fps,frames", [
+    ("minimax-h3", 4, 24, 107), ("minimax-h3", 5, 24, 124), ("minimax-h3", 15, 24, 362),
+    ("ltx-2.5", 5, 24, 121), ("ltx-2.5", 2, 25, 57), ("ltx-2.5", 20, 48, 961),
+])
+def test_clip_lengths_are_the_models_next_valid_frame_count(models, model, seconds, fps, frames):
+    parsed = request(models, model, seconds=seconds, fps=fps)
+    assert parsed.frames == frames
+    assert parsed.frames >= seconds * fps
+
+
+def test_defaults_and_random_seed(models):
+    parsed = request(models, "minimax-h3")
+    assert (parsed.mode.id, parsed.steps, parsed.seconds, parsed.fps, parsed.seed, parsed.keep_sound) == ("fast", 8, 5, 24, 7, True)
+    assert request(models, "minimax-h3", seed=3).seed == 3
+    assert request(models, "minimax-h3", seed=0).seed == 0
+
+
+def test_settings_repeat_the_request(models):
+    parsed = request(models, "ltx-2.5", seconds=3, fps=30, guidance=2.5, image_strength=0.5, negative_prompt="blur", sound="wind", keep_sound=False, seed=9)
+    settings = parsed.settings()
+    settings.pop("frames")
+    assert models.VideoRequest.parse(settings, random_seed=1) == parsed
+
+
+@pytest.mark.parametrize("model,changes,text", [
+    ("wan", {}, "Choose a video model"),
+    ("minimax-h3", {"mode": "standard"}, "no mode"),
+    ("minimax-h3", {"prompt": "  "}, "Write a prompt"),
+    ("minimax-h3", {"prompt": ["a"]}, "must be text"),
+    ("minimax-h3", {"width": 1000}, "steps of 32"),
+    ("minimax-h3", {"width": None}, "steps of 32"),
+    ("minimax-h3", {"width": 1344, "height": 1344}, "too large"),
+    ("minimax-h3", {"fps": 30}, "24 frames"),
+    ("minimax-h3", {"seconds": 16}, "between 4 and 15"),
+    ("minimax-h3", {"steps": 4}, "between 6 and 12"),
+    ("minimax-h3", {"steps": 8.5}, "must be a number"),
+    ("minimax-h3", {"seed": True}, "must be a number"),
+    ("minimax-h3", {"seconds": float("nan")}, "must be a number"),
+    ("ltx-2.5", {"width": 1056}, "steps of 64"),
+    ("ltx-2.5", {"guidance": 9}, "between 1 and 4"),
+])
+def test_requests_a_model_cannot_do_are_refused(models, model, changes, text):
+    with pytest.raises(models.InvalidRequest, match=text):
+        request(models, model, **changes)
+
+
+@pytest.mark.parametrize("model,changes,end_image", [
+    ("minimax-h3", {}, None), ("minimax-h3", {"mode": "best"}, "end.png"), ("minimax-h3", {"mode": "fastest", "keep_sound": False}, None),
+    ("ltx-2.5", {}, None), ("ltx-2.5", {}, "end.png"), ("ltx-2.5", {"guidance": 2, "keep_sound": False}, None),
+])
+def test_graphs_are_complete(models, model, changes, end_image):
+    parsed = request(models, model, **changes)
+    graph = models.build_graph(parsed, "start.png", end_image, "clip")
+    links = [value for node in graph.values() for value in node["inputs"].values()
+             if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int)]
+    assert links and all(link[0] in graph for link in links)
+    used = {link[0] for link in links}
+    ends = [name for name in graph if name not in used]
+    assert len(ends) == 1, ends  # everything feeds the one saved file
+    files = {value for node in graph.values() for value in node["inputs"].values() if isinstance(value, str)}
+    assert "start.png" in files
+    assert ("end.png" in files) == (end_image is not None)
+    known = {Path(name).name for name in parsed.model.files}
+    assert {name for name in files if name.endswith(".safetensors")} <= known
+
+
+def test_each_fast_mode_uses_its_own_adapter(models):
+    def adapters(mode):
+        graph = models.build_graph(request(models, "minimax-h3", mode=mode), "start.png", None, "clip")
+        return {value for node in graph.values() for value in node["inputs"].values() if isinstance(value, str) and "turbo" in value}
+    assert [adapters(mode) for mode in ("fast", "fastest", "best")] == [{models.H3_TURBO_8}, {models.H3_TURBO_4}, set()]
+
+
+def test_availability_names_the_missing_files(models, tmp_path):
+    model = models.MODELS["ltx-2.5"]
+    for name in model.files[1:]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    described = model.describe(tmp_path)
+    assert (described["available"], described["missing"]) == (False, [model.files[0]])
+    (tmp_path / model.files[0]).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / model.files[0]).touch()
+    assert model.describe(tmp_path)["available"] is True

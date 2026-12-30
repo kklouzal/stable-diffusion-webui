@@ -1,0 +1,28 @@
+# What ComfyUI v0.50.0 needs on top of the NGC PyTorch image, without its web page, node documentation and templates.
+# Torch, torchvision and every other package NGC ships stay NGC's own: video/Dockerfile fails if one of them changes.
+torchsde==0.2.6
+einops
+transformers>=5.8,<6
+tokenizers>=0.22.2
+sentencepiece
+safetensors>=0.8
+aiohttp>=3.11.8
+yarl>=1.18.0
+pyyaml
+Pillow>=10.1.0
+scipy
+tqdm
+psutil
+alembic
+SQLAlchemy>=2.0.0
+filelock
+av==19.1.0
+comfy-aimdo==0.6.2
+comfy-kitchen==0.2.45
+requests
+simpleeval>=1.0.0
+blake3==1.0.12
+kornia>=0.7.1
+spandrel
+pydantic~=2.0
+pydantic-settings~=2.0
