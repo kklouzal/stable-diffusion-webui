@@ -27,6 +27,7 @@ from modules import png_writer
 from modules import sd_samplers, deepbooru, sd_hijack, sd_hijack_optimizations, images, scripts, headless_setup, postprocessing, errors, restart, shared_items, script_callbacks, infotext_utils, sd_models, sd_schedulers, openclaw_cache_epochs, generation_last, openclaw_env, torchao_weight_quant, options
 from modules import openclaw_cuda_graphs, openclaw_vae_decode_graphs, openclaw_nhwc_groupnorm, openclaw_generation_diagnostics
 from modules.api import models
+from modules.call_queue import gpu_turn
 from modules.shared import opts
 from modules.processing import StableDiffusionProcessingTxt2Img, StableDiffusionProcessingImg2Img, process_images
 from modules.textual_inversion.textual_inversion import create_embedding, train_embedding
@@ -36,7 +37,7 @@ from modules.sd_models_config import find_checkpoint_config_near_filename
 from modules.realesrgan_model import get_realesrgan_models
 from modules import devices
 from typing import Any
-from contextlib import closing
+from contextlib import closing, contextmanager
 from modules import progress as progress_module
 from modules.progress import create_task_id, start_task, finish_task
 
@@ -951,6 +952,18 @@ class Api:
         with self.queue_lock:
             return func(*args, **kwargs)
 
+    @contextmanager
+    def _gpu_turn(self):
+        """The turn on the GPU for a picture or a training run, which hold queue_lock already: a video may have it.
+        Meanwhile /sdapi/v1/progress says so, and an interrupt ends the task as soon as its turn comes."""
+        def on_wait():
+            shared.state.textinfo = "Waiting for a video to finish"
+
+        with gpu_turn(on_wait):
+            shared.state.textinfo = None
+            shared.state.time_start = time.time()
+            yield
+
     # Creating/training embeddings and hypernetworks uses the live model, shared.state and (training) swaps the
     # attention optimizations process-wide, so these tasks take queue_lock like a generation.
     def _run_create_task(self, job, create_fn, args, success_prefix, error_prefix, after_create=None):
@@ -978,7 +991,8 @@ class Api:
                 if not apply_optimizations:
                     sd_hijack.undo_optimizations()
                 try:
-                    _, filename = train_fn(**args)
+                    with self._gpu_turn():
+                        _, filename = train_fn(**args)
                 except Exception as e:
                     error = e
                 finally:
@@ -1212,11 +1226,12 @@ class Api:
                     try:
                         shared.state.begin(job=f"scripts_{tabname}")
                         start_task(task_id)
-                        if selectable_scripts is not None:
-                            p.script_args = script_args
-                            return script_runner.run(p, *p.script_args)  # Need to pass args as list here
-                        p.script_args = tuple(script_args)  # Need to pass args as tuple here
-                        return process_images(p)
+                        with self._gpu_turn():
+                            if selectable_scripts is not None:
+                                p.script_args = script_args
+                                return script_runner.run(p, *p.script_args)  # Need to pass args as list here
+                            p.script_args = tuple(script_args)  # Need to pass args as tuple here
+                            return process_images(p)
                     finally:
                         finish_task(task_id)
                         shared.state.end()
@@ -1302,7 +1317,8 @@ class Api:
         return models.ImageToImageResponse(images=b64images, parameters=_response_parameters(img2imgreq, include_images=bool(img2imgreq.include_init_images)), info=processed_js_with_image_paths(processed, {"openclaw_api_timings": openclaw_api_timings}))
 
     def _run_extras(self, *, extras_mode, image, image_folder, reqDict):
-        return self._call_with_queue_lock(postprocessing.run_extras, extras_mode=extras_mode, image=image, image_folder=image_folder, **reqDict)
+        with self.queue_lock, self._gpu_turn():
+            return postprocessing.run_extras(extras_mode=extras_mode, image=image, image_folder=image_folder, **reqDict)
 
     def extras_single_image_api(self, req: models.ExtrasSingleImageRequest):
         reqDict = setUpscalers(req)

@@ -1,10 +1,10 @@
-"""video/models.py: what the video service accepts, and the engine graphs it makes of it."""
+"""modules/video/models.py: what the video API accepts, and the engine graphs it makes of it."""
 import importlib.util
 from pathlib import Path
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[1] / "video" / "models.py"
+SOURCE = Path(__file__).resolve().parents[1] / "modules" / "video" / "models.py"
 
 
 @pytest.fixture(scope="module")

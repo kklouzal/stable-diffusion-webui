@@ -126,7 +126,7 @@ MODELS = {model.id: model for model in (
                    "viewer or lens if the picture should stay still.",
         files=(f"diffusion_models/{LTX_MODEL}", f"text_encoders/{LTX_TEXT}", f"vae/{LTX_VIDEO_VAE}", f"vae/{LTX_AUDIO_VAE}",
                f"latent_upscale_models/{LTX_UPSCALER}"),
-        modes=(Mode("standard", "Standard", 11, 11, 11, "8 steps at half size, then 3 at full size"),),
+        modes=(Mode("standard", "Standard", 11, 11, 11, "8 steps at half size, then 3 at full size; with an end picture 8 at full size"),),
         sizes=(("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05), ("Large", 1.64)),
         default_size=2,
         size_step=64,

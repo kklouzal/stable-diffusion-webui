@@ -117,6 +117,8 @@ class SpeedVideoFile:
                     sound.decode()
         except BaseException:
             clip.fail()
+            if sound:
+                sound.values.cancel()  # does nothing where the sound was decoded, or failed itself
             raise
         finally:
             thread.join()

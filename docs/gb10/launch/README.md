@@ -74,10 +74,6 @@ Environment overrides:
 | `HF_MODEL_ROOT` | `/models/hf` | Hugging Face hub, module, and Xet caches |
 | `TORCH_MODEL_ROOT` | `/models/local/torch` | torch.hub and torchvision model cache |
 | `PORT` | `7860` | passed as `A1111_PORT` to the launcher |
-| `VIDEO_PORT`, `VIDEO_ENGINE_PORT` | `7861`, `8188` | the [image-to-video service](../VIDEO.md) and its engine, both on 127.0.0.1 only |
-| `VIDEO_MODEL_ROOT` | `${MODEL_HOST_ROOT}/Video` | the video models, mounted read-only |
-| `VIDEO_IDLE_SECONDS` | `600` | the video engine stops after this long without a video |
-| `VIDEO_KEEP_FREE_GB` | `20` | memory the video engine leaves to other programs |
 | `OUTPUTS_TARGET` | `/mnt/nas-warehouse/StableDiffusion/Outputs` | target of the `${HOST_ROOT}/Outputs` symlink. run.sh creates the link and fails if it points elsewhere |
 | `DOCKER_BIN` | `/usr/bin/docker` | docker binary |
 | `CPUSET_CPUS` | `5-9,15-19` | `--cpuset-cpus` |
@@ -162,15 +158,15 @@ removes the failed container and exits non-zero.
 
 run.sh never deletes an owned extension that was removed from the checkout. Remove its host copy by hand.
 
-`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `VIDEO_PORT`, `VIDEO_ENGINE_PORT`, `DOCKER_BIN`, `BASE_URL`,
-`EXPECTED_SCRIPTS`, `WARMUP_TIMEOUT`) first waits until `/sdapi/v1/openclaw/warmup` is no longer `pending` or `running` and prints its
+`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `DOCKER_BIN`, `BASE_URL`, `EXPECTED_SCRIPTS`,
+`WARMUP_TIMEOUT`) first waits until `/sdapi/v1/openclaw/warmup` is no longer `pending` or `running` and prints its
 outcome, then checks the running container in three parts:
 - GET requests to `/sdapi/v1/progress`, `/sd-models`, `/scripts`, `/openclaw/precision-map` and
   `/openclaw/vae-decode-graphs`. Every name in `EXPECTED_SCRIPTS` (comma-separated, as `/sdapi/v1/scripts` lists it,
   in txt2img or img2img) must be loaded. The default lists ControlNet, Incantations, Dynamic Thresholding, TeaCache, the
   two openclaw scripts, Tiled Diffusion, Tiled VAE, Ultimate SD upscale and Detail Daemon.
-- the video service: it must list its models, start its engine and set up the usual model, which needs no GPU memory. With
-  less than 34 GB of free memory the engine is not checked, only warned about
+- the video engine: asked for its models, the webui must start it and have it set up the usual one, which takes no GPU memory;
+  then the engine is stopped again. With too little free memory for a video this is only a warning
 - a `docker exec` check that fails when torch in the container cannot use CUDA, checks the imports, and runs one small
   TorchAO MXFP8 and one NVFP4 `Linear` on the GPU. It runs as UID/GID 2323, so the kernels it compiles into the
   mounted compile cache stay writable by the app
@@ -241,6 +237,7 @@ These direct bind mounts use the host paths below. Relative container paths are 
 | `${MODEL_HOST_ROOT}/BLIP`, `CLIP`, `Codeformer`, `GFPGAN`, `karlo`, `torch_deepdanbooru`, `VAE`, `VAE-approx` | same name under `models/`. `karlo` may stay empty: the image ships the statistics unCLIP-L needs in `configs/karlo` |
 | `${MODEL_HOST_ROOT}/Hypernetworks` | `models/hypernetworks` |
 | `${MODEL_HOST_ROOT}/Lora` | `models/Lora` |
+| `${MODEL_HOST_ROOT}/Video` | `models/Video` ([image to video](../VIDEO.md)) |
 | `${MODEL_HOST_ROOT}/RealESGRAN` | `models/ESRGAN` |
 | `${MODEL_HOST_ROOT}/Embeddings` | `embeddings` |
 | `${MODEL_HOST_ROOT}/Models` | `models/Stable-diffusion` |

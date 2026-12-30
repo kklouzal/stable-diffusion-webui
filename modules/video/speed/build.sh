@@ -7,7 +7,7 @@ flags=(-std=c++20 -O3 -arch=sm_121 -Xcompiler -fPIC -DNDEBUG --expt-relaxed-cons
   -I/opt/pytorch/pytorch/third_party/flash-attention/csrc/flash_attn/src -I/opt/pytorch/ao/third_party/cutlass/include -I"$torch/include")
 pids=()
 for f in "$here"/kernels/*.cu; do
-  math=--use_fast_math; [ "$(basename "$f")" = snake.cu ] && math=--ftz=true  # the only kernel with fp32 results: exact sine, exponential and division
+  math=--use_fast_math; [ "$(basename "$f")" = snake.cu ] && math=--ftz=true  # exact sine, exponential and division
   nvcc "${flags[@]}" $math -c -o "$work/$(basename "$f" .cu).o" "$f" & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done

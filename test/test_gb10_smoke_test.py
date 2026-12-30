@@ -19,13 +19,12 @@ RESPONSES = {
     "/sdapi/v1/openclaw/precision-map": {"ok": True, "checkpoint": {"title": "m"}, "summary": {"precision": "bf16"}},
     "/sdapi/v1/openclaw/vae-decode-graphs": {"enabled": True, "cache_size": 0},
 }
+VIDEO_READY = {"jobs": [], "engine_prepared": True, "engine_error": None, "loaded_model": None}
 VIDEO = {
-    "/video/v1/models": {"models": [{"id": "ltx-2.5", "available": True}, {"id": "minimax-h3", "available": False}]},
-    "/video/v1/jobs": {"available_memory_gb": 90.0},
-    "/video/v1/unload": {},
+    "/sdapi/v1/video/models": {"models": [{"id": "ltx-2.5", "available": True}, {"id": "minimax-h3", "available": False}]},
+    "/sdapi/v1/video/jobs": VIDEO_READY,
+    "/sdapi/v1/video/unload": {},
 }
-# How the engine's set-up of a model ends, as its history lists it.
-VIDEO_SETUP = {"status_str": "success", "completed": True, "messages": []}
 # The warm-up states /sdapi/v1/openclaw/warmup answers in turn; the last one repeats.
 WARMUP_STATES = []
 REQUESTED = []
@@ -38,8 +37,6 @@ class _Api(BaseHTTPRequestHandler):
         if path == "/sdapi/v1/openclaw/warmup":
             state = WARMUP_STATES.pop(0) if len(WARMUP_STATES) > 1 else WARMUP_STATES[0]
             body = json.dumps({"mode": "generation-last", "state": state, "seconds": 1.5, "error": "boom" if state == "failed" else None}).encode()
-        elif path == "/api/history":
-            body = json.dumps({"p1": {"status": VIDEO_SETUP}}).encode()
         else:
             body = json.dumps({**RESPONSES, **VIDEO}[path]).encode()
         self.send_response(200)
@@ -70,7 +67,7 @@ def _smoke(tmp_path, warmup_states, warmup_timeout="60"):
     # Records its arguments and the script it is handed on stdin.
     _script(bin_dir / "docker", f'#!{sys.executable}\nimport json, sys\njson.dump([sys.argv[1:], sys.stdin.read()], open({str(tmp_path / "exec.json")!r}, "w"))\n')
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "DOCKER_BIN": str(bin_dir / "docker"),
-           "BASE_URL": f"http://127.0.0.1:{server.server_address[1]}", "VIDEO_PORT": str(server.server_address[1]), "VIDEO_ENGINE_PORT": str(server.server_address[1]), "EXPECTED_SCRIPTS": ",".join(EXPECTED), "CONTAINER_NAME": "c",
+           "BASE_URL": f"http://127.0.0.1:{server.server_address[1]}", "EXPECTED_SCRIPTS": ",".join(EXPECTED), "CONTAINER_NAME": "c",
            "WARMUP_TIMEOUT": warmup_timeout}
     try:
         return subprocess.run(["bash", str(ROOT / "gb10" / "smoke-test.sh")], env=env, capture_output=True, text=True, timeout=60)
@@ -89,27 +86,26 @@ def test_the_container_check_runs_as_the_app_user(tmp_path):
     assert "container dependencies: ok" in script
 
 
-def test_the_video_engine_sets_a_model_up_and_is_stopped_again(tmp_path):
+def test_the_video_engine_is_set_up_and_stopped_again(tmp_path):
     result = _smoke(tmp_path, ["off"])
 
     assert result.returncode == 0, result.stderr
-    assert "/video/v1/models: ok (downloaded: ltx-2.5)" in result.stdout and "video engine: ok" in result.stdout
-    assert REQUESTED[-1] == "/video/v1/unload"
+    assert "/sdapi/v1/video/models: ok (downloaded: ltx-2.5)" in result.stdout and "video engine: ok" in result.stdout
+    assert REQUESTED[-1] == "/sdapi/v1/video/unload"
 
 
-def test_a_video_engine_that_cannot_set_a_model_up_fails(tmp_path, monkeypatch):
-    monkeypatch.setitem(VIDEO_SETUP, "status_str", "error")
+def test_a_video_engine_that_does_not_start_fails(tmp_path, monkeypatch):
+    monkeypatch.setitem(VIDEO, "/sdapi/v1/video/jobs", {**VIDEO_READY, "engine_prepared": False, "engine_error": "The video engine did not start"})
     result = _smoke(tmp_path, ["off"])
 
-    assert result.returncode != 0 and "video engine: setting up the model failed" in result.stderr
+    assert result.returncode != 0 and "video engine: The video engine did not start" in result.stderr
 
 
 def test_the_video_engine_is_not_checked_when_memory_is_short(tmp_path, monkeypatch):
-    monkeypatch.setitem(VIDEO, "/video/v1/jobs", {"available_memory_gb": 20.0})
+    monkeypatch.setitem(VIDEO, "/sdapi/v1/video/jobs", {**VIDEO_READY, "engine_prepared": False, "engine_error": "Not enough free memory: 10 GB"})
     result = _smoke(tmp_path, ["off"])
 
     assert result.returncode == 0 and "WARNING: video engine not checked" in result.stderr
-    assert "/api/history" not in REQUESTED
 
 
 def test_the_api_checks_wait_for_the_warmup(tmp_path):

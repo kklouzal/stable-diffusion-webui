@@ -114,38 +114,38 @@ RUN mkdir -p repositories \
     && python /opt/build/apply-local-patches.py \
     && rm -r */.git stable-diffusion-stability-ai/assets generative-models/assets BLIP/BLIP.gif BLIP/demo.ipynb
 
-# The video service (video/, docs/gb10/VIDEO.md): ComfyUI's model code as a headless engine, the packages that only it
-# needs, and its GPU kernels.
+# The engine of image-to-video (modules/video, docs/gb10/VIDEO.md): ComfyUI's model code without its web page, the packages
+# that only it needs in a folder that only it sees, and modules/video/speed as its one custom node.
 FROM torch-base AS video-engine
 
 ARG COMFYUI_REPO
 ARG COMFYUI_COMMIT
 
-RUN git init -q engine \
-    && cd engine \
+COPY docker/requirements-video-engine.txt /opt/build/requirements-video-engine.txt
+RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
+    git init -q ComfyUI \
+    && cd ComfyUI \
     && git fetch -q --depth 1 "${COMFYUI_REPO}" "${COMFYUI_COMMIT}" \
     && git -c advice.detachedHead=false checkout -q FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "${COMFYUI_COMMIT}" \
-    && rm -rf .git tests tests-unit script_examples blueprints docs custom_nodes/* models input output
-
-FROM torch-base AS video-packages
-
-COPY video/requirements.txt /opt/build/video-requirements.txt
-RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
-    python -m pip install --no-deps --only-binary :all: --target /opt/build/packages -r /opt/build/video-requirements.txt
+    && rm -rf .git tests tests-unit script_examples blueprints docs custom_nodes/* models input output \
+    && ln -s ../../../modules/video/speed custom_nodes/gb10_speed \
+    && mkdir no-web-page \
+    && echo 'No web page here.' > no-web-page/index.html \
+    && python -m pip install --no-deps --only-binary :all: --target packages -r /opt/build/requirements-video-engine.txt
 
 FROM torch-base AS video-kernels
 
-COPY video/speed/build.sh video/speed/
-COPY video/speed/kernels video/speed/kernels
-RUN PATH="${CUDA_HOME}/bin:${PATH}" video/speed/build.sh /opt/build/kernels.so
+COPY modules/video/speed/build.sh speed/
+COPY modules/video/speed/kernels speed/kernels
+RUN PATH="${CUDA_HOME}/bin:${PATH}" speed/build.sh /opt/build/kernels.so
 
 FROM torch-base AS source
 
 # The build context is an allowlist (.dockerignore), so the app tree holds tracked runtime sources only.
-# docker/, patches/ and video/ are what explicit COPY steps take; drop them from the app tree.
+# docker/ and patches/ are build inputs that explicit COPY steps take; drop them from the app tree.
 COPY . /opt/build/stable-diffusion-webui
-RUN rm -r stable-diffusion-webui/docker stable-diffusion-webui/patches stable-diffusion-webui/video
+RUN rm -r stable-diffusion-webui/docker stable-diffusion-webui/patches
 
 FROM torch-base AS wheelbuilder
 
@@ -275,28 +275,17 @@ RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked
     && /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
 RUN /usr/local/bin/gb10-a1111-check-protected-stack --compare /opt/protected-packages-before.json --released-floors /opt/build/base-python-released-floors.txt --out /opt/stable-diffusion-webui/PROTECTED_PACKAGES.json
 
-# The video service runs beside A1111 as processes of its own. Only they see /opt/video/packages (docker/launch-video.sh),
-# so its newer transformers and huggingface-hub never reach the app; the check fails the build when a package there
-# needs something that this image does not have.
-COPY --from=video-packages /opt/build/packages /opt/video/packages
-COPY --from=video-engine /opt/build/engine /opt/video/engine
-COPY --from=video-kernels /opt/build/kernels.so /opt/video/engine/custom_nodes/gb10_speed/
-COPY video/speed/*.py /opt/video/engine/custom_nodes/gb10_speed/
-COPY video/models.py video/service.py video/check-packages.py /opt/video/
-COPY docker/launch-video.sh /usr/local/bin/gb10-a1111-launch-video
-RUN chmod +x /usr/local/bin/gb10-a1111-launch-video \
-    && PYTHONPATH=/opt/video/packages python /opt/video/check-packages.py /opt/video/packages \
-    && install -d -o a1111 -g a1111 /opt/video/run \
-    && install -d /opt/video/no-web-page \
-    && echo 'No web page here.' > /opt/video/no-web-page/index.html \
-    && python -m compileall -q -j 0 --invalidation-mode timestamp /opt/video
-
 COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-sd-webui-controlnet-image.txt
 COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest
 COPY docker/entrypoint.sh /usr/local/bin/gb10-a1111-entrypoint
 COPY docker/launch-a1111.sh /usr/local/bin/gb10-a1111-launch
 COPY --from=repositories --chown=a1111:a1111 /opt/build/repositories /opt/stable-diffusion-webui/repositories
+# The check fails the build when a package of the video engine needs something that this image does not have.
+COPY --from=video-engine --chown=a1111:a1111 /opt/build/ComfyUI /opt/stable-diffusion-webui/repositories/ComfyUI
+COPY docker/check-video-packages.py /opt/build/check-video-packages.py
+RUN PYTHONPATH=/opt/stable-diffusion-webui/repositories/ComfyUI/packages python /opt/build/check-video-packages.py /opt/stable-diffusion-webui/repositories/ComfyUI/packages
 COPY --from=source --chown=a1111:a1111 /opt/build/stable-diffusion-webui /opt/stable-diffusion-webui
+COPY --from=video-kernels --chown=a1111:a1111 /opt/build/kernels.so /opt/stable-diffusion-webui/modules/video/speed/kernels.so
 
 # The runtime user owns the app tree: the copies above arrive owned, and a chown -R would store every file again.
 # Precompile the app's bytecode as that user (forced, so no stale bytecode can survive) so the container never

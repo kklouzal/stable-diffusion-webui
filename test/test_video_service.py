@@ -1,31 +1,30 @@
-"""video/service.py against a stand-in engine that sends ComfyUI's events in ComfyUI's order.
-
-The webui's own environment has no reason to carry the service's packages; run this in the video image:
-docker run --rm --entrypoint python -v "$PWD:/src:ro" -w /src <video image> -m unittest -v test/test_video_service.py
-"""
-import asyncio
+"""modules/video/service.py and engine.py against a stand-in engine that sends ComfyUI's events in ComfyUI's order."""
 import base64
-import importlib.util
 import io
 import json
 import os
-import sys
-import tempfile
+import threading
 import time
-import unittest
 from pathlib import Path
 
-if importlib.util.find_spec("aiohttp") is None:
-    raise unittest.SkipTest("aiohttp is not installed here")
+import pytest
 
-from aiohttp.test_utils import TestClient, TestServer
+pytest.importorskip("aiohttp")  # for the stand-in
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from modules import call_queue
+from modules.video import engine as engine_module
+from modules.video import models
+from modules.video.service import VideoService
+
 STAND_IN = r'''
-import asyncio, json, os, sys
+import asyncio, json, os, sys, uuid
 from aiohttp import web
 option = lambda name: sys.argv[sys.argv.index(name) + 1]
-sockets, running, interrupted = {}, [], set()
+sockets, running, interrupted, prepared = {}, [], set(), {}
 
 async def send(client, kind, **data):
     if not sockets[client].closed:
@@ -55,10 +54,11 @@ async def execute(job, client, graph):
 
 async def prompt(request):
     body = await request.json()
-    job = f"p{id(body)}"
+    job = str(uuid.uuid4())
     if "ready" in body["prompt"]:
         with open(os.path.join(option("--temp-directory"), "prepared.json"), "w") as f:
             json.dump(body["prompt"], f)
+        prepared[job] = {"status": {"status_str": "success"}}
         return web.json_response({"prompt_id": job})
     asyncio.create_task(execute(job, body["client_id"], body["prompt"]))
     return web.json_response({"prompt_id": job})
@@ -70,6 +70,10 @@ async def interrupt(request):
 async def queue(request):
     return web.json_response({"queue_running": running, "queue_pending": []})
 
+async def history(request):
+    job = request.match_info["job"]
+    return web.json_response({job: prepared[job]} if job in prepared else {})
+
 async def socket(request):
     ws = sockets[request.query["clientId"]] = web.WebSocketResponse()
     await ws.prepare(request)
@@ -78,7 +82,7 @@ async def socket(request):
     return ws
 
 app = web.Application()
-app.add_routes([web.post("/api/prompt", prompt), web.post("/api/interrupt", interrupt), web.get("/api/queue", queue), web.get("/api/ws", socket)])
+app.add_routes([web.post("/api/prompt", prompt), web.post("/api/interrupt", interrupt), web.get("/api/queue", queue), web.get("/api/history/{job}", history), web.get("/api/ws", socket)])
 web.run_app(app, host="127.0.0.1", port=int(option("--port")), print=None)
 '''
 
@@ -89,160 +93,246 @@ def picture() -> str:
     return base64.b64encode(stream.getvalue()).decode()
 
 
-class ServiceTest(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
-        for name in ("models", "outputs", "run", "engine"):
-            (self.root / name).mkdir()
-        (self.root / "engine" / "main.py").write_text(STAND_IN)
-        os.environ.update(VIDEO_MODEL_ROOT=str(self.root / "models"), VIDEO_OUTPUT_ROOT=str(self.root / "outputs"), VIDEO_RUN_ROOT=str(self.root / "run"),
-                          VIDEO_ENGINE_ROOT=str(self.root / "engine"), VIDEO_ENGINE_PORT="18188", VIDEO_IDLE_SECONDS="0.6")
-        source = Path(__file__).resolve().parents[1] / "video"
-        sys.path.insert(0, str(source))
-        self.addCleanup(sys.path.remove, str(source))
-        for name in ("service", "models"):
-            sys.modules.pop(name, None)
-        import service
-        self.free_gb = 100.0
-        service.available_memory_gb = lambda: self.free_gb
-        for model in service.MODELS.values():
+def eventually(question, what: str):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if answer := question():
+            return answer
+        time.sleep(0.02)
+    pytest.fail(f"not within 15 s: {what}")
+
+
+class Video:
+    """The service on a FastAPI app, with the stand-in as its engine."""
+
+    def __init__(self, root: Path, monkeypatch):
+        self.root, self.free_gb = root, 100.0
+        (root / "program").mkdir()
+        (root / "program" / "main.py").write_text(STAND_IN)
+        for model in models.MODELS.values():
             for name in model.files:
-                (self.root / "models" / name).parent.mkdir(exist_ok=True)
-                (self.root / "models" / name).touch()
-        self.app, self.key = service.build_app(), service.SERVICE
-        self.client = TestClient(TestServer(self.app))
-        await self.client.start_server()
-        self.addAsyncCleanup(self.client.close)
+                (root / "models" / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / "models" / name).touch()
+        monkeypatch.setattr(engine_module, "available_memory_gb", lambda: self.free_gb)
+        self.engine = engine_module.Engine(root / "program", root / "models", root / "work", keep_free_gb=lambda: 20)
+        self.service = VideoService(self.engine, root / "outputs", idle_seconds=lambda: 0.6)
+        app = FastAPI()
+        self.service.add_routes(app)
+        self.client = TestClient(app)
+        threading.Thread(target=self.service.work, daemon=True).start()
 
-    async def make(self, prompt="waves", **changes):
-        body = {"model": "ltx-2.5", "prompt": prompt, "width": 640, "height": 512, "seed": 5, "start_image": picture(), **changes}
-        response = await self.client.post("/video/v1/jobs", json=body)
-        data = await response.json()
-        return data["job"]["id"] if response.status == 200 else (response.status, data["error"])
+    def get(self, path):
+        return self.client.get(f"/sdapi/v1/video/{path}").json()
 
-    async def status(self):
-        return await (await self.client.get("/video/v1/jobs")).json()
+    def post(self, path, body=None):
+        return self.client.post(f"/sdapi/v1/video/{path}", json=body)
 
-    async def until(self, job_id, *states):
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            job = next(job for job in (await self.status())["jobs"] if job["id"] == job_id)
-            if job["state"] in states:
-                return job
-            await asyncio.sleep(0.02)
-        self.fail(f"still {job}")
+    def refused(self, **changes):
+        response = self.post("jobs", self.body(**changes))
+        return response.status_code, response.json()["detail"]
 
-    async def test_a_video_is_kept_with_its_settings_and_the_engine_stops_when_idle(self):
-        first, second = await self.make(), await self.make()
-        done = await self.until(second, "done")
-        files = [(await self.until(first, "done"))["file"], done["file"]]
-        self.assertEqual([Path(name).name for name in files], ["00000-5-ltx-2.5.mp4", "00001-5-ltx-2.5.mp4"])
-        self.assertEqual((self.root / "outputs" / files[1]).read_bytes(), b"video")
-        settings = json.loads((self.root / "outputs" / files[1]).with_suffix(".json").read_text())
-        self.assertEqual((settings["prompt"], settings["seed"], settings["frames"]), ("waves", 5, 121))
-        self.assertTrue((await self.status())["engine_running"])
-        await asyncio.sleep(1.5)
-        self.assertFalse((await self.status())["engine_running"])
-        self.assertEqual((await self.until(await self.make(), "done"))["state"], "done")  # and it starts again
+    @staticmethod
+    def body(prompt="waves", **changes):
+        return {"model": "ltx-2.5", "prompt": prompt, "width": 640, "height": 512, "seed": 5, "start_image": picture(), **changes}
 
-    async def test_asking_for_the_models_starts_the_engine_for_the_first_job(self):
-        await self.client.get("/video/v1/models")
-        while not (await self.status())["engine_running"]:
-            await asyncio.sleep(0.02)
-        service = self.app[self.key]
-        early = service.engine.process
-        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
-        self.assertIs(service.engine.process, early)
-        await asyncio.sleep(1.5)
-        self.assertFalse((await self.status())["engine_running"])  # expected or not, an idle engine stops
+    def make(self, prompt="waves", **changes):
+        response = self.post("jobs", self.body(prompt, **changes))
+        assert response.status_code == 200, response.text
+        return response.json()["job"]["id"]
 
-    async def test_an_engine_started_early_starts_anew_when_memory_has_become_scarce(self):
-        await self.client.get("/video/v1/models")
-        while not (await self.status())["engine_running"]:
-            await asyncio.sleep(0.02)
-        service = self.app[self.key]
-        early, self.free_gb = service.engine.process, 36.0
-        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
-        self.assertIsNot(service.engine.process, early)
-        self.assertEqual(service.engine.leaves_gb, 12.0)
+    def job(self, job_id):
+        return next(job for job in self.get("jobs")["jobs"] if job["id"] == job_id)
 
-    async def prepared(self):
+    def until(self, job_id, *states):
+        return eventually(lambda: (job := self.job(job_id))["state"] in states and job, f"{self.job(job_id)} to be {states}")
+
+    def end(self, job_id):
+        return self.until(job_id, "done", "failed", "cancelled")
+
+    def prepared(self):
         """The loaders an engine started early was asked for."""
-        await self.client.get("/video/v1/models")
-        path, deadline = self.root / "run" / "temp" / "prepared.json", time.monotonic() + 15
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-            if path.is_file() and (text := path.read_text()):
-                graph = json.loads(text)
-                self.assertEqual(set(graph.pop("ready")["inputs"]), set(graph))
-                return graph
-        self.fail("the engine was not asked to set anything up")
-
-    async def test_an_engine_started_early_sets_up_the_model_used_last(self):
-        import models
-        self.assertIn(models.H3_MODEL, str(await self.prepared()))  # no video yet: the first model of the list
-        await self.until(await self.make(), "done")
-        await self.client.post("/video/v1/unload")
-        graph = await self.prepared()
-        request = models.VideoRequest.parse({"model": "ltx-2.5", "prompt": "waves", "width": 640, "height": 512}, random_seed=1)
-        job = models.build_graph(request, "a.png", None, "x")
-        self.assertEqual(graph, {name: job[name] for name in graph})  # the engine finds the job's own loaders done
-        self.assertEqual({node["class_type"] for node in job.values()} & models.LOADERS, {node["class_type"] for node in graph.values()})
-        self.assertEqual(self.app[self.key].last_used().id, "ltx-2.5")  # from the files, for a service that has just started
-
-    async def test_changing_the_model_keeps_the_engine(self):
-        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
-        engine = self.app[self.key].engine.process
-        self.assertEqual((await self.until(await self.make(model="minimax-h3"), "done", "failed"))["state"], "done")
-        self.assertIs(self.app[self.key].engine.process, engine)
-        self.assertEqual((await self.status())["loaded_model"], "minimax-h3")
-
-    async def test_cancel_stops_only_that_job(self):
-        running, waiting, last = await self.make("slow"), await self.make(), await self.make()
-        await self.until(running, "running")
-        for job_id in (waiting, running):
-            await self.client.post(f"/video/v1/jobs/{job_id}/cancel")
-        self.assertEqual((await self.until(running, "cancelled", "done"))["state"], "cancelled")
-        self.assertEqual((await self.until(waiting, "cancelled", "done"))["state"], "cancelled")
-        self.assertEqual((await self.until(last, "done", "failed"))["state"], "done")
-        self.assertEqual(list((self.root / "run" / "input").iterdir()), [])
-
-    async def test_a_crashed_engine_fails_its_job_and_the_next_one_runs(self):
-        crashed, following = await self.make("crash"), await self.make()
-        self.assertIn("stopped unexpectedly", (await self.until(crashed, "failed"))["error"])
-        self.assertEqual((await self.until(following, "done", "failed"))["state"], "done")
-
-    async def test_a_job_started_while_the_engine_is_being_unloaded_runs(self):
-        await self.until(await self.make(), "done")
-        unload = asyncio.create_task(self.client.post("/video/v1/unload"))
-        await asyncio.sleep(0.01)
-        job = await self.make()
-        await unload
-        self.assertEqual((await self.until(job, "done", "failed"))["state"], "done")
-
-    async def test_an_engine_unloaded_while_it_starts_early_does_not_stop_the_service(self):
-        for pause in (0, 0.05, 0.3):
-            await self.client.get("/video/v1/models")
-            await asyncio.sleep(pause)
-            await self.client.post("/video/v1/unload")
-            self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
-            await self.client.post("/video/v1/unload")
-
-    async def test_the_engine_leaves_memory_to_other_programs(self):
-        import service
-        self.assertEqual([service.memory_to_leave(free) for free in (100, 44, 40, 32)], [20, 20, 16, 8])
-
-    async def test_too_little_memory_and_bad_requests_are_explained(self):
-        self.free_gb = 10.0
-        self.assertIn("Not enough free memory", (await self.until(await self.make(), "failed"))["error"])
-        self.assertEqual((await self.make(prompt=""))[0], 400)
-        self.assertEqual((await self.make(start_image="bm8="))[0], 400)
-        self.assertEqual((await self.make(model=["ltx-2.5"]))[0], 400)
-        (self.root / "models" / "vae" / "ltx-2.5-video-vae-bf16.safetensors").unlink()
-        self.assertIn("not downloaded", (await self.make())[1])
+        self.get("models")
+        path = self.root / "work" / "temp" / "prepared.json"
+        eventually(lambda: self.engine.prepared, "an engine that is set up")
+        graph = json.loads(path.read_text())
+        assert set(graph.pop("ready")["inputs"]) == set(graph)
+        return graph
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.fixture
+def video(tmp_path, monkeypatch):
+    video = Video(tmp_path, monkeypatch)
+    yield video
+    for job in video.get("jobs")["jobs"]:
+        video.post(f"jobs/{job['id']}/cancel")
+    video.post("unload") if not any(job["state"] == "running" for job in video.get("jobs")["jobs"]) else video.engine.stop()
+
+
+def test_a_video_is_kept_with_its_settings_and_the_engine_stops_when_idle(video):
+    first, second = video.make(), video.make()
+    files = [video.end(job)["file"] for job in (first, second)]
+    assert [Path(name).name for name in files] == ["00000-5-ltx-2.5.mp4", "00001-5-ltx-2.5.mp4"]
+    assert (video.root / "outputs" / files[1]).read_bytes() == b"video"
+    assert video.client.get(f"/sdapi/v1/video/jobs/{second}/file").content == b"video"
+    settings = json.loads((video.root / "outputs" / files[1]).with_suffix(".json").read_text())
+    assert (settings["prompt"], settings["seed"], settings["frames"]) == ("waves", 5, 121)
+    assert video.get("jobs")["engine_running"]
+    eventually(lambda: not video.get("jobs")["engine_running"], "the idle engine to stop")
+    assert video.end(video.make())["state"] == "done"  # and it starts again
+
+
+def test_asking_for_the_models_starts_the_engine_for_the_first_job(video):
+    video.get("models")
+    early = eventually(lambda: video.engine.running and video.engine.process, "an early engine")
+    assert video.end(video.make())["state"] == "done"
+    assert video.engine.process is early
+    eventually(lambda: not video.get("jobs")["engine_running"], "the idle engine to stop")
+
+
+def test_an_engine_started_early_starts_anew_when_memory_has_become_scarce(video):
+    video.prepared()
+    early, video.free_gb = video.engine.process, 36.0
+    assert video.end(video.make())["state"] == "done"
+    assert video.engine.process is not early
+    assert video.engine.leaves_gb == 12.0
+
+
+def test_an_engine_started_early_sets_up_the_model_used_last(video):
+    assert models.H3_MODEL in str(video.prepared())  # no video yet: the first model of the list
+    assert video.end(video.make())["state"] == "done"
+    video.post("unload")
+    graph = video.prepared()
+    request = models.VideoRequest.parse({"model": "ltx-2.5", "prompt": "waves", "width": 640, "height": 512}, random_seed=1)
+    job = models.build_graph(request, "a.png", None, "x")
+    assert graph == {name: job[name] for name in graph}  # the engine finds the job's own loaders done
+    assert {node["class_type"] for node in job.values()} & models.LOADERS == {node["class_type"] for node in graph.values()}
+    assert video.service.last_used().id == "ltx-2.5"  # from the files, for a server that has just started
+
+
+def test_an_engine_that_cannot_start_early_says_why_and_the_next_job_tries_again(video):
+    video.free_gb = 10.0
+    video.get("models")
+    assert "Not enough free memory" in eventually(lambda: video.get("jobs")["engine_error"], "the reason")
+    video.free_gb = 100.0
+    assert video.end(video.make())["state"] == "done"
+
+
+def test_changing_the_model_keeps_the_engine(video):
+    assert video.end(video.make())["state"] == "done"
+    process = video.engine.process
+    assert video.end(video.make(model="minimax-h3"))["state"] == "done"
+    assert video.engine.process is process
+    assert video.get("jobs")["loaded_model"] == "minimax-h3"
+
+
+def test_the_engine_gets_packages_of_its_own_and_goes_first_when_memory_runs_out(video, monkeypatch):
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    video.prepared()
+    process = Path("/proc", str(video.engine.process.pid))
+    environment = (process / "environ").read_text().split("\0")
+    assert f"PYTHONPATH={video.root}/program/packages" in environment
+    assert not any(entry.startswith("PYTORCH_ALLOC_CONF=") for entry in environment)
+    assert (process / "oom_score_adj").read_text().strip() == "1000"
+    assert Path("/proc/self/oom_score_adj").read_text().strip() != "1000"
+
+
+def test_pictures_and_videos_take_turns(video):
+    picture_done = threading.Event()
+
+    def make_a_picture():
+        with call_queue.queue_lock, call_queue.gpu_turn(lambda: None):
+            picture_started.set()
+            picture_done.wait(15)
+
+    picture_started = threading.Event()
+    threading.Thread(target=make_a_picture).start()
+    assert picture_started.wait(5)
+    first, second = video.make(), video.make("slow")
+    eventually(lambda: video.job(first)["phase"] == "Waiting for a picture to finish", "the first video to wait")
+    assert video.post(f"jobs/{first}/cancel").json()["job"]["state"] == "cancelled"  # at once, not after the picture
+    video.get("models")
+    assert not video.engine.running  # nothing starts beside a picture
+    picture_done.set()
+    video.until(second, "running")
+    assert not call_queue.gpu_lock.acquire(blocking=False)
+    assert call_queue.queue_lock.acquire(blocking=False)  # settings can be changed during a video
+    call_queue.queue_lock.release()
+    waited = []
+    with call_queue.gpu_turn(lambda: waited.append(video.job(second)["state"])):
+        assert waited == ["running"] and video.job(second)["state"] == "done"
+    assert video.job(first)["file"] is None
+
+
+def test_cancel_stops_only_that_job(video):
+    running, waiting, last = video.make("slow"), video.make(), video.make()
+    video.until(running, "running")
+    for job_id in (waiting, running):
+        video.post(f"jobs/{job_id}/cancel")
+    assert video.end(running)["state"] == "cancelled"
+    assert video.end(waiting)["state"] == "cancelled"
+    assert video.end(last)["state"] == "done"
+    assert list((video.root / "work" / "input").iterdir()) == []
+    assert video.client.get(f"/sdapi/v1/video/jobs/{running}/file").status_code == 404
+
+
+def test_a_crashed_engine_fails_its_job_and_the_next_one_runs(video):
+    crashed, following = video.make("crash"), video.make()
+    assert "stopped unexpectedly" in video.end(crashed)["error"]
+    assert video.end(following)["state"] == "done"
+
+
+def test_unload_stops_the_engine_but_not_a_video(video):
+    job = video.make("slow")
+    video.until(job, "running")
+    assert video.post("unload").status_code == 409
+    assert video.end(job)["state"] == "done"
+    assert video.post("unload").status_code == 200
+    assert not video.get("jobs")["engine_running"]
+    for pause in (0, 0.05, 0.3):  # also while it starts early, and with a job right behind
+        video.get("models")
+        time.sleep(pause)
+        assert video.post("unload").status_code == 200
+        assert video.end(video.make())["state"] == "done"
+
+
+def test_the_engine_leaves_memory_to_other_programs(video):
+    assert [video.engine.memory_to_leave(free) for free in (100, 44, 40, 32)] == [20, 20, 16, 8]
+
+
+def test_too_little_memory_and_bad_requests_are_explained(video, monkeypatch):
+    video.free_gb = 10.0
+    assert "Not enough free memory" in video.end(video.make())["error"]
+    assert video.refused(prompt="") == (400, "Write a prompt first: say what should happen in the video")
+    assert video.refused(start_image="bm8=")[0] == 400
+    assert video.refused(model=["ltx-2.5"])[0] == 400
+    monkeypatch.setattr("modules.video.service.MAX_IMAGE_PIXELS", 1000)
+    assert "is too large" in video.refused()[1]
+    (video.root / "models" / "vae" / "ltx-2.5-video-vae-bf16.safetensors").unlink()
+    assert "not downloaded" in video.refused()[1]
+    assert video.post("jobs/0/cancel").status_code == 404
+
+
+def test_a_picture_behind_a_video_says_so(initialize):
+    from modules import sd_models, shared  # noqa: F401  the API module only imports after sd_models
+    from modules.api.api import Api
+
+    release, seen = threading.Event(), []
+
+    def make_a_video():
+        with call_queue.gpu_turn(lambda: None):
+            started.set()
+            release.wait(15)
+
+    def make_a_picture():
+        with Api._gpu_turn(None):
+            seen.append(shared.state.textinfo)
+
+    started = threading.Event()
+    threading.Thread(target=make_a_video).start()
+    assert started.wait(5)
+    picture_thread = threading.Thread(target=make_a_picture)
+    picture_thread.start()
+    eventually(lambda: shared.state.textinfo == "Waiting for a video to finish", "the picture to say why it waits")
+    release.set()
+    picture_thread.join(5)
+    assert seen == [None]

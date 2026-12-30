@@ -3,8 +3,6 @@ set -euo pipefail
 
 CONTAINER_NAME="${CONTAINER_NAME:-gb10-a1111-latest}"
 PORT="${PORT:-7860}"
-VIDEO_PORT="${VIDEO_PORT:-7861}"
-VIDEO_ENGINE_PORT="${VIDEO_ENGINE_PORT:-8188}"
 DOCKER_BIN="${DOCKER_BIN:-/usr/bin/docker}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:${PORT}}"
 # Scripts the deployment must load (names as /sdapi/v1/scripts lists them, in txt2img or img2img), comma-separated:
@@ -86,48 +84,47 @@ for path in (
         print(f'{path}: ok (progress={payload.get("progress")})')
 PY
 
-# The video service. Asking for its models has it start its engine and set up the usual one, which needs no GPU memory;
-# the engine's history then tells whether that worked. Afterwards the engine is stopped again.
-python3 - "${VIDEO_PORT}" "${VIDEO_ENGINE_PORT}" <<'PY'
+# The video engine. Asking for its models has it start and set up the usual one, which takes no GPU memory; then it is
+# stopped again.
+python3 - "${BASE_URL}" <<'PY'
 import json
 import sys
 import time
 import urllib.error
 import urllib.request
 
-service, engine = (f'http://127.0.0.1:{port}' for port in sys.argv[1:])
+api = sys.argv[1].rstrip('/') + '/sdapi/v1/video/'
 
 
-def ask(url, method='GET'):
-    with urllib.request.urlopen(urllib.request.Request(url, method=method), timeout=30) as response:
+def ask(path, method='GET'):
+    with urllib.request.urlopen(urllib.request.Request(api + path, method=method), timeout=60) as response:
         return json.loads(response.read())
 
 
-def wait_for(what, seconds, question):
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            if answer := question():
-                return answer
-        except (urllib.error.URLError, ConnectionError):
-            pass
-        if time.monotonic() >= deadline:
-            raise SystemExit(f'video service: {what} not within {seconds} s')
-        time.sleep(1)
-
-
-models = wait_for('an answer', 60, lambda: ask(f'{service}/video/v1/models'))['models']
-available = [model['id'] for model in models if model['available']]
-print(f'/video/v1/models: ok (downloaded: {", ".join(available) or "none"})')
-free = ask(f'{service}/video/v1/jobs')['available_memory_gb']
-if free < 34:
-    print(f'WARNING: video engine not checked: it needs 32 GB of free memory, {free} GB is free', file=sys.stderr)
-elif available:
-    runs = wait_for('its engine', 120, lambda: [run['status'] for run in ask(f'{engine}/api/history').values() if run.get('status')])
-    if runs[0]['status_str'] != 'success':
-        raise SystemExit(f'video engine: setting up the model failed: {json.dumps(runs[0])[:2000]}')
-    print('video engine: ok')
-    ask(f'{service}/video/v1/unload', 'POST')
+available = [model['id'] for model in ask('models')['models'] if model['available']]
+print(f'/sdapi/v1/video/models: ok (downloaded: {", ".join(available) or "none"})')
+deadline = time.monotonic() + 200
+while available:
+    status = ask('jobs')
+    error = status['engine_error']
+    if error and error.startswith('Not enough free memory'):
+        print(f'WARNING: video engine not checked: {error}', file=sys.stderr)
+        break
+    if error:
+        raise SystemExit(f'video engine: {error}')
+    if status['engine_prepared'] or status['loaded_model']:
+        print('video engine: ok')
+        break
+    if time.monotonic() >= deadline:
+        print('WARNING: video engine not checked: the GPU was busy all the time', file=sys.stderr)  # a failed start gives an error
+        break
+    time.sleep(1)
+    ask('models')  # it does not start while a picture is made
+try:
+    ask('unload', 'POST')
+except urllib.error.HTTPError as error:
+    if error.code != 409:  # somebody is making a video already
+        raise
 PY
 
 # As the app's UID/GID: the Triton kernels this check compiles land in the mounted compile cache, which must stay

@@ -10,7 +10,7 @@ Other docs:
 - Operations (script overrides, launch flags, host mounts): [launch/README.md](launch/README.md).
 - What is deployed now: [STATUS.md](STATUS.md).
 - Extensions: [EXTENSIONS.md](EXTENSIONS.md).
-- Image to video, a service beside the webui in the same container: [VIDEO.md](VIDEO.md).
+- Image to video, in the same API: [VIDEO.md](VIDEO.md).
 - Dated records: [notes/](notes/README.md).
 
 ## Design

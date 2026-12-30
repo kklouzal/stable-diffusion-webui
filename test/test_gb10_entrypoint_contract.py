@@ -51,24 +51,6 @@ def test_entrypoint_preserves_shared_vaeapprox_ownership(tmp_path, model_dir_sta
         assert any(line.startswith("chown -R ") and line.endswith(str(vae_dir)) for line in ownership.splitlines())
 
 
-@pytest.mark.parametrize("video_service", ["1", "0"])
-def test_the_video_service_starts_beside_the_webui(tmp_path, video_service):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    started = tmp_path / "started.log"
-    for name, script in {"chown": "exit 0", "mountpoint": "exit 0", "gosu": 'echo "$*" >> "$STARTED"'}.items():
-        (bin_dir / name).write_text("#!/usr/bin/env bash\n" + script + "\n", encoding="utf-8")
-        (bin_dir / name).chmod(0o755)
-
-    subprocess.run(["bash", "-c", "bash docker/entrypoint.sh; sleep 0.3"], check=True,
-                   env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "A1111_HOME": str(tmp_path / "app"), "STARTED": str(started), "VIDEO_SERVICE": video_service})
-
-    expected = {"a1111:a1111 /usr/local/bin/gb10-a1111-launch"}
-    if video_service == "1":
-        expected.add("a1111:a1111 /usr/local/bin/gb10-a1111-launch-video")
-    assert set(started.read_text(encoding="utf-8").splitlines()) == expected
-
-
 def test_bare_container_start_uses_the_api_only_launcher_default():
     entrypoint = Path("docker/entrypoint.sh").read_text(encoding="utf-8")
     launcher = Path("docker/launch-a1111.sh").read_text(encoding="utf-8")

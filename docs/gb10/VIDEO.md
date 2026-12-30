@@ -1,41 +1,55 @@
 # Image to video
 
-A service beside the webui turns one picture and a prompt into a short video with sound. It runs in the webui's container
-as processes of its own: a crash or a restart of one never stops the other. The controller's **img2vid** tab is its only
-client.
+The webui turns one picture and a prompt into a short video with sound, through the same API as its pictures. Videos and
+pictures share one queue for the GPU. The controller's **img2vid** tab uses it.
+
+## API
+
+| Route | Purpose |
+| --- | --- |
+| `GET /sdapi/v1/video/models` | The models, with their limits and settings. Also has the engine started, because a video is probably wanted soon |
+| `POST /sdapi/v1/video/jobs` | Queues a video: the fields of `VideoRequest` in `modules/video/models.py`, `start_image` and optionally `end_image` as base64 |
+| `GET /sdapi/v1/video/jobs` | All jobs since the start with their progress, and the engine's state |
+| `POST /sdapi/v1/video/jobs/{id}/cancel` | Cancels a waiting or running job |
+| `GET /sdapi/v1/video/jobs/{id}/file` | The finished video |
+| `POST /sdapi/v1/video/unload` | Stops the engine now, which returns its memory |
+
+A refused request gives 400, 404 or 409 with the reason for the user in `detail`.
+
+**One GPU, one turn.** A picture (also upscaling and training) and a video never run at the same time; each gets its turn in
+the order it came (`gpu_turn` in `modules/call_queue.py`). While a picture waits, `/sdapi/v1/progress` has "Waiting for a video
+to finish" as its `textinfo`. Settings can be changed during a video.
+
+Videos go to `outputs/img2vid-videos/<day>/` as H.264 MP4 with AAC sound, each with a `.json` of the settings that made it.
+
+Settings, under "Video" and "Paths for saving": `video_engine_idle_minutes` (10), `video_keep_free_gb` (20) and
+`outdir_img2vid_videos`.
 
 ## Parts
 
 | File | Purpose |
 | --- | --- |
-| `video/models.py` | What each model can do, checks of a request, and the engine graph made of it |
-| `video/service.py` | The queue and JSON API on 127.0.0.1:7861; starts and stops the engine |
-| `video/speed/` | The engine's one custom node: GPU kernels and other replacements for its slow parts, see [Speed](#speed) |
-| `video/requirements.txt`, `check-packages.py` | The packages only the engine needs. They live in `/opt/video/packages`, which the webui never sees; the check fails the build when they do not fit the rest of the image |
-| `docker/launch-video.sh` | Started by the entrypoint; runs the service and starts it again when it ends |
+| `modules/video/models.py` | What each model can do, checks of a request, and the engine graph made of it |
+| `modules/video/service.py` | The routes and the queue |
+| `modules/video/engine.py` | Starts, feeds and stops the engine |
+| `modules/video/speed/` | The engine's one custom node: GPU kernels and other replacements for its slow parts, see [Speed](#speed) |
+| `docker/requirements-video-engine.txt`, `check-video-packages.py` | The packages that only the engine needs, and the build's check that they fit the rest of the image |
 
-The engine is ComfyUI at the commit pinned in the `Dockerfile`, used without its web page. It runs only while videos are
-made: it starts when someone opens the tab, and stops ten minutes after the last video (`VIDEO_IDLE_SECONDS`), which returns
-all of its memory. The service alone needs about 30 MB. When the machine runs out of memory the system ends the engine
-first, not the webui.
-
-## Run
-
-`gb10/build.sh` and `gb10/run.sh` build and start it together with the webui; their settings are listed in
-[launch/README.md](launch/README.md). `VIDEO_SERVICE=0` in a container's environment leaves it out.
-
-Videos go to `Outputs/img2vid-videos/<day>/` as H.264 MP4 with AAC sound, each with a `.json` of the settings that made it.
+The engine is ComfyUI at the commit pinned in the `Dockerfile` (`repositories/ComfyUI`), without its web page and reachable from
+the container only. The webui runs it as a child process for two reasons: it needs newer versions of some packages than the
+webui, and its end returns all of its memory. It starts when someone opens the tab, and stops ten minutes after the last video.
+A crash of the engine fails its job, not the webui, and when the machine runs out of memory the system ends the engine first.
 
 ## Models
 
-Files are read from `/models/local/stable-diffusion/Video`. A model whose files are missing is listed as not downloaded.
+Files are read from `models/Video`, on the host `/models/local/stable-diffusion/Video`. A model whose files are missing is listed as not downloaded.
 
 | Model | Source | Files (GiB) |
 | --- | --- | --- |
 | MiniMax-H3 | `Comfy-Org/MiniMax-H3` at `7361244d` | transformer int8 19.5, text model nvfp4 14.6, video VAE 2.6, audio VAE 0.6, two Turbo adapters 1.8 each |
 | LTX-2.5 distilled | `Lightricks/LTX-2.5` at `69ecadd4` (terms must be accepted on Hugging Face) | transformer int8 20.0, text model int8 14.3, video VAE 1.4, audio VAE 0.3, 2x upscaler 0.9 |
 
-The file names are the constants at the top of `video/models.py`, below `diffusion_models`, `text_encoders`, `vae`,
+The file names are the constants at the top of `modules/video/models.py`, below `diffusion_models`, `text_encoders`, `vae`,
 `loras` and `latent_upscale_models`.
 
 MiniMax-H3's licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission, and asks for a paid
@@ -62,12 +76,6 @@ loading the model.
   without it (9 min 23 s) alike. The same prompt and seed at 800×480 stayed level. Other seeds and 8 steps were not tried at that size.
 - **Sound** follows the prompt: "quiet room" gave -55 dB, a storm -10 dB.
 - **Memory.** With room to spare the engine keeps the text model loaded and takes about 40 GB. It leaves 20 GB to other programs
-  (`VIDEO_KEEP_FREE_GB`; with its own default of 8 GB the idle webui was pushed into swap). With 24 to 27 GB left
-  for the engine, H3 was no slower and LTX about a fifth slower. Below 44 GB free the service leaves less than that, and below
-  32 GB it refuses the video with a message.
-
-## API
-
-`GET /video/v1/models`, `GET /video/v1/jobs`, `POST /video/v1/jobs`, `POST /video/v1/jobs/{id}/cancel`,
-`POST /video/v1/unload`. The fields are those of `VideoRequest` in
-`video/models.py`; `GET /video/v1/models` gives each model's limits. Errors are `{"error": "text for the user"}`.
+  (`video_keep_free_gb`; with its own default of 8 GB the idle webui was pushed into swap). With 24 to 27 GB left
+  for the engine, H3 was no slower and LTX about a fifth slower. Below 44 GB free it leaves less than that, and below
+  32 GB the video is refused with a message.

@@ -1,6 +1,6 @@
 # The packages of the video engine (ComfyUI v0.50.0) that the image lacks or has in an older version, all of them pinned:
-# they are installed without their dependencies into a folder that only the video processes see. Everything else, first of
-# all PyTorch, is what A1111 uses too; check-packages.py fails the build when that no longer satisfies one of these.
+# they are installed without their dependencies into a folder that only the engine sees. Everything else, first of
+# all PyTorch, is what A1111 uses too; check-video-packages.py fails the build when that no longer satisfies one of these.
 alembic==1.20.1
 av==19.1.0
 blake3==1.0.12

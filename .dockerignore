@@ -17,9 +17,8 @@
 # Build inputs copied by explicit COPY steps (the source stage drops them from the app tree).
 !docker
 !patches
-!video
 # Never from inside the allowed trees either.
 **/__pycache__
 **/*.pyc
 **/.DS_Store
-video/speed/kernels.so
+modules/video/speed/kernels.so

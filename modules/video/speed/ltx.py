@@ -68,12 +68,12 @@ class Rotary:
 
 
 def heads(attn):
-    with CastBiasWeightContext(attn.to_gate_logits, dtype=torch.bfloat16, device=comfy.model_management.get_torch_device(), offloadable=True) as (weight, bias):
-        return weight, bias
+    """A context with the weight and bias behind the head gates.  When it ends, the engine may give their memory away, so what reads them has to be launched inside."""
+    return CastBiasWeightContext(attn.to_gate_logits, dtype=torch.bfloat16, device=comfy.model_management.get_torch_device(), offloadable=True)
 
 
 def turned(x, norm, turn, gain=1.0):
-    """gain times the norm over all heads, and the rotation if there is one"""
+    """gain times the norm over all heads, and the rotation if there is one.  The result points to the norm's weight, which is small enough for the engine to keep it in place."""
     with CastBiasWeightContext(norm, x, offloadable=True) as (weight, _):
         return native.turned(x.shape[1], weight, norm.eps, *(turn.tables, turn.positions, turn.lead) if turn else (), gain=gain)
 
@@ -96,7 +96,8 @@ def attend_raw(attn, q, k, v, sums, turn, its_turn):
 
 def attention(attn, stream, how, gate, row, turn=None, other=None, its=None, its_turn=None):
     """stream += gate[row] * attention from the stream, modulated as how says, to the other tokens, modulated as its says, or to itself"""
-    q8, s, gates = native.quantize(stream, **how, heads=heads(attn))
+    with heads(attn) as weights:
+        q8, s, gates = native.quantize(stream, **how, heads=weights)
     sums = torch.empty(stream.shape[0], attn.heads, device=stream.device) if attn.dim_head == 128 else None  # the own attention norms and turns its queries itself
     q = project(attn.to_q, q8, s, stream, sums=sums)
     if other is not None:

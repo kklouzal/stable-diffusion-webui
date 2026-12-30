@@ -369,11 +369,6 @@ def test_a_healthy_image_replaces_the_running_container(deploy):
     assert "A1111_COMMIT_HASH=c0ffee" in new["env"]
     assert f"A1111_VERSION_TAG={NEW_LABELS['org.opencontainers.image.version']}" in new["env"]
     assert "PYTORCH_ALLOC_CONF=expandable_segments:True" in new["env"]
-    # The video service of the same container: its ports, and folders that are mounted.
-    assert "VIDEO_PORT=7861" in new["env"] and "VIDEO_ENGINE_PORT=8188" in new["env"]
-    assert "VIDEO_MODEL_ROOT=/models/video" in new["env"]
-    assert "VIDEO_OUTPUT_ROOT=/opt/stable-diffusion-webui/outputs/img2vid-videos" in new["env"]
-    assert (deploy.host / "Outputs" / "img2vid-videos").is_dir()
     # The layout switches are passed with the code defaults.
     assert "OPENCLAW_GN_FAST_TRANSPOSE=1" in new["env"] and "OPENCLAW_LAYOUT_FOLDS=1" in new["env"]
     assert "OPENCLAW_NHWC_GROUPNORM=all" in new["env"]
@@ -392,7 +387,6 @@ def test_a_healthy_image_replaces_the_running_container(deploy):
     mounts = [new["run_args"][i + 1] for i, arg in enumerate(new["run_args"]) if arg == "-v"]
     assert f"{deploy.host}/Caches/app:/opt/stable-diffusion-webui/cache" in mounts
     assert f"{deploy.host}/Caches/compile:/opt/stable-diffusion-webui/cache/compile" in mounts
-    assert any(mount.endswith("/model-store/Video:/models/video:ro") for mount in mounts)
     assert list(deploy.tmp.iterdir()) == []
     # Host paths written as root are also tested as root.
     sudo_commands = deploy.sudo_commands()
@@ -524,16 +518,6 @@ def test_a_port_another_server_holds_fails_the_deploy(deploy):
     _assert_rolled_back(deploy, result, port)
     assert message in result.stdout
     assert not _calls(deploy.state(), "run")
-
-
-@pytest.mark.parametrize("name", ["VIDEO_PORT", "VIDEO_ENGINE_PORT"])
-def test_a_video_port_another_server_holds_stops_the_deploy_before_anything_changes(deploy, name):
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        port = str(server.getsockname()[1])
-        result = deploy.run(**{name: port})
-
-    assert result.returncode == 1 and f"port {port} is in use by something other than gb10-a1111-latest; choose another {name}" in result.stdout
-    assert not _calls(deploy.state(), "stop")
 
 
 def test_a_missing_image_names_the_ones_that_exist(deploy):

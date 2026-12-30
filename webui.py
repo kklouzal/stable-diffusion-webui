@@ -47,6 +47,8 @@ def api_only():
     # warm-up replay of the last generation (modules/openclaw_warmup.py).
     from modules import openclaw_warmup
     openclaw_warmup.install(api)
+    from modules.video import service as video_service
+    video_service.install(api)
     script_callbacks.app_started_callback(None, app)
 
     print(f"Startup time: {startup_timer.summary()}.")

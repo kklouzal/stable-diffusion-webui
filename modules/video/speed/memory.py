@@ -57,7 +57,7 @@ def load_models_gpu(models, memory_required=0, **options):
     if wanted:
         missing = sum(model.model_size() - model.loaded_size() for model in wanted) + memory_required / 3 - get_free_memory(wanted[0].load_device)
         for other in reversed(comfy.model_management.current_loaded_models):
-            if missing > 0 and other.model.is_dynamic() and not any(other.model.is_clone(model) for model in wanted):
+            if missing > 0 and other.model is not None and other.model.is_dynamic() and not any(other.model.is_clone(model) for model in wanted):
                 missing -= other.model.partially_unload(None, missing)
     return _load_models_gpu(models, memory_required, **options)
 
@@ -66,9 +66,9 @@ _decode = MiniMaxH3VideoVAE.decode
 
 
 def decode(self, z, output_buffer=None):
-    """The decoder finishes a few frames at a time and copies them into a channels-first clip, each time through a temporary copy.  So it gets a buffer on the
-    GPU, and from there each channel of the new frames goes to its place in one piece.  The model's attribute finished_frames, if it has one, is then called with
-    the clip [1, 3, frames, height, width] and the number of frames that are there."""
+    """The decoder finishes a few frames at a time and copies them into a channels-first clip, each time through a temporary copy.  So it gets a clip without
+    memory, and each channel of the new frames goes from the GPU to its place in the real one in one piece.  The model's attribute finished_frames, if it has
+    one, is then called with the clip [1, 3, frames, height, width] and the number of frames that are there."""
     if output_buffer is None or output_buffer.device == z.device or z.shape[0] != 1 or z.shape[2] == 1:
         return _decode(self, z, output_buffer)
     touched(output_buffer)
@@ -87,7 +87,7 @@ def decode(self, z, output_buffer=None):
 
     self._finalize_pixels = finished
     try:
-        _decode(self, z, torch.empty_like(output_buffer, device=z.device))
+        _decode(self, z, torch.empty_like(output_buffer, device="meta"))
     finally:
         del self._finalize_pixels
     return output_buffer

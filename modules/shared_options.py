@@ -15,6 +15,7 @@ restricted_opts = {
     "outdir_txt2img_samples",
     "outdir_img2img_samples",
     "outdir_extras_samples",
+    "outdir_img2vid_videos",
     "outdir_grids",
     "outdir_txt2img_grids",
     "outdir_save",
@@ -85,6 +86,7 @@ options_templates.update(options_section(('saving-paths', "Paths for saving", "s
     "outdir_txt2img_grids": OptionInfo(util.truncate_path(os.path.join(default_output_dir, 'txt2img-grids')), 'Output directory for txt2img grids', component_args=hide_dirs),
     "outdir_img2img_grids": OptionInfo(util.truncate_path(os.path.join(default_output_dir, 'img2img-grids')), 'Output directory for img2img grids', component_args=hide_dirs),
     "outdir_save": OptionInfo(util.truncate_path(os.path.join(data_path, 'log', 'images')), "Directory for saving images using the Save button", component_args=hide_dirs),
+    "outdir_img2vid_videos": OptionInfo(util.truncate_path(os.path.join(default_output_dir, 'img2vid-videos')), 'Output directory for img2vid videos', component_args=hide_dirs).needs_restart(),
     "outdir_init_images": OptionInfo(util.truncate_path(os.path.join(default_output_dir, 'init-images')), "Directory for saving init images when using img2img", component_args=hide_dirs),
 }))
 
@@ -228,6 +230,11 @@ options_templates.update(options_section(('img2img', "img2img", "sd"), {
     "return_mask_composite": OptionInfo(False, "For inpainting, include masked composite in results for web"),
     "img2img_batch_show_results_limit": OptionInfo(32, "Show the first N batch img2img results in UI", gr.Slider, {"minimum": -1, "maximum": 1000, "step": 1}).info('0: disable, -1: show all images. Too many images can cause lag'),
     "overlay_inpaint": OptionInfo(True, "Overlay original for inpaint").info("when inpainting, overlay the original image over the areas that weren't inpainted."),
+}))
+
+options_templates.update(options_section(('video', "Video", "sd"), {
+    "video_engine_idle_minutes": OptionInfo(10, "Minutes without a video after which the video engine stops", gr.Slider, {"minimum": 1, "maximum": 240, "step": 1}).info("it returns all of its memory then; the next video takes a few seconds longer"),
+    "video_keep_free_gb": OptionInfo(20, "Memory in GB the video engine leaves to other programs", gr.Slider, {"minimum": 8, "maximum": 90, "step": 1}).info("applies when the engine starts; it drops models between uses rather than take this memory"),
 }))
 
 options_templates.update(options_section(('optimizations', "Optimizations", "sd"), {
