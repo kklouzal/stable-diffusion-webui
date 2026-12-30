@@ -164,3 +164,14 @@ def gate(g, u):
     """silu(g) * u in place of g, both packed bf16."""
     call("vb_gate", _P(ptr(g)), _P(ptr(u)), _L(g.numel()))
     return g
+
+
+class _Snake(ctypes.Structure):
+    _fields_ = [(n, _P) for n in "x out alpha beta up down".split()] + [(n, _I) for n in "rows channels length log".split()] + [("eps", _F)]
+
+
+def snake(x, alpha, beta, up, down, log, eps):
+    """[clips, channels, length] fp32, each channel at twice its rate (12-tap filters) through x + sin(alpha x)^2 / (beta + eps); log: alpha and beta are logarithms."""
+    out = torch.empty_like(x)
+    call("vb_snake", ctypes.byref(_Snake(*map(ptr, (x, out, alpha, beta, up, down)), x.shape[0] * x.shape[1], *x.shape[1:], log, eps)))
+    return out

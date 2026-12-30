@@ -1,5 +1,6 @@
 """Decodes a clip and writes its file at the same time.  Encoding the video takes the processor more than a second in which the GPU has nothing left to do;
 this way most of it passes while the decoder is still at work, and the sound is decoded in the rest.  Encoder, settings and file are the engine's own."""
+import contextlib
 import os
 import threading
 from concurrent.futures import Future
@@ -15,6 +16,18 @@ from comfy_extras.nodes_audio import vae_decode_audio
 from comfy_extras.nodes_lt_audio import LTXVAudioVAEDecode
 
 from . import decoder
+
+
+@contextlib.contextmanager
+def pool_kept():
+    """Giving GPU memory back takes 10 ms per gigabyte in which the GPU stands still.  In here the engine does not do it: what comes next takes its memory
+    from the pool, and the rest is given back when the job is done and nobody waits any more."""
+    engine = comfy.model_management
+    empty, engine.soft_empty_cache = engine.soft_empty_cache, lambda force=False: None
+    try:
+        yield
+    finally:
+        engine.soft_empty_cache = empty
 
 
 class Arriving:
@@ -100,8 +113,8 @@ class SpeedVideoFile:
         try:
             self.decode(latent, vae, clip.have)
             if sound:
-                sound.decode()
-            comfy.model_management.soft_empty_cache()  # the engine does it after the node, when nothing is left to wait for
+                with pool_kept():
+                    sound.decode()
         except BaseException:
             clip.fail()
             raise

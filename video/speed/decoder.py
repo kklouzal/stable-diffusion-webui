@@ -14,6 +14,7 @@ from .early import Clip
 from .memory import touched
 
 SLAB = 8  # frames
+TURNS = 3  # so many of the last blocks take turns: the first pictures come out early, and the file is written meanwhile
 WIDTH = 256 * 2  # bytes per token of the last stage
 
 
@@ -83,8 +84,8 @@ class LastStage:
 
     @staticmethod
     def memory(frames, plane):
-        """Bytes for a clip: the stream, the context and the noise, and two sets of rings."""
-        return plane * (frames * (2 * WIDTH + 96) + 2 * WIDTH * (3 * min(frames, SLAB + 10) + min(frames, SLAB)))
+        """Bytes for a clip: the stream, the context and the noise, and a set of rings for each block that takes turns."""
+        return plane * (frames * (2 * WIDTH + 96) + TURNS * WIDTH * (3 * min(frames, SLAB + 10) + min(frames, SLAB)))
 
     def pictures(self, context, noise, into, have):
         """noise [1, 3, frames, 4 height, 4 width] -> pictures from 0 to 1 in into [frames, 4 height, 4 width, 3].  Calls have(into, n) when the first n are there."""
@@ -93,14 +94,13 @@ class LastStage:
         self.x = Clip(noise, *context.size)
         self.rope = [torch.stack(t, -1).contiguous() for t in engine._rope_tables(self.size, self.turns, "cuda")]
         rings = lambda: [noise.new_empty(min(frames, n), height, width, 256) for n in (SLAB + 10, SLAB + 10, SLAB + 10, SLAB)]
-        own = rings()
-        *whole, first, second = self.blocks
-        source = Start(self, noise)
-        for block in whole:
-            source = Pass(self, block, own, source)
-            source.advance(frames)
-        # The last two blocks take turns, so that the first pictures come out early and the file is written meanwhile.
-        last = Pass(self, second, rings(), Pass(self, first, own, source))
+        own, last = rings(), Start(self, noise)
+        for i, block in enumerate(self.blocks):
+            if len(self.blocks) - i < TURNS:
+                own = rings()
+            last = Pass(self, block, own, last)
+            if len(self.blocks) - i > TURNS:
+                last.advance(frames)
         for i in range(0, frames, SLAB):
             last.advance(i + SLAB)
             part = d.conv_out(d.norm_out(self.x.slab(i, i + SLAB)))
