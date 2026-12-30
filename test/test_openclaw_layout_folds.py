@@ -15,6 +15,7 @@ from math import prod
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -60,6 +61,26 @@ def test_off_installs_nothing(monkeypatch):
     before = (sgm_openaimodel.ResBlock._forward, sgm_vae.ResnetBlock.forward)
     folds.install()
     assert (sgm_openaimodel.ResBlock._forward, sgm_vae.ResnetBlock.forward) == before
+
+
+def test_off_keeps_the_convolution_bias_for_the_nhwc_forwards_too(default_runtime, monkeypatch):
+    """sd_hijack_unet's NHWC GroupNorm forwards call conv_deferring_bias whether or not the folds are installed."""
+    biases = []
+
+    def conv_forward(self, x, weight, bias):
+        biases.append(bias)
+        return x
+
+    monkeypatch.setattr(torch.nn.Conv2d, "_conv_forward", conv_forward)
+    monkeypatch.setattr(folds, "_CONV_FORWARD", conv_forward)
+    monkeypatch.setattr(folds.openclaw_gb10_triton, "torch_build_supported", lambda: True)
+    conv = torch.nn.Conv2d(64, 64, 3).to(BF16).to(memory_format=CL)
+    x = SimpleNamespace(is_cuda=True, dtype=BF16)  # what the gate reads of a CUDA input
+    with torch.no_grad():
+        monkeypatch.setattr(folds, "ENABLED", True)
+        assert folds.conv_deferring_bias(conv, x)[1] is conv.bias and biases == [None]
+        monkeypatch.setattr(folds, "ENABLED", False)
+        assert folds.conv_deferring_bias(conv, x)[1] is None and biases[1] is conv.bias
 
 
 def _below_folds(forward):
@@ -561,11 +582,12 @@ def test_cuda_vae_resnet_block_is_bitwise_unchanged(upstream, channels, out_chan
 
 @needs_cuda
 @pytest.mark.parametrize("kind", ["bias", "bias, embedding", "bias, NHWC skip", "bias, NCHW skip", "bias, NHWC skip with bias", "bias, NCHW skip with bias"])
-def test_cuda_tiled_bias_folds_match_aten_bits(kind):
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_cuda_tiled_bias_folds_match_aten_bits(kind, batch):
     """The convolution's bias is added first and rounded, as ATen does, over an odd spatial tail and every finite bf16 value."""
     if not folds.openclaw_gb10_triton.torch_build_supported() or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None:
         pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
-    shape = (2, 1280, 41, 41)
+    shape = (batch, 1280, 41, 41)
     values = torch.arange(-32768, 32768, device="cuda", dtype=torch.int32).to(torch.int16).view(BF16)
     values = values[values.isfinite()]
 
@@ -582,10 +604,25 @@ def test_cuda_tiled_bias_folds_match_aten_bits(kind):
             expected = (skip if skip_bias is None else skip + skip_bias.view(1, -1, 1, 1)) + biased
             actual = folds._tiled_bias_and_skip(skip, h, bias, skip_bias)
         else:
-            other = tensor((2, 1280, 1, 1), 15485863) if "embedding" in kind else None
+            other = tensor((batch, 1280, 1, 1), 15485863) if "embedding" in kind else None
             expected, actual = (biased if other is None else biased + other).contiguous(), folds._tiled_group_norm_add(h, other, bias)
     assert actual is not None and actual.stride() == expected.stride()
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@needs_cuda
+def test_cuda_tiled_bias_folds_decline_a_strided_bias():
+    if not folds.openclaw_gb10_triton.torch_build_supported() or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None:
+        pytest.skip("the tiled specialization requires the validated GB10 build and toolkit")
+    h, skip = _cuda_input((2, 1280, 32, 32)), _cuda_input((2, 1280, 32, 32), 1)
+    dense, strided = _cuda_input((1280,), 2, torch.contiguous_format), _cuda_input((2560,), 3, torch.contiguous_format)[::2]
+    with torch.inference_mode():
+        assert folds._tiled_bias_and_skip(skip, h, dense, dense) is not None
+        for bias, skip_bias in ((strided, None), (strided, dense), (dense, strided)):
+            assert folds._tiled_bias_and_skip(skip, h, bias, skip_bias) is None
+            expected = (skip if skip_bias is None else skip + skip_bias.view(1, -1, 1, 1)) + (h + bias.view(1, -1, 1, 1))
+            assert torch.equal(folds.add_skip(skip.clone(), h.clone(), bias, skip_bias), expected)
+        assert folds._tiled_group_norm_add(h, None, strided) is None
 
 
 @needs_cuda

@@ -24,7 +24,8 @@ nonlinearity (what sd_hijack.apply_optimizations installs), no autograd, dropout
 installed below these.
 
 Switch (default on since the 2026-10-10 GPU A/B, see openclaw_gn_transpose): OPENCLAW_LAYOUT_FOLDS, read once at import (startup) with the openclaw_env grammar; an invalid
-value fails the import. Off, nothing is installed. The state is fixed for the process, so CUDA graph keys need not
+value fails the import. Off, nothing is installed, and the NHWC GroupNorm forwards, which call conv_deferring_bias and
+add_skip as well, get stock convolutions and adds. The state is fixed for the process, so CUDA graph keys need not
 include it.
 """
 
@@ -164,6 +165,7 @@ def _tiled_add_grid(h: torch.Tensor, *others: torch.Tensor):
         or torch.is_grad_enabled() or h.ndim != 4 or h.numel() < _ADD_MIN_ELEMENTS or not h.is_cuda
         or any(type(t) not in (torch.Tensor, torch.nn.Parameter) or t.device != h.device or t.dtype != torch.bfloat16
                or t.layout != torch.strided or t.is_neg() for t in (h, *others))
+        or any(t.ndim == 1 and not t.is_contiguous() for t in others)  # The kernels read a bias at unit stride.
     ):
         return None
 
@@ -232,7 +234,7 @@ def conv_deferring_bias(conv: torch.nn.Module, x: torch.Tensor) -> tuple[torch.T
     Only the innermost call loses the bias: the Lora extension's Conv2d patch (which can replace the bias) and circular
     padding run. Hooks and functional LoRA read the finished output, so they keep the stock call."""
     if (
-        type(conv) is not torch.nn.Conv2d or conv.bias is None or not x.is_cuda or x.dtype != torch.bfloat16
+        not ENABLED or type(conv) is not torch.nn.Conv2d or conv.bias is None or not x.is_cuda or x.dtype != torch.bfloat16
         or conv.weight.dtype != torch.bfloat16 or conv.bias.dtype != torch.bfloat16 or conv.out_channels % _ADD_TILE
         or not (nhwc_group_norm.is_nhwc(conv.weight) or conv.kernel_size == (1, 1))  # A 1x1 weight is dense in both layouts.
         or torch.is_grad_enabled() or getattr(shared.opts, "lora_functional", False)

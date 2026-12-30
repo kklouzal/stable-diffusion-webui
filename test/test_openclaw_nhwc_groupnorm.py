@@ -30,7 +30,7 @@ add_repositories_to_sys_path("generative-models", "stable-diffusion-stability-ai
 pytest.importorskip("sgm.modules.attention")
 pytest.importorskip("ldm.modules.attention")
 
-from modules import openclaw_nhwc_groupnorm as nhwc, sd_hijack_unet  # noqa: E402
+from modules import openclaw_layout_folds as folds, openclaw_nhwc_groupnorm as nhwc, sd_hijack_unet  # noqa: E402
 import sgm.modules.attention as sgm_attention  # noqa: E402
 import sgm.modules.diffusionmodules.model as sgm_vae  # noqa: E402
 import sgm.modules.diffusionmodules.openaimodel as sgm_openaimodel  # noqa: E402
@@ -182,6 +182,45 @@ def test_vae_resnet_block_fuses_norm_swish(kernel, monkeypatch, nonlinearity, ou
     _, on = _off_and_on(block, x, None)
     assert torch.equal(on, expected)
     assert [(c.channels, c.act, c.eps) for c in kernel] == [(64, "silu", 1e-6), (out_channels, "silu", 1e-6)]
+
+
+@pytest.mark.parametrize("second_norm", ["fused", "declined"])
+@pytest.mark.parametrize("kind", ["resblock", "resblock-broadcast-embedding", "vae", "vae-timestep"])
+def test_deferred_convolution_biases_are_added_once_on_every_path(kernel, monkeypatch, kind, second_norm):
+    """With the convolutions leaving their bias to the next pass, as on the GB10: in the kernel, in the fallback of a
+    second GroupNorm the kernel declines, before a VAE timestep embedding, and in the skip sum."""
+    conv_forward = torch.nn.Conv2d._conv_forward
+    deferred = []
+
+    def defer(conv, x):
+        if type(conv) is not torch.nn.Conv2d:
+            return conv(x), None
+        deferred.append(conv)
+        return conv_forward(conv, x, conv.weight, None), conv.bias
+
+    # ATen's cuDNN convolution adds the bias in a rounded pass of its own; oneDNN's does not.
+    monkeypatch.setattr(torch.nn.Conv2d, "_conv_forward", lambda conv, x, weight, bias: folds.add_bias(conv_forward(conv, x, weight, None), bias))
+    monkeypatch.setattr(sgm_vae, "nonlinearity", F.silu)
+    x = _input((2, 64, 8, 12))
+    if kind.startswith("resblock"):
+        block = _resblock()
+        first, skip = block.in_layers[2], block.skip_connection
+        emb = _input((1 if kind == "resblock-broadcast-embedding" else 2, 128), torch.contiguous_format, 1)
+    else:
+        block = _bf16_cl(sgm_vae.ResnetBlock(in_channels=64, out_channels=128, dropout=0.0, temb_channels=32))
+        first, skip = block.conv1, block.nin_shortcut
+        emb = _input((2, 32), torch.contiguous_format, 1) if kind == "vae-timestep" else None
+    with torch.no_grad():
+        expected = block(x, emb)  # scopes off, and conv_deferring_bias keeps the bias in a CPU convolution
+        assert deferred == [] and kernel == []
+        monkeypatch.setattr(folds, "conv_deferring_bias", defer)
+        if second_norm == "declined":
+            launch = nhwc._launch
+            monkeypatch.setattr(nhwc, "_launch", lambda *args: None if kernel else launch(*args))
+        nhwc.set_scopes("all")
+        actual = block(x, emb)
+    assert torch.equal(actual, expected)
+    assert deferred[0] is first and deferred[-1] is skip and len(kernel) == (1 if second_norm == "declined" else 2)
 
 
 def test_vae_resnet_block_with_another_nonlinearity_dispatches_each_norm_alone(kernel, monkeypatch):
@@ -717,3 +756,36 @@ def test_cuda_fused_blocks_match_the_torch_paths_and_replay_in_cuda_graphs(kerne
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, on)
+
+
+@needs_cuda
+@pytest.mark.parametrize("kind,channels,out_channels,size,batch", [
+    ("resblock", 640, 640, 64, 2), ("resblock", 320, 640, 64, 3), ("resblock", 2560, 1280, 40, 1),
+    ("vae", 256, 256, 256, 1), ("vae", 512, 256, 256, 1),
+])
+def test_cuda_deferred_convolution_biases_leave_the_blocks_bitwise_unchanged(kernels_on, monkeypatch, kind, channels, out_channels, size, batch):
+    """The NHWC forwards on real cuDNN convolutions, against the same kernels with the layout folds off: stock
+    convolutions that add their own bias, and ATen's skip sum."""
+    if not folds.openclaw_gb10_triton.torch_build_supported():
+        pytest.skip("requires the validated GB10 build")
+    x = random_activations((batch, channels, size, size), CL)
+    if kind == "resblock":
+        block, extra = sgm_openaimodel.ResBlock(channels, 1280, 0.0, out_channels=out_channels), random_activations((batch, 1280))
+    else:
+        block, extra = sgm_vae.ResnetBlock(in_channels=channels, out_channels=out_channels, dropout=0.0, temb_channels=0), None
+    block = randomize(block).eval().to("cuda", BF16).to(memory_format=CL)
+    conv_deferring_bias = folds.conv_deferring_bias
+    deferred = []
+
+    def track(conv, x):
+        y, bias = conv_deferring_bias(conv, x)
+        deferred.append(bias is not None)
+        return y, bias
+
+    monkeypatch.setattr(folds, "conv_deferring_bias", track)
+    fused = _run_block(block, (x, extra), kind == "resblock", "all")
+    assert sum(deferred) == (2 if channels == out_channels else 3)
+    monkeypatch.setattr(folds, "ENABLED", False)
+    separate = _run_block(block, (x, extra), kind == "resblock", "all")
+    assert sum(deferred) == (2 if channels == out_channels else 3)
+    assert torch.equal(fused, separate) and fused.stride() == separate.stride()
