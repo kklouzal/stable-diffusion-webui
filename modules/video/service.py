@@ -137,15 +137,21 @@ class VideoService:
         while True:
             task = self.next_task()
             if task == "stop":
-                unloads, self.unloads = self.unloads, []
+                with self.changed:
+                    unloads, self.unloads = self.unloads, []
                 self.engine.stop()
                 for done in unloads:
                     done.set()
             elif task == "prepare":
                 self.prepare()
             else:
-                with call_queue.gpu_turn(lambda job=task: setattr(job, "phase", "Waiting for a picture to finish")):
+                with call_queue.gpu_turn(lambda job=task: self.wait_for_picture(job)):
                     self.run(task)
+
+    def wait_for_picture(self, job: Job) -> None:
+        with self.changed:
+            if job.state == "waiting":
+                job.phase = "Waiting for a picture to finish"
 
     def prepare(self) -> None:
         """Has the engine ready before the first job needs it, 6 seconds that nobody then waits for."""
@@ -170,6 +176,7 @@ class VideoService:
         pictures, videos = self.engine.work / "input", self.engine.work / "output"
         try:
             self.engine.start()
+            self.engine_error = None
             names = []
             for image in job.images:
                 # named by content, so that the engine recognises a picture it has already encoded
@@ -193,7 +200,8 @@ class VideoService:
             job.error = str(exc) if isinstance(exc, JobFailed) else f"The video could not be made: {str(exc) or type(exc).__name__}"
         job.images = []
         for path in (*pictures.glob("*.png"), *videos.glob("*.mp4")):  # also what a cancelled job has left
-            path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # the engine's next start empties the folders in any case
+                path.unlink()
         with self.changed:
             job.state, job.finished = state, time.time()
 
@@ -241,8 +249,9 @@ class VideoService:
     def get_jobs(self) -> dict:
         with self.changed:
             jobs = [job.describe() for job in reversed(self.jobs.values())]
-        return {"jobs": jobs, "engine_running": self.engine.running, "engine_prepared": self.engine.prepared, "engine_error": self.engine_error,
-                "loaded_model": self.engine.model_id, "available_memory_gb": round(available_memory_gb(), 1)}
+        running = self.engine.running  # one that ended by itself holds nothing, whatever the worker still notes about it
+        return {"jobs": jobs, "engine_running": running, "engine_prepared": running and self.engine.prepared, "engine_error": self.engine_error,
+                "loaded_model": self.engine.model_id if running else None, "available_memory_gb": round(available_memory_gb(), 1)}
 
     def create_job(self, body: dict = Body(...)) -> dict:
         """The fields of modules/video/models.py VideoRequest, plus start_image and optionally end_image as base64."""
@@ -287,6 +296,7 @@ class VideoService:
             if any(job.active for job in self.jobs.values()):
                 raise HTTPException(status_code=409, detail="A video is being made; cancel it first")
             self.unloads.append(done)
+            self.expected = False  # else the engine would start again at once
             self.changed.notify_all()
         done.wait()
         return {"available_memory_gb": round(available_memory_gb(), 1)}
@@ -296,10 +306,15 @@ def install(api) -> VideoService:
     """Adds the routes to the webui's API and starts the worker."""
     from modules import paths_internal, shared
 
+    def setting(name: str):
+        """The options API may also store null or an empty text: the default then."""
+        value = getattr(shared.opts, name)
+        return shared.opts.get_default(name) if value in (None, "") else value
+
     root = Path(paths_internal.script_path)
     engine = Engine(program=root / "repositories" / "ComfyUI", models=Path(paths_internal.models_path) / "Video", work=root / "tmp" / "video",
-                    keep_free_gb=lambda: shared.opts.video_keep_free_gb)
-    service = VideoService(engine, output=root / shared.opts.outdir_img2vid_videos, idle_seconds=lambda: shared.opts.video_engine_idle_minutes * 60)
+                    keep_free_gb=lambda: setting("video_keep_free_gb"))
+    service = VideoService(engine, output=root / setting("outdir_img2vid_videos"), idle_seconds=lambda: setting("video_engine_idle_minutes") * 60)
     service.add_routes(api)
     threading.Thread(target=service.work, name="video", daemon=True).start()
     return service

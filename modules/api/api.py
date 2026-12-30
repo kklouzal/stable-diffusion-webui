@@ -955,7 +955,7 @@ class Api:
     @contextmanager
     def _gpu_turn(self):
         """The turn on the GPU for a picture or a training run, which hold queue_lock already: a video may have it.
-        Meanwhile /sdapi/v1/progress says so, and an interrupt ends the task as soon as its turn comes."""
+        Meanwhile /sdapi/v1/progress says so. An interrupt ends a generation or a training run as soon as its turn comes."""
         def on_wait():
             shared.state.textinfo = "Waiting for a video to finish"
 

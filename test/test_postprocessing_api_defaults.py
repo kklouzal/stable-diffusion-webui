@@ -365,6 +365,7 @@ def test_extras_single_response_allows_no_output_from_skipped_or_interrupted_run
         return {"image": req.image}
 
     api.queue_lock = Lock()
+    api._gpu_turn = Lock
     api.extras_single_image_api.__globals__.update(
         setUpscalers=fake_set_upscalers,
         decode_base64_to_image=lambda image: image,

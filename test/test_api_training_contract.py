@@ -3,14 +3,14 @@ from pathlib import Path
 
 
 class _Lock:
-    def __init__(self, events):
-        self.events = events
+    def __init__(self, events, name="lock"):
+        self.events, self.name = events, name
 
     def __enter__(self):
-        self.events.append("lock-enter")
+        self.events.append(f"{self.name}-enter")
 
     def __exit__(self, *exc):
-        self.events.append("lock-exit")
+        self.events.append(f"{self.name}-exit")
 
 
 def _training_api(events, fail=None):
@@ -76,6 +76,7 @@ def _training_api(events, fail=None):
     exec(compile(ast.fix_missing_locations(module), "modules/api/api.py", "exec"), namespace)
     api = namespace["Api"]()
     api.queue_lock = _Lock(events)
+    api._gpu_turn = lambda: _Lock(events, "gpu")
     return api
 
 
@@ -105,7 +106,9 @@ def test_train_endpoints_report_their_own_kind_and_end_state_once():
         "lock-enter",
         ("begin", "train_hypernetwork"),
         "undo-optimizations",
+        "gpu-enter",
         ("train_hypernetwork", {"steps": 1}, 0),  # loaded hypernetworks are dropped before training
+        "gpu-exit",
         ("to", "cond_stage_model", "gpu"),
         ("to", "first_stage_model", "gpu"),
         "apply-optimizations",
@@ -115,7 +118,7 @@ def test_train_endpoints_report_their_own_kind_and_end_state_once():
 
     events.clear()
     assert api.train_embedding({"steps": 1}) == ("train", "train embedding complete: filename: /train_embedding.pt error: None")
-    assert events == ["lock-enter", ("begin", "train_embedding"), "undo-optimizations", ("train_embedding", {"steps": 1}, 0), "apply-optimizations", "end", "lock-exit"]
+    assert events == ["lock-enter", ("begin", "train_embedding"), "undo-optimizations", "gpu-enter", ("train_embedding", {"steps": 1}, 0), "gpu-exit", "apply-optimizations", "end", "lock-exit"]
 
     # A training failure is reported in the completion message; the devices and optimizations are still restored.
     events = []

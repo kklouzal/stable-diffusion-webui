@@ -2,7 +2,6 @@
 import base64
 import io
 import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -215,6 +214,7 @@ def test_an_engine_that_cannot_start_early_says_why_and_the_next_job_tries_again
     assert "Not enough free memory" in eventually(lambda: video.get("jobs")["engine_error"], "the reason")
     video.free_gb = 100.0
     assert video.end(video.make())["state"] == "done"
+    assert video.get("jobs")["engine_error"] is None
 
 
 def test_changing_the_model_keeps_the_engine(video):
@@ -281,6 +281,52 @@ def test_a_crashed_engine_fails_its_job_and_the_next_one_runs(video):
     assert video.end(following)["state"] == "done"
 
 
+def test_an_engine_that_ends_while_idle_holds_nothing_any_more(video):
+    assert video.end(video.make())["state"] == "done"
+    video.engine.process.kill()
+    eventually(lambda: not video.get("jobs")["engine_running"], "the engine to end")
+    assert video.get("jobs")["loaded_model"] is None
+    assert video.end(video.make())["state"] == "done"
+
+
+def test_a_file_that_cannot_be_removed_does_not_end_the_worker(video, monkeypatch):
+    unlink = Path.unlink
+
+    def refuse(path, missing_ok=False):
+        if path.suffix == ".png":
+            raise PermissionError(path)
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert [video.end(job)["state"] for job in (video.make(), video.make())] == ["done", "done"]
+
+
+def test_a_job_cancelled_as_it_begins_to_wait_stays_cancelled(video):
+    running = video.make("slow")
+    video.until(running, "running")
+    waiting = video.service.job(video.make())
+    assert video.post(f"jobs/{waiting.id}/cancel").json()["job"]["phase"] == "Cancelled"
+    video.service.wait_for_picture(waiting)
+    assert (waiting.state, waiting.phase) == ("cancelled", "Cancelled")
+    assert video.end(running)["state"] == "done"
+
+
+def test_an_unload_outdates_an_earlier_wish_for_a_video(video, monkeypatch):
+    video.prepared()
+    preparing, go_on = threading.Event(), threading.Event()
+    monkeypatch.setattr(video.engine, "prepare", lambda model: preparing.set() or go_on.wait(15))
+    video.get("models")
+    assert preparing.wait(5)
+    video.get("models")  # while the worker is busy with the wish before
+    unloading = threading.Thread(target=video.post, args=("unload",))
+    unloading.start()
+    eventually(lambda: video.service.unloads, "the request to unload")
+    preparing.clear()
+    go_on.set()
+    unloading.join(15)
+    assert not preparing.wait(1) and not video.engine.running
+
+
 def test_unload_stops_the_engine_but_not_a_video(video):
     job = video.make("slow")
     video.until(job, "running")
@@ -336,3 +382,14 @@ def test_a_picture_behind_a_video_says_so(initialize):
     release.set()
     picture_thread.join(5)
     assert seen == [None]
+
+
+def test_settings_without_a_value_mean_the_default(initialize, monkeypatch):
+    from modules import sd_models, shared  # noqa: F401
+    from modules.video import service
+
+    for name in ("video_engine_idle_minutes", "video_keep_free_gb", "outdir_img2vid_videos"):  # null is a value the options API takes
+        monkeypatch.setitem(shared.opts.data, name, None)
+    installed = service.install(FastAPI())
+    assert (installed.idle_seconds(), installed.engine.keep_free_gb()) == (600, 20)
+    assert installed.output.name == "img2vid-videos"

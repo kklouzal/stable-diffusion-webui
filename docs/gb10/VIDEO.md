@@ -9,7 +9,7 @@ pictures share one queue for the GPU. The controller's **img2vid** tab uses it.
 | --- | --- |
 | `GET /sdapi/v1/video/models` | The models, with their limits and settings. Also has the engine started, because a video is probably wanted soon |
 | `POST /sdapi/v1/video/jobs` | Queues a video: the fields of `VideoRequest` in `modules/video/models.py`, `start_image` and optionally `end_image` as base64 |
-| `GET /sdapi/v1/video/jobs` | All jobs since the start with their progress, and the engine's state |
+| `GET /sdapi/v1/video/jobs` | The jobs since the start (the newest 50) with their progress, and the engine's state |
 | `POST /sdapi/v1/video/jobs/{id}/cancel` | Cancels a waiting or running job |
 | `GET /sdapi/v1/video/jobs/{id}/file` | The finished video |
 | `POST /sdapi/v1/video/unload` | Stops the engine now, which returns its memory |
@@ -18,7 +18,9 @@ A refused request gives 400, 404 or 409 with the reason for the user in `detail`
 
 **One GPU, one turn.** A picture (also upscaling and training) and a video never run at the same time; each gets its turn in
 the order it came (`gpu_turn` in `modules/call_queue.py`). While a picture waits, `/sdapi/v1/progress` has "Waiting for a video
-to finish" as its `textinfo`. Settings can be changed during a video.
+to finish" as its `textinfo`. Settings can be changed during a video, but not while a picture waits for it: like a running
+picture, a waiting one holds up settings changes and whatever else takes `queue_lock`. An interrupt ends a waiting picture only
+when its turn comes.
 
 Videos go to `outputs/img2vid-videos/<day>/` as H.264 MP4 with AAC sound, each with a `.json` of the settings that made it.
 
@@ -35,8 +37,8 @@ Settings, under "Video" and "Paths for saving": `video_engine_idle_minutes` (10)
 | `modules/video/speed/` | The engine's one custom node: GPU kernels and other replacements for its slow parts, see [Speed](#speed) |
 | `docker/requirements-video-engine.txt`, `check-video-packages.py` | The packages that only the engine needs, and the build's check that they fit the rest of the image |
 
-The engine is ComfyUI at the commit pinned in the `Dockerfile` (`repositories/ComfyUI`), without its web page and reachable from
-the container only. The webui runs it as a child process for two reasons: it needs newer versions of some packages than the
+The engine is ComfyUI at the commit pinned in the `Dockerfile` (`repositories/ComfyUI`), without its web page. It listens on a
+free port of 127.0.0.1, which with host networking other programs on the GB10 can reach too. The webui runs it as a child process for two reasons: it needs newer versions of some packages than the
 webui, and its end returns all of its memory. It starts when someone opens the tab, and stops ten minutes after the last video.
 A crash of the engine fails its job, not the webui, and when the machine runs out of memory the system ends the engine first.
 
