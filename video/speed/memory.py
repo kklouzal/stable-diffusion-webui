@@ -1,0 +1,78 @@
+"""Fewer and faster copies on a machine where the GPU shares the ordinary memory.
+
+A GPU copy that starts in a memory page already in use and runs into untouched ones takes a fault for every 4 KB: 0.14 GB/s instead of 50.  PyTorch's
+allocator keeps a header in front of every block, so that is what each copy into a new block does.  Moving something "off the GPU" frees nothing here either.
+
+What CUDA reports as free leaves out the system's file cache, which it gives back on demand and which here holds the model files.  Going by that figure the
+engine throws out models that would have fitted.
+"""
+import dataclasses
+
+import comfy.model_management
+import comfy.sd1_clip
+import comfy.system_memory
+import torch
+from comfy.cli_args import args
+from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
+from comfy_kitchen.tensor.base import BaseLayoutParams
+
+from . import native
+
+
+def touched(t):
+    """Makes an ordinary-memory tensor's pages exist, 15 ms per GB."""
+    return t.zero_()
+
+
+class _Memory:
+    """comfy.model_management as the text encoders see it: their results, all layers of a 12 billion parameter model, stay on the GPU that reads them next."""
+    intermediate_device = staticmethod(comfy.model_management.get_torch_device)
+
+    def __getattr__(self, name):
+        return getattr(comfy.model_management, name)
+
+
+_free_memory = comfy.model_management.get_free_memory
+
+
+def get_free_memory(dev=None, torch_free_too=False):
+    """What the engine may still use: available memory less what it must leave (--vram-headroom, and a sixteenth of the machine's memory of its own accord)."""
+    free, inside = _free_memory(dev, True)
+    dev = dev or comfy.model_management.get_torch_device()
+    if getattr(dev, "type", "") == "cuda":
+        leave = args.vram_headroom * 2**30 + comfy.model_management.get_total_memory(dev) / 16
+        free = max(0, int(comfy.system_memory.virtual_memory_available() - leave)) + inside
+    return (free, inside) if torch_free_too else free
+
+
+_decode = MiniMaxH3VideoVAE.decode
+
+
+def decode(self, z, output_buffer=None):
+    """The decoder writes its pictures piece by piece into a channels-first clip, each through a temporary copy; so let it do that on the GPU."""
+    if output_buffer is None or output_buffer.device == z.device:
+        return _decode(self, z, output_buffer)
+    return touched(output_buffer).copy_(_decode(self, z, torch.empty_like(output_buffer, device=z.device)))
+
+
+_copy_from = BaseLayoutParams.copy_from
+
+
+def copy_from(self, src, non_blocking=False):
+    """A weight's scales, on their way to the GPU.  Waiting for each copy would also wait for the disk and for all work queued so far."""
+    pairs = [(getattr(self, name), getattr(src, name)) for name in self._tensor_fields()]
+    if any(not to.is_cuda or source.is_cuda or to.dtype != source.dtype or to.shape != source.shape or not to.is_contiguous() or not source.is_contiguous() for to, source in pairs):
+        return _copy_from(self, src, non_blocking)
+    for to, source in pairs:
+        native.upload(to, source)
+    for field in dataclasses.fields(self):
+        if field.name not in self._tensor_fields():
+            object.__setattr__(self, field.name, getattr(src, field.name))
+
+
+def install():
+    comfy.model_management.get_free_memory = get_free_memory
+    comfy.model_management.vae_offload_device = comfy.model_management.get_torch_device
+    comfy.sd1_clip.model_management = _Memory()
+    MiniMaxH3VideoVAE.decode = decode
+    BaseLayoutParams.copy_from = copy_from

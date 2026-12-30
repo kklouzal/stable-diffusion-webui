@@ -358,7 +358,7 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
         }
         graph |= stage("sample2", [["start_full", 0], ["sample_parts", 1]], LTX_STAGE_2, request.seed, *text)
         video, audio = ["sample2_parts", 0], ["sample2_parts", 1]
-    graph["frames"] = _node("VAEDecodeTiled", samples=video, vae=["video_vae", 0], tile_size=512, overlap=64, temporal_size=64, temporal_overlap=16)
+    graph["frames"] = _node("SpeedVideoDecode", samples=video, vae=["video_vae", 0])
     if request.keep_sound:
         graph["sound"] = _node("LTXVAudioVAEDecode", samples=audio, audio_vae=["audio_vae", 0])
     return graph | _output(request, ["frames", 0], ["sound", 0], prefix)

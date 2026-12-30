@@ -9,6 +9,7 @@ import binascii
 import collections
 import contextlib
 import datetime
+import hashlib
 import io
 import json
 import logging
@@ -54,9 +55,20 @@ class Cancelled(Exception):
     pass
 
 
-def available_memory_gb() -> float:
+def memory_gb(entry: str) -> float:
     with open("/proc/meminfo") as f:
-        return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) / 2**20
+        return next(int(line.split()[1]) for line in f if line.startswith(entry + ":")) / 2**20
+
+
+def available_memory_gb() -> float:
+    return memory_gb("MemAvailable")
+
+
+def drop_file_cache() -> None:
+    """The engine reads model files past the system's file cache.  What a download or a copy has left of them there would only delay its requests for memory."""
+    for path in {MODEL_ROOT / name for model in MODELS.values() for name in model.files}:
+        with contextlib.suppress(FileNotFoundError), open(path, "rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 def memory_to_leave(free_gb: float) -> float:
@@ -108,13 +120,16 @@ class Engine:
         for name in ("input", "output", "temp", "user"):
             shutil.rmtree(RUN_ROOT / name, ignore_errors=True)
             (RUN_ROOT / name).mkdir(parents=True)
+        await asyncio.to_thread(drop_file_cache)
         self.process = await asyncio.create_subprocess_exec(
             "python", str(ENGINE_ROOT / "main.py"), "--listen", "127.0.0.1", "--port", str(ENGINE_PORT),
             "--models-directory", str(MODEL_ROOT), "--input-directory", str(RUN_ROOT / "input"),
             "--output-directory", str(RUN_ROOT / "output"), "--temp-directory", str(RUN_ROOT / "temp"),
             "--user-directory", str(RUN_ROOT / "user"), "--front-end-root", "/opt/video/no-web-page",
-            "--disable-all-custom-nodes", "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
-            "--vram-headroom", f"{memory_to_leave(free_gb):.1f}",
+            "--disable-all-custom-nodes", "--whitelist-custom-nodes", "gb10_speed",
+            "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
+            # the engine leaves another sixteenth of the machine's memory of its own accord
+            "--vram-headroom", f"{max(0.0, memory_to_leave(free_gb) - memory_gb('MemTotal') / 16):.1f}",
             "--database-url", "sqlite:///:memory:", cwd=RUN_ROOT, start_new_session=True)
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
         deadline = time.monotonic() + ENGINE_READY_SECONDS
@@ -271,11 +286,12 @@ class Service:
             if job.cancel_requested:
                 raise Cancelled
             names = []
-            for index, image in enumerate(job.images):
+            for image in job.images:
                 if image is None:
                     names.append(None)
                     continue
-                name = f"{job.id}-{index}.png"
+                # named by content, so that the engine recognises a picture it has already encoded
+                name = f"{hashlib.sha256(image.tobytes() + str(image.size).encode()).hexdigest()[:32]}.png"
                 await asyncio.to_thread(image.save, RUN_ROOT / "input" / name, compress_level=1)
                 names.append(name)
             self.engine.model_id = job.request.model.id
@@ -293,7 +309,7 @@ class Service:
         finally:
             job.finished = time.time()
             job.images = []
-            for path in (RUN_ROOT / "input").glob(f"{job.id}-*"):
+            for path in (RUN_ROOT / "input").glob("*.png"):
                 path.unlink(missing_ok=True)
 
     @staticmethod

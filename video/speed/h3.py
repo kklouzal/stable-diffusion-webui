@@ -1,0 +1,68 @@
+"""MiniMax-H3's transformer block on the fused kernels.
+
+The formulas are those of comfy.ldm.minimax.model.DiTBlock.  Its tokens come in segments (text, start picture, sound, video), each with its own row of the
+modulation table; here a token carries its row's number instead, so one pass covers them all.
+"""
+import comfy.model_management
+import comfy.quant_ops
+import torch
+from comfy.ldm.minimax import model
+from comfy.ops import CastBiasWeightContext
+
+from . import native
+from .ltx import attend
+from .weights import project, rotated_int8
+
+Block = model.DiTBlock
+_before = Block.forward
+_rows = {}
+
+
+def rows_of(segments, tokens, device):
+    """Row of the modulation table for every token.  The list of segments is made once per model call."""
+    if _rows.get("of") is not segments:
+        row = torch.empty(tokens, dtype=torch.int32, device=device)
+        for a, b, index in segments:
+            row[a:b] = index
+        _rows.update(of=segments, row=row)
+    return _rows["row"]
+
+
+def fits(block, x, rope_freqs, attention, options):
+    if not hasattr(block, "_speed_fits"):
+        attn, mlp = block.attn, block.mlp
+        block._speed_fits = attn.head_dim == 128 and attn.heads * attn.head_dim % 256 == 0 and all(rotated_int8(layer) and layer.bias is None for layer in (attn.qkv_proj, attn.out_proj, mlp.fc1, mlp.fc2))
+    return (block._speed_fits and type(block) is Block and attention is None and rope_freqs is not None and x.is_cuda and x.dim() == 2 and x.dtype == torch.bfloat16 and not torch.is_grad_enabled()
+            and not options.get("torus") and "optimized_attention_override" not in options)
+
+
+def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+    if not fits(self, x, rope_freqs, attention, transformer_options):
+        return _before(self, x, t_emb, mod_segments, rope_freqs, transformer_options, attention)
+    x = x.contiguous()
+    row = rows_of(mod_segments, x.shape[0], x.device)
+    shift1, scale1, gate1, shift2, scale2, gate2 = (t.to(x.dtype).contiguous() for t in self.adaln_proj(t_emb))
+    attn, inner = self.attn, self.attn.heads * 128
+
+    with CastBiasWeightContext(self.norm1, x, offloadable=True) as (weight, _):
+        q8, s = native.quantize(x, norm_eps=self.norm1.eps, weight=weight, scale=scale1, shift=shift1, row=row)
+    q, k, v = project(attn.qkv_proj, q8, s, x).split(inner, dim=-1)
+    del q8, s
+    heads = lambda t: t.view(1, x.shape[0], attn.heads, 128)
+    cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device)
+    comfy.quant_ops.ck.rms_rope_split_half_(heads(q), heads(k), rope_freqs, cast(attn.q_norm), cast(attn.k_norm), epsilon=attn.q_norm.eps, rot_dim=rope_freqs.shape[-3] * 2)
+    out = attend(q, k, v, attn.heads)
+    del q, k, v
+    q8, s = native.quantize(out)
+    del out
+    project(attn.out_proj, q8, s, x, residual=x, gate=gate1, row=row)
+
+    with CastBiasWeightContext(self.norm2, x, offloadable=True) as (weight, _):
+        q8, s = native.quantize(x, norm_eps=self.norm2.eps, weight=weight, scale=scale2, shift=shift2, row=row)
+    q8, s = native.quantize(project(self.mlp.fc1, q8, s, x, act="swiglu"))
+    project(self.mlp.fc2, q8, s, x, residual=x, gate=gate2, row=row)
+    return x
+
+
+def install():
+    Block.forward = forward

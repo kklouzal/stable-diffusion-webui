@@ -1,0 +1,118 @@
+"""The GPU kernels in kernels.so.  They run on the current CUDA stream, take raw pointers and return a CUDA error number, 0 when all is well."""
+import ctypes
+import pathlib
+
+import torch
+
+_P, _I, _L, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
+_lib = ctypes.CDLL(str(pathlib.Path(__file__).with_name("kernels.so")))
+LOG2_E = 1.4426950408889634
+
+
+class _Attention(ctypes.Structure):
+    _fields_ = [(n, _P) for n in "qkvo"] + [(n, _I) for n in ("rows_q", "rows_k", "heads")] + [(n, _L) for n in ("step_q", "step_k", "step_v", "step_o", "step_head")] + [("scale_log2", _F)]
+
+
+class _Quant(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("x", "weight", "scale", "shift", "heads", "head_bias", "row", "gates", "q", "s")] + [("n", _L), ("width", _I), ("act", _I), ("head", _I), ("eps", _F)]
+
+
+class _Product(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I)]
+
+
+class _Before(ctypes.Structure):
+    _fields_ = [(n, _P) for n in "x context q k v wc bc wq bq modulation q_norm k_norm rope_t rope_h rope_w".split()] + [(n, _I) for n in ("first", "height", "width", "ring")]
+
+
+class _After(ctypes.Structure):
+    _fields_ = [(n, _P) for n in "x out wp bp w_gate w_up w_down modulation".split()]
+
+
+class _Rope(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("tab", _P * 3), ("pos", _P * 3), ("n", _L), ("width", _I), ("head", _I), ("skip", _I), ("eps", _F)]
+
+
+def call(name, *args):
+    error = getattr(_lib, name)(*args, _P(torch.cuda.current_stream().cuda_stream))
+    if error:
+        raise RuntimeError(f"{name}: CUDA error {error}")
+
+
+def read(fd, offset, size, to, stream):
+    """Queues a piece of a file for the GPU, on a stream given by its handle; work queued on it afterwards finds the data."""
+    error = _lib.vb_read(fd, ctypes.c_size_t(offset), ctypes.c_size_t(size), _P(to), _P(stream))
+    if error:
+        raise RuntimeError(f"vb_read: CUDA error {error}")
+
+
+def upload(to, source):
+    """to.copy_(source) for a contiguous tensor in ordinary memory, without waiting for the GPU."""
+    call("vb_upload", _P(to.data_ptr()), _P(source.data_ptr()), ctypes.c_size_t(source.nbytes))
+
+
+def ptr(t):
+    return None if t is None else t.data_ptr()
+
+
+def attention(q, k, v, scale=None):
+    """Dense attention over [tokens, heads, 128] bf16 tensors (any row stride, one head stride)."""
+    n, heads, dim = q.shape
+    out = torch.empty(n, heads, dim, dtype=q.dtype, device=q.device)
+    call("vb_att", ctypes.byref(_Attention(ptr(q), ptr(k), ptr(v), ptr(out), n, k.shape[0], heads, q.stride(0), k.stride(0), v.stride(0), out.stride(0), dim,
+                                              (dim ** -0.5 if scale is None else scale) * LOG2_E)))
+    return out
+
+
+ACT = {None: 1, "gelu_tanh": 2, "swiglu": 3}
+
+
+def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, row=None, heads=None, gates=None):
+    """[n, K] bf16 -> rotated int8 [n, K] and its scale [n, 1].
+
+    With norm_eps the row is normalised first: y = rms_norm(x) * weight * (1 + scale[row]) + shift[row].  heads = (weight [32, K], bias) then also returns
+    the 32 gates 2 sigmoid(y @ weight.T + bias) as [n, 32]; given back as gates, each multiplies its head's part of x.
+    """
+    n, width = x.shape
+    width //= 2 if act == "swiglu" else 1
+    q, s = torch.empty(n, width, dtype=torch.int8, device=x.device), torch.empty(n, 1, dtype=torch.float32, device=x.device)
+    head, head_bias = None, None
+    if heads is not None:  # in the order in which the kernel's threads hold a row
+        head, head_bias = heads[0].reshape(32, -1, 16, 16).transpose(2, 3).contiguous(), heads[1]
+        gates = torch.empty(n, 32, dtype=torch.float32, device=x.device)
+    call("vb_quant", ctypes.byref(_Quant(ptr(x), ptr(weight), ptr(scale), ptr(shift), ptr(head), ptr(head_bias), ptr(row), ptr(gates), ptr(q), ptr(s), n, width,
+                                         ACT[act] if norm_eps is None else 0, 0 if gates is None else width // gates.shape[1], norm_eps or 0.0)))
+    return (q, s) if heads is None else (q, s, gates)
+
+
+def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0):
+    """RMS norm over the whole row and the split-half rotary embedding, in place on [n, K] bf16."""
+    pad = lambda ts: (_P * 3)(*([ptr(t) for t in ts] + [None] * (3 - len(ts))))
+    call("vb_norm_rope", ctypes.byref(_Rope(ptr(x), ptr(weight), ptr(x), pad(tables), pad(positions), x.shape[0], x.shape[1], head, skip, eps)))
+    return x
+
+
+def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None):
+    """int8 q @ weight.T with its scales and bias, as bf16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
+
+    With a residual: residual + gate[row] * product, written over the residual.
+    """
+    width = weight.shape[0] // (2 if act == "swiglu" else 1)
+    out = torch.empty(q.shape[0], width, dtype=torch.bfloat16, device=q.device) if residual is None else residual
+    call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
+                                           int(weight_scale.numel() > 1), 8 if q.shape[1] >= 8192 else 10, 0 if act is None else ACT[act])))
+    return out
+
+
+def neighbours(q, k, v, out, size, heads, frames, window, ring=0, q_ring=0, scale=1.0):
+    """3D neighbourhood attention with heads of 64 for the queries of some frames; windows shift inwards at the edges.  With a ring, k and v hold only that
+    many frames (frame t at t % ring); with q_ring so does q."""
+    call("vb_na", *(_P(ptr(t)) for t in (q, k, v, out)), *size, heads, *frames, ring or size[0], *window, _F(scale), q_ring)
+
+
+def decoder_before(tokens, **fields):
+    call("vb_pre", ctypes.byref(_Before(**fields)), _L(tokens))
+
+
+def decoder_after(tokens, **fields):
+    call("vb_post", ctypes.byref(_After(**fields)), _L(tokens))

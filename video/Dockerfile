@@ -10,6 +10,11 @@ RUN git init -q /src && cd /src \
     && git checkout -q FETCH_HEAD && test "$(git rev-parse HEAD)" = "${COMFYUI_COMMIT}" \
     && rm -rf .git tests tests-unit script_examples blueprints docs custom_nodes/* models input output
 
+FROM ${BASE_IMAGE} AS kernels
+COPY speed/build.sh /speed/
+COPY speed/kernels /speed/kernels
+RUN /speed/build.sh /kernels.so
+
 FROM ${BASE_IMAGE}
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt check-base.py /opt/video-build/
@@ -21,7 +26,8 @@ RUN groupadd --gid 2323 a1111 && useradd --uid 2323 --gid 2323 --create-home --s
     && install -d -o 2323 -g 2323 /opt/video /opt/video/run && install -d /opt/video/no-web-page \
     && echo 'No web page here.' > /opt/video/no-web-page/index.html
 COPY --from=engine-source /src /opt/video/engine
-RUN install -d -o 2323 -g 2323 /opt/video/engine/custom_nodes
+COPY speed/*.py /opt/video/engine/custom_nodes/gb10_speed/
+COPY --from=kernels /kernels.so /opt/video/engine/custom_nodes/gb10_speed/
 COPY models.py service.py /opt/video/
 USER 2323:2323
 WORKDIR /opt/video
