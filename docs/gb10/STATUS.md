@@ -2,7 +2,7 @@
 
 ## Mission
 
-Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch base. That means:
+Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with, on the NVIDIA NGC PyTorch base. That means:
 
 - keep the repo reviewable
 - keep the NGC-tuned framework stack protected
@@ -10,12 +10,16 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 
 ## Production (checked 2026-12-30)
 
-- `gb10-a1111-latest` runs image `9bc301cde2ef`, tagged `local/gb10-a1111:video-2a71370e`: source `2a71370e` on digest-pinned
-  NGC PyTorch 26.11, deployed 2026-12-30. It makes pictures and videos behind one API and one queue ([VIDEO.md](VIDEO.md)); the
-  separate container `gb10-a1111-video` of 2026-12-29 is gone.
-- Rollback image: `local/gb10-a1111:nhwc-f5ef3647`, without video. Run `gb10/run.sh` with that `IMAGE_TAG`; the owned extensions
-  are the same in both. The controller then needs `9432c00` for a working img2vid tab together with the old video container
-  (image `local/gb10-a1111-video:e8c86b3d`, started by `gb10/video-run.sh` of commit `44782bbf`); pictures work with either.
+- `gb10-a1111-latest` runs image `4a438de16d27`, tagged `local/gb10-a1111:controller-532dcf29`: source `532dcf29` on
+  digest-pinned NGC PyTorch 26.11, deployed 2026-12-30. It makes pictures and videos behind one API and one queue
+  ([VIDEO.md](VIDEO.md)), and since this deployment it also runs the page people use them with ([CONTROLLER.md](CONTROLLER.md)).
+- The page was a project of its own before, run by the host's user service `a1111-controller.service`. The service is
+  disabled; its checkout and its saved data are still there. The data was copied to `/opt/gb10/stable-diffusion/Controller`, and
+  its thumbnails to `/opt/gb10/stable-diffusion/GalleryThumbnails`. `/opt/gb10/stable-diffusion/Gallery` is a link to the pictures,
+  mounted read-only.
+- Rollback image: `local/gb10-a1111:video-2a71370e`, the same without the page. Run `gb10/run.sh` with that `IMAGE_TAG`, then
+  `systemctl --user enable --now a1111-controller.service`; the old page starts with its data of 2026-12-30. The owned extensions
+  are the same in both. Older: `local/gb10-a1111:nhwc-f5ef3647`, without video too; the old page's img2vid tab does not work with it.
 - To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead ([layout retry](notes/layout-retry-2026-12-29.md)).
 - The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, does not exist: until it does, set
   `IMAGE_TAG`.
