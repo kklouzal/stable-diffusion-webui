@@ -81,10 +81,10 @@ ACT = {None: 1, "gelu_tanh": 2, "swiglu": 3}
 def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, row=None, heads=None, gates=None):
     """[n, K] bf16 or fp16 -> rotated int8 [n, K] and its scale [n, 1].
 
-    With norm_eps the row is normalised first: y = rms_norm(x) * weight * (1 + scale[row]) + shift[row].  heads = (weight [32, K], bias) then also returns
+    With norm_eps the row is normalised first: y = rms_norm(x) * weight * (1 + scale[row]) + shift[row]; without it, but with a scale, y = x * (1 + scale[row]) + shift[row].  heads = (weight [32, K], bias) then also returns
     the 32 gates 2 sigmoid(y @ weight.T + bias) as [n, 32]; given back as gates, each multiplies its head's part of x.
     """
-    n, width = x.shape
+    (n, width), x = x.shape, x.contiguous()
     width //= 2 if act == "swiglu" else 1
     q, s = torch.empty(n, width, dtype=torch.int8, device=x.device), torch.empty(n, 1, dtype=torch.float32, device=x.device)
     head, head_bias = None, None
@@ -92,7 +92,7 @@ def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, ro
         head, head_bias = heads[0].contiguous(), heads[1]
         gates = torch.empty(n, 32, dtype=torch.float32, device=x.device)
     call("vb_quant", ctypes.byref(_Quant(ptr(x), ptr(weight), ptr(scale), ptr(shift), ptr(head), ptr(head_bias), ptr(row), ptr(gates), ptr(q), ptr(s), n, width,
-                                         ACT[act] if norm_eps is None else 0, 0 if gates is None else width // gates.shape[1], norm_eps or 0.0, x.dtype == torch.float16)))
+                                         ACT[act] if norm_eps is None and scale is None else 0, 0 if gates is None else width // gates.shape[1], -1.0 if norm_eps is None else norm_eps, x.dtype == torch.float16)))
     return (q, s) if heads is None else (q, s, gates)
 
 

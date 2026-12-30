@@ -12,7 +12,7 @@ namespace vb {
 constexpr int TH = 128;
 __device__ __forceinline__ float f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
-struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; };  // half: fp16 instead of bf16
+struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; };  // half: fp16 instead of bf16; eps below 0: the row keeps its size
 // act: 0 norm + modulation, 1 as is, 2 tanh GELU, 3 SwiGLU
 using BF = __nv_bfloat16;
 struct Rope { const BF *x, *weight; BF* o; const float2* tab[3]; const int* pos[3]; long n; int K, D, skip; float eps, gain; };
@@ -86,7 +86,7 @@ template<class E, int U, int R> __global__ void quant_norm(const __grid_constant
     for (int k = 0; k < U; ++k) { const int u = t + k * TH; if (u < units) { take(y + 16 * k, x + 16 * u);
       #pragma unroll
       for (int i = 0; i < 16; ++i) sum += y[16 * k + i] * y[16 * k + i]; } }
-    const float inv = rsqrtf(all<false>(sum, red) / p.K + p.eps); const long m = p.row ? (long)p.row[n + r] * p.K : 0;
+    const float inv = p.eps < 0 ? 1.f : rsqrtf(all<false>(sum, red) / p.K + p.eps); const long m = p.row ? (long)p.row[n + r] * p.K : 0;
     #pragma unroll
     for (int k = 0; k < U; ++k) { const int u = t + k * TH; if (u < units) { float f[16], *w = y + 16 * k;
       #pragma unroll
