@@ -50,12 +50,14 @@ struct Reader {
   }
   cudaError_t release() { auto t = taken.front(); taken.pop_front(); used -= t.bytes; if (!t.copied) return cudaSuccess; events.push_back(t.copied); return cudaEventSynchronize(t.copied); }
 
-  // A stretch of the ring that begins on a page, once the copies that used it before are done.
+  // A stretch of the ring that begins on a page, once the copies that used it before are done.  It never runs over the ring's end: what is left there stays unused.
   cudaError_t take(size_t span, char** at) {
     if (span > RING) return cudaErrorInvalidValue; if (auto e = start()) return e;
-    const size_t gap = head + span > RING ? RING - head : 0;
-    while (used + gap + span > RING) if (auto e = release()) return e;
-    *at = ring + (gap ? 0 : head); head = *at - ring + span; used += gap + span; taken.push_back({gap + span, nullptr}); return cudaSuccess;
+    bool wrap = head + span > RING; size_t gap = wrap ? RING - head : 0;  // the gap is 0 also when the ring is filled to its very end
+    while (used && (used + gap + span > RING || taken.size() >= WORDS)) if (auto e = release()) return e;  // no more stretches than words: a word serves one request at a time
+    if (!used) { wrap = true; gap = 0; }
+    if (wrap) head = 0;
+    *at = ring + head; head += span; used += gap + span; taken.push_back({gap + span, nullptr}); return cudaSuccess;
   }
   cudaError_t copy(void* to, const char* from, size_t bytes, cudaStream_t stream) {  // out of the stretch taken last
     if (auto e = cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream)) return e;
