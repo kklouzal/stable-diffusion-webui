@@ -194,7 +194,7 @@ def test_an_engine_started_early_starts_anew_when_memory_has_become_scarce(video
     early, video.free_gb = video.engine.process, 36.0
     assert video.end(video.make())["state"] == "done"
     assert video.engine.process is not early
-    assert video.engine.leaves_gb == 12.0
+    assert video.engine.leaves_gb == pytest.approx(12, abs=0.2)  # with the little the first engine held
 
 
 def test_an_engine_started_early_sets_up_the_model_used_last(video):
