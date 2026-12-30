@@ -66,9 +66,9 @@ class Rotary:
             matrix._speed_rotary = cls(matrix)
         return matrix._speed_rotary
 
-    def apply(self, x, norm):
+    def apply(self, x, norm, gain=1.0):
         with CastBiasWeightContext(norm, x, offloadable=True) as (weight, _):
-            return native.norm_rope(x, weight, norm.eps, self.head, self.tables, self.positions, self.skip)
+            return native.norm_rope(x, weight, norm.eps, self.head, self.tables, self.positions, self.skip, gain)
 
 
 def heads(attn):
@@ -80,10 +80,10 @@ def attn_device(attn):
     return comfy.model_management.get_torch_device()
 
 
-def attend(q, k, v, count):
-    """[tokens, count * dim] -> the same, through the engine's attention entry."""
+def attend(q, k, v, count, scale=native.UNIT):
+    """[tokens, count * dim] -> the same, through the engine's attention entry.  The queries carry native.fold(dim), or the scale is None."""
     split = lambda t: t.view(1, t.shape[0], count, -1).transpose(1, 2)
-    return av_model.comfy.ops.scaled_dot_product_attention(split(q), split(k), split(v), attn_mask=None, dropout_p=0.0, is_causal=False)[0].transpose(0, 1).reshape(q.shape[0], -1)
+    return av_model.comfy.ops.scaled_dot_product_attention(split(q), split(k), split(v), attn_mask=None, dropout_p=0.0, is_causal=False, scale=scale)[0].transpose(0, 1).reshape(q.shape[0], -1)
 
 
 def close(attn, out, gates, stream, gate, row):
@@ -124,7 +124,7 @@ def forward(self, x, v_context=None, a_context=None, attention_mask=None, v_time
     q8, s, gates = native.quantize(stream, norm_eps=EPS, scale=scale1, shift=shift1, row=row, heads=heads(attn))
     q, k, v = (project(layer, q8, s, stream) for layer in (attn.to_q, attn.to_k, attn.to_v))
     del q8, s
-    out = attend(turn.apply(q, attn.q_norm), turn.apply(k, attn.k_norm), v, attn.heads)
+    out = attend(turn.apply(q, attn.q_norm, native.fold(attn.dim_head)), turn.apply(k, attn.k_norm), v, attn.heads)
     del q, k, v
     close(attn, out, gates, stream, gate1, row)
     # video: text
@@ -134,7 +134,7 @@ def forward(self, x, v_context=None, a_context=None, attention_mask=None, v_time
     shift, scale = (self.prompt_scale_shift_table[None, None].to(device=stream.device, dtype=stream.dtype) + v_prompt_timestep.reshape(1, v_prompt_timestep.shape[1], 2, -1)).unbind(dim=2)
     words = v_context * (1 + scale) + shift
     with CastBiasWeightContext(attn.q_norm, q, offloadable=True) as (weight, _):
-        native.norm_rope(q, weight, attn.q_norm.eps, attn.dim_head)
+        native.norm_rope(q, weight, attn.q_norm.eps, attn.dim_head, gain=native.fold(attn.dim_head))
     out = attend(q, attn.k_norm(attn.to_k(words))[0], attn.to_v(words)[0], attn.heads)
     del q8, s, q
     close(attn, out, gates, stream, gate2, row)
@@ -152,7 +152,7 @@ def forward(self, x, v_context=None, a_context=None, attention_mask=None, v_time
     cross_row = frame_of(v_cross_scale_shift_timestep, stream.shape[0], stream.device)
     attn = self.audio_to_video_attn
     q8, s, gates = native.quantize(stream, norm_eps=EPS, scale=v_scale1, shift=v_shift1, row=cross_row, heads=heads(attn))
-    q = cross_turn.apply(project(attn.to_q, q8, s, stream), attn.q_norm)
+    q = cross_turn.apply(project(attn.to_q, q8, s, stream), attn.q_norm, native.fold(attn.dim_head))
     sound = normed * (1 + a_scale1) + a_shift1
     out = attend(q, apply_rotary_emb(attn.k_norm(attn.to_k(sound)), a_cross_pe)[0], attn.to_v(sound)[0], attn.heads)
     close(attn, out, gates, stream, modulation(self.scale_shift_table_a2v_ca_video[4:, :], v_cross_gate_timestep)[0], frame_of(v_cross_gate_timestep, stream.shape[0], stream.device))
@@ -160,7 +160,7 @@ def forward(self, x, v_context=None, a_context=None, attention_mask=None, v_time
     q8, s = native.quantize(stream, norm_eps=EPS, scale=v_scale2, shift=v_shift2, row=cross_row)
     k, v = cross_turn.apply(project(attn.to_k, q8, s, stream), attn.k_norm), project(attn.to_v, q8, s, stream)
     sound = normed * (1 + a_scale2) + a_shift2
-    out = attend(apply_rotary_emb(attn.q_norm(attn.to_q(sound)), a_cross_pe)[0], k, v, attn.heads).view(1, ax.shape[1], attn.heads, -1)
+    out = attend(apply_rotary_emb(attn.q_norm(attn.to_q(sound)), a_cross_pe)[0], k, v, attn.heads, None).view(1, ax.shape[1], attn.heads, -1)
     out = attn.to_out((out * (2.0 * torch.sigmoid(attn.to_gate_logits(sound))).unsqueeze(-1)).flatten(2))
     ax.addcmul_(out, self.get_ada_values(self.scale_shift_table_a2v_ca_audio[4:, :], 1, a_cross_gate_timestep)[0])
     del q8, s, q, k, v, out, gates

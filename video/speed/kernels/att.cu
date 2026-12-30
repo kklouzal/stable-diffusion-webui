@@ -1,22 +1,20 @@
-// Dense attention, bf16, head dim D, no mask. FlashAttention's running softmax, but a chunk that raises no row's maximum skips the
-// rescale (its factor would be exactly 1). In a long sequence that is most chunks.
+// Dense attention, bf16, head dim D, no mask.  FlashAttention's running softmax with these differences.  A chunk that raises no row's maximum skips the
+// rescale (its factor would be exactly 1); in a long sequence that is most chunks.  The maximum so far is subtracted by the matrix products themselves,
+// which start from its negative instead of zero: the weights are 2^score, so where the caller has put the scale and log2(e) into the queries, nothing is
+// left to compute between a product and its exponential.  And for long sequences (RING) one tile of 256 queries has a processor to itself, with the next
+// chunk of keys and values arriving in one half of a ring while the other half is in use, so that its eight warps have to meet only once per chunk, and
+// meet through a Pace instead of a barrier.  Short sequences are faster with two tiles of 128 queries, for which a ring would not leave room.
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
+#include "tile.h"
 namespace vb {
 using namespace cute;
 using E = cutlass::bfloat16_t;
 struct Att { const E *q, *k, *v; E* o; int Sq, Sk, H; long qr, kr, vr, orr, hs; float scale_log2; };  // row strides, head stride (elements)
-__device__ __forceinline__ void cp16(void* d, const void* s) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(d)), "l"(s)); }
 
-template<class T, class Tile, class Id> __device__ __forceinline__ void load(Tile& d, Id& c, const E* g, long stride, int left) {
-  #pragma unroll
-  for (int m = 0; m < size<1>(d); ++m) { const E* r = g + min(get<0>(c(0, m, 0)), left - 1) * stride;
-    #pragma unroll
-    for (int k = 0; k < size<2>(d); ++k) cp16(&d(0, m, k), r + get<1>(c(0, m, k))); }
-}
-template<class T, int R> __global__ __maxnreg__(R) void att(__grid_constant__ const Att p) {
-  constexpr int M = T::kBlockM, N = T::kBlockN, D = T::kHeadDim, W = T::kNWarps, RW = M / (16 * W); extern __shared__ char sm[];
+template<class T, bool RING, bool SCALED> __global__ __maxnreg__(255) void att(__grid_constant__ const Att p) {
+  constexpr int M = T::kBlockM, N = T::kBlockN, D = T::kHeadDim, W = T::kNWarps, RW = M / (16 * W), SLOT = N * D * 2; extern __shared__ char sm[];
   const int tidx = threadIdx.x, lane = tidx % 32, row0 = blockIdx.x * M, ql = p.Sq - row0; const long head = blockIdx.y * p.hs;
   Tensor sQ = make_tensor(make_smem_ptr((E*)sm), typename T::SmemLayoutQ{});
   Tensor sK = make_tensor(sQ.data() + size(sQ), typename T::SmemLayoutKV{});
@@ -31,74 +29,96 @@ template<class T, int R> __global__ __maxnreg__(R) void att(__grid_constant__ co
   auto scQ = make_tiled_copy_A(typename T::SmemCopyAtom{}, mma); auto stQ = scQ.get_thread_slice(tidx); Tensor sqQ = stQ.partition_S(sQ);
   auto scK = make_tiled_copy_B(typename T::SmemCopyAtom{}, mma); auto stK = scK.get_thread_slice(tidx); Tensor sqK = stK.partition_S(sK);
   auto scV = make_tiled_copy_B(typename T::SmemCopyAtomTransposed{}, mma); auto stV = scV.get_thread_slice(tidx); Tensor sqV = stV.partition_S(sVt);
-  load<T>(tQ, cQ, p.q + head + row0 * p.qr, p.qr, ql); cp_async_fence();
-  // Where this thread's part of a key and value tile starts, settled once: a chunk later is N rows further on.
-  constexpr int LR = decltype(size<1>(tK))::value; const E *kg = p.k + head, *vg = p.v + head; long kat[LR], vat[LR];
   #pragma unroll
-  for (int m = 0; m < LR; ++m) { kat[m] = get<0>(cK(0, m, 0)) * p.kr; vat[m] = get<0>(cK(0, m, 0)) * p.vr; }
-  auto fetch = [&](auto& tile, const E* g, const long* at, long stride, int left) {
-    if (left < N) load<T>(tile, cK, g, stride, left);
-    else
+  for (int m = 0; m < size<1>(tQ); ++m) { const E* r = p.q + head + (row0 + min(get<0>(cQ(0, m, 0)), ql - 1)) * p.qr;
+    #pragma unroll
+    for (int k = 0; k < size<2>(tQ); ++k) cp16(&tQ(0, m, k), r + get<1>(cQ(0, m, k))); }
+  cp_async_fence();
+  // A thread's part of the keys or of the values, chunk after chunk.  Its addresses are settled once: a chunk later is N rows further on.
+  constexpr int LR = decltype(size<1>(tK))::value;
+  struct Source { const E* at[LR]; long stride; int row[LR]; }; Source keys{{}, p.kr}, values{{}, p.vr};
+  #pragma unroll
+  for (int m = 0; m < LR; ++m) { const int r = keys.row[m] = values.row[m] = get<0>(cK(0, m, 0)); keys.at[m] = p.k + head + r * p.kr; values.at[m] = p.v + head + r * p.vr; }
+  auto fetch = [&](auto& tile, Source& s, int slot, int left) {  // of the last chunk, rows that do not exist are read as copies of the last one
+    #pragma unroll
+    for (int m = 0; m < LR; ++m) { const E* r = left < N ? s.at[m] - max(s.row[m] - (left - 1), 0) * s.stride : s.at[m];
       #pragma unroll
-      for (int m = 0; m < LR; ++m)
-        #pragma unroll
-        for (int k = 0; k < size<2>(tile); ++k) cp16(&tile(0, m, k), g + at[m] + get<1>(cK(0, m, k)));
-    cp_async_fence(); };
-  fetch(tK, kg, kat, p.kr, p.Sk);
-  Tensor acc = partition_fragment_C(mma, Shape<Int<M>, Int<D>>{}); clear(acc);
-  float ref[2 * RW], sum[2 * RW];
+      for (int k = 0; k < size<2>(tile); ++k) cp16((char*)&tile(0, m, k) + slot * 2 * SLOT, r + get<1>(cK(0, m, k)));
+      s.at[m] += N * s.stride; } };
+  auto in_slot = [&](auto& t, int slot) { return make_tensor(t.data() + slot * SLOT, t.layout()); };  // in elements: a slot is a tile of keys and one of values
+  Tensor acc = partition_fragment_C(mma, Shape<Int<M>, Int<D>>{}); clear(acc); Tensor a = make_tensor(acc.data(), convert_layout_acc_rowcol(acc.layout()));
+  float ref[2 * RW], sum[2 * RW];  // the maxima so far, in the unit of q k, and the sums of the weights
   #pragma unroll
-  for (int i = 0; i < 2 * RW; ++i) { ref[i] = 0; sum[i] = 0; }
-  Tensor a = make_tensor(acc.data(), convert_layout_acc_rowcol(acc.layout()));
-  bool first = true;
-  auto chunk = [&](auto part, int left) {  // part: whether the tile holds fewer than N keys
-    Tensor accs = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); clear(accs);
-    cp_async_wait<0>(); __syncthreads(); fetch(tV, vg, vat, p.vr, left); vg += N * p.vr; kg += N * p.kr;
-    vb::gemm</*A_in_regs=*/false>(accs, rQ, rK, sqQ, sqK, mma, scQ, scK, stQ, stK);
-    cp_async_wait<0>(); __syncthreads(); if (left > N) fetch(tK, kg, kat, p.kr, left - N);
-    Tensor s = make_tensor(accs.data(), convert_layout_acc_rowcol(accs.layout()));
+  for (int i = 0; i < 2 * RW; ++i) ref[i] = sum[i] = 0;
+  Pace<W> pace(sm + T::kSmemQSize + (RING ? 2 : 1) * 2 * SLOT); if (RING) pace.start(); bool first = true;
+  fetch(tK, keys, 0, p.Sk); if (RING) fetch(tV, values, 0, p.Sk); cp_async_fence(); cp_async_wait<0>(); if (RING) pace.tell();
+  auto chunk = [&](auto part, int slot, int left) {  // part: whether the tile holds fewer than N keys
+    Tensor accs = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); Tensor s = make_tensor(accs.data(), convert_layout_acc_rowcol(accs.layout()));
+    // This chunk's keys are here (RING: and its values), and nobody reads any more what is overwritten now.
+    if constexpr (RING) { pace.wait(); if (left > N) { fetch(tK, keys, 1 - slot, left - N); fetch(tV, values, 1 - slot, left - N); } }
+    else { cp_async_wait<0>(); __syncthreads(); fetch(tV, values, 0, left); }
+    cp_async_fence();
+    { Tensor q = stQ.retile_D(rQ); Tensor k = stK.retile_D(rK); Tensor mK = in_slot(sqK, slot); constexpr int STEPS = D / 16;
+      cute::copy(scQ, sqQ(_, _, _0{}), q(_, _, _0{})); cute::copy(scK, mK(_, _, _0{}), k(_, _, _0{}));
+      #pragma unroll
+      for (int i = 0; i < STEPS; ++i) {
+        if (i + 1 < STEPS) { cute::copy(scQ, sqQ(_, _, i + 1), q(_, _, (i + 1) % 2)); cute::copy(scK, mK(_, _, i + 1), k(_, _, (i + 1) % 2)); }
+        if (i) cute::gemm(mma, rQ(_, _, i % 2), rK(_, _, i % 2), accs);
+        else
+          #pragma unroll
+          for (int n = 0; n < N / 8; ++n)
+            #pragma unroll
+            for (int m = 0; m < RW; ++m) { const unsigned a4[4] = {pair(rQ, 0, m), pair(rQ, 2, m), pair(rQ, 4, m), pair(rQ, 6, m)}, b2[2] = {pair(rK, 0, n), pair(rK, 2, n)}; float d[4];
+              vb::mma(d, a4, b2, -ref[2 * m], -ref[2 * m + 1]);
+              #pragma unroll
+              for (int x = 0; x < 4; ++x) accs(x, m, n) = d[x]; } } }
+    if constexpr (!RING) { cp_async_wait<0>(); __syncthreads(); if (left > N) fetch(tK, keys, 0, left - N); cp_async_fence(); }
     if constexpr (decltype(part)::value) {
       #pragma unroll
-      for (int c = 0; c < size<1>(s); ++c) if (c / 2 * 8 + lane % 4 * 2 + c % 2 >= left)
+      for (int c = 0; c < N / 4; ++c) if (c / 2 * 8 + lane % 4 * 2 + c % 2 >= left)
         #pragma unroll
-        for (int m = 0; m < size<0>(s); ++m) s(m, c) = -INFINITY;
+        for (int m = 0; m < 2 * RW; ++m) s(m, c) = -INFINITY;
     }
-    // Exponents against the maximum so far.  All of them negative, by their sign bits, means that no row's maximum rises: then nothing is rescaled.
+    // Scores against the maximum so far.  All of them negative, by their sign bits, means that no row's maximum rises: then nothing is rescaled.
     unsigned below = first ? 0u : 0x80000000u;
     #pragma unroll
     for (int m = 0; m < 2 * RW; ++m)
       #pragma unroll
-      for (int c = 0; c < size<1>(s); ++c) { s(m, c) = s(m, c) * p.scale_log2 - ref[m]; below &= __float_as_uint(s(m, c)); }
-    if (__any_sync(0xffffffffu, !below)) {
-      MaxOp<float> op;
+      for (int c = 0; c < N / 4; ++c) below &= __float_as_uint(s(m, c));
+    if (__any_sync(0xffffffffu, !below)) { MaxOp<float> op;
       #pragma unroll
       for (int m = 0; m < 2 * RW; ++m) { float up = s(m, 0);
         #pragma unroll
-        for (int c = 1; c < size<1>(s); ++c) up = fmaxf(up, s(m, c));
+        for (int c = 1; c < N / 4; ++c) up = fmaxf(up, s(m, c));
         up = Allreduce<4>::run(up, op); if (!first) up = fmaxf(up, 0.f);
-        const float f = exp2f(-up); ref[m] += up; sum[m] *= f;
+        const float f = fminf(exp2f(SCALED ? -up * p.scale_log2 : -up), 1.f);  // a first maximum may be far below 0, but then there is nothing to scale
+        ref[m] += up; sum[m] *= f;
         #pragma unroll
-        for (int c = 0; c < size<1>(a); ++c) a(m, c) *= f;
+        for (int c = 0; c < D / 4; ++c) a(m, c) *= f;
         #pragma unroll
-        for (int c = 0; c < size<1>(s); ++c) s(m, c) -= up; }
+        for (int c = 0; c < N / 4; ++c) s(m, c) -= up; }
       first = false;
     }
     #pragma unroll
     for (int m = 0; m < 2 * RW; ++m)
       #pragma unroll
-      for (int c = 0; c < size<1>(s); ++c) { s(m, c) = exp2f(s(m, c)); sum[m] += s(m, c); }
-    Tensor rP = vb::convert_type<E>(accs);
-    Tensor tP = make_tensor(rP.data(), convert_layout_acc_Aregs<typename T::TiledMma>(rP.layout()));
-    gemm_rs(acc, tP, rV, sqV, mma, scV, stV);
+      for (int c = 0; c < N / 4; ++c) { s(m, c) = exp2f(SCALED ? s(m, c) * p.scale_log2 : s(m, c)); sum[m] += s(m, c); }
+    Tensor rP = vb::convert_type<E>(accs); Tensor tP = make_tensor(rP.data(), convert_layout_acc_Aregs<typename T::TiledMma>(rP.layout()));
+    { Tensor v = stV.retile_D(rV); Tensor mV = in_slot(sqV, slot); constexpr int STEPS = decltype(size<2>(rV))::value; cute::copy(scV, mV(_, _, _0{}), v(_, _, _0{}));
+      #pragma unroll
+      for (int i = 0; i < STEPS; ++i) {
+        if (i + 1 < STEPS) cute::copy(scV, mV(_, _, i + 1), v(_, _, i + 1));
+        if (RING && i + 1 == STEPS) { cp_async_wait<0>(); pace.tell(); }  // done with this slot, and this warp's part of the next one is here
+        cute::gemm(mma, tP(_, _, i), rV(_, _, i), acc); } }
   };
-  int left = p.Sk;
-  for (; left >= N; left -= N) chunk(false_type{}, left);
-  if (left > 0) chunk(true_type{}, left);
+  int left = p.Sk, slot = 0;
+  for (; left >= N; left -= N) { chunk(false_type{}, slot, left); if (RING) slot = 1 - slot; }
+  if (left > 0) chunk(true_type{}, slot, left);
   SumOp<float> op;
   #pragma unroll
-  for (int m = 0; m < 2 * RW; ++m) { float f = 1.f / Allreduce<4>::run(sum[m], op);
+  for (int m = 0; m < 2 * RW; ++m) { const float f = 1.f / Allreduce<4>::run(sum[m], op);
     #pragma unroll
-    for (int c = 0; c < size<1>(a); ++c) a(m, c) *= f; }
+    for (int c = 0; c < D / 4; ++c) a(m, c) *= f; }
   Tensor rO = vb::convert_type<E>(acc); __syncthreads();
   Tensor sO = make_tensor(sQ.data(), typename T::SmemLayoutO{});
   auto scO = make_tiled_copy_C(typename T::SmemCopyAtomO{}, mma); auto stO = scO.get_thread_slice(tidx); Tensor x = stO.retile_S(rO); Tensor y = stO.partition_D(sO); cute::copy(scO, x, y);
@@ -109,8 +129,9 @@ template<class T, int R> __global__ __maxnreg__(R) void att(__grid_constant__ co
       #pragma unroll
       for (int k = 0; k < size<2>(z); ++k) *(uint4*)(go + r * p.orr + get<1>(cQ(0, m, k))) = *(uint4*)&z(0, m, k); }
 }
-}  // namespace vb
-extern "C" int vb_att(const vb::Att* p, void* stream) {
-  using namespace vb; using T = Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, vb::E>;
-  return launch("att", &att<T, 255>, *p, dim3((p->Sq + 127) / 128, p->H), T::kNThreads, T::kSmemSize, stream);
+template<int M, int W, bool RING> int start(const Att& p, void* stream) {
+  using T = Flash_fwd_kernel_traits<128, M, 32, W, false, false, E>;
+  return launch("att", p.scale_log2 == 1.f ? &att<T, RING, false> : &att<T, RING, true>, p, dim3((p.Sq + M - 1) / M, p.H), T::kNThreads, T::kSmemQSize + (RING ? 2 : 1) * T::kSmemKVSize + 16, stream);
 }
+}  // namespace vb
+extern "C" int vb_att(const vb::Att* p, void* stream) { return p->Sk >= 4096 ? vb::start<256, 8, true>(*p, stream) : vb::start<128, 4, false>(*p, stream); }

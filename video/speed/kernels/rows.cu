@@ -15,7 +15,7 @@ __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
 struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; };  // half: fp16 instead of bf16
 // act: 0 norm + modulation, 1 as is, 2 tanh GELU, 3 SwiGLU
 using BF = __nv_bfloat16;
-struct Rope { const BF *x, *weight; BF* o; const float2* tab[3]; const int* pos[3]; long n; int K, D, skip; float eps; };
+struct Rope { const BF *x, *weight; BF* o; const float2* tab[3]; const int* pos[3]; long n; int K, D, skip; float eps, gain; };
 
 // H4 of the "regular" Hadamard matrix is s - 2 x[3 - i]; its Kronecker powers are radix-4 passes.  Each call covers two digits, scaled by 1/4.
 __device__ __forceinline__ void h4(float& a, float& b, float& c, float& d) { float s = a + b + c + d, A = s - 2 * d, B = s - 2 * c, C = s - 2 * b, D = s - 2 * a; a = A; b = B; c = C; d = D; }
@@ -125,7 +125,7 @@ template<int U> __global__ void norm_rope(const __grid_constant__ Rope p) { __sh
   for (int k = 0; k < U; ++k) { const int u = t + k * TH, j = 8 * u, a = (j / half) * p.D + j % half; if (u < units) { const uint4 A = *(const uint4*)(x + a), B = *(const uint4*)(x + a + half); const BF *pa = (const BF*)&A, *pb = (const BF*)&B;
     #pragma unroll
     for (int i = 0; i < 8; ++i) { v[16 * k + i] = __bfloat162float(pa[i]); v[16 * k + 8 + i] = __bfloat162float(pb[i]); sum += v[16 * k + i] * v[16 * k + i] + v[16 * k + 8 + i] * v[16 * k + 8 + i]; } } }
-  const float inv = rsqrtf(all<false>(sum, red) / p.K + p.eps); const float2* tab[3];
+  const float inv = rsqrtf(all<false>(sum, red) / p.K + p.eps) * p.gain; const float2* tab[3];
   #pragma unroll
   for (int a = 0; a < 3; ++a) tab[a] = p.tab[a] ? p.tab[a] + (long)p.pos[a][n] * (p.K / 2) : nullptr;
   #pragma unroll

@@ -1,8 +1,9 @@
 // Stage 5 of the LTX video decoder as two fused kernels around the neighbourhood attention (na.cu). dim 256, 4 heads of 64, bf16 in and out,
-// fp32 in between. A block handles 64 consecutive tokens of one frame (every frame has a multiple of 64 tokens).
+// fp32 in between. A block of the first handles 64 consecutive tokens of one frame (every frame has a multiple of 64 tokens).
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
+#include "tile.h"
 namespace vb {
 using namespace cute;
 using E = cutlass::bfloat16_t;
@@ -13,7 +14,7 @@ template<int N> struct Tile {
   using T = Flash_fwd_kernel_traits<D, M, N, 4, false, false, E>;
   static constexpr int A = M * D * 2, B = N * D * 2;  // bytes of an [M, D] and an [N, D] tile in shared memory
 };
-__device__ __forceinline__ void cp16(void* d, const void* s) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(d)), "l"(s)); }
+__device__ __forceinline__ void ask(const void* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
 
 template<class T, class Smem> __device__ __forceinline__ void load_tile(Smem& s, const E* g, long stride) {  // rows of 256 at g + row * stride
   typename T::GmemTiledCopyQKV cp; auto th = cp.get_thread_slice(threadIdx.x); Tensor d = th.partition_D(s);
@@ -125,36 +126,47 @@ __global__ void pre(__grid_constant__ const Pre p) {
   }
 }
 
-struct Post { E* x; const E *a, *wp; const float* bp; const E *wg, *wu, *wd; const float* mod; };
+constexpr int POST_M = 128, POST_N = 16, POST_W = 8, POST_RING = 4;
+struct Post { E* x; const E *a, *wp; const float* bp; const E *wg, *wu, *wd; const float* mod; long tokens; };
 // h = x + a @ wp + bp;  z = norm(h) * scale + shift;  x = h + (silu(z @ wg) * (z @ wu)) @ wd.  wp, wd transposed: [in, out]; wg, wu [1024, 256].
+// 128 tokens share a processor's memory with four tiles of 16 rows of weights.  The weights are one stream of tiles, wp first, then wg, wu and wd in turn: while one
+// is multiplied, the two after it are on their way, and warps that are done with it may already be half a tile ahead of the slowest.
 __global__ void post(__grid_constant__ const Post p) {
-  constexpr int N = 32; using T = typename Tile<N>::T; extern __shared__ char sm[]; const long tok = (long)blockIdx.x * M;
-  Tensor sA = make_tensor(make_smem_ptr((E*)sm), typename T::SmemLayoutQ{});
-  Tensor sG = make_tensor(sA.data() + size(sA), typename T::SmemLayoutKV{});
-  Tensor sU = make_tensor(sG.data() + size(sG), typename T::SmemLayoutKV{});
-  Tensor sD = make_tensor(sU.data() + size(sU), typename T::SmemLayoutKV{});
-  Tensor sX = make_tensor(sG.data(), typename T::SmemLayoutQ{});  // the two weight tiles hold x while they are free
-  typename T::TiledMma mma; auto thr = mma.get_thread_slice(threadIdx.x);
-  auto scA = make_tiled_copy_A(typename T::SmemCopyAtom{}, mma); auto stA = scA.get_thread_slice(threadIdx.x); Tensor tA = stA.partition_S(sA); Tensor rA = thr.partition_fragment_A(sA);
-  auto scB = make_tiled_copy_B(typename T::SmemCopyAtom{}, mma); auto stB = scB.get_thread_slice(threadIdx.x); Tensor rB = thr.partition_fragment_B(sG); Tensor tG = stB.partition_S(sG); Tensor tU = stB.partition_S(sU);
-  auto scV = make_tiled_copy_B(typename T::SmemCopyAtomTransposed{}, mma); auto stV = scV.get_thread_slice(threadIdx.x);
-  Tensor sVt = make_tensor(sD.data(), typename T::SmemLayoutVtransposed{}); Tensor sVn = make_tensor(sD.data().get(), typename T::SmemLayoutVtransposedNoSwizzle{});
+  constexpr int M = POST_M, N = POST_N, W = POST_W, RING = POST_RING, TILE = N * D * 2, PIECES = TILE / 16 / (32 * W); using T = Flash_fwd_kernel_traits<D, M, N, W, false, false, E>; extern __shared__ char sm[];
+  const int tidx = threadIdx.x, lane = tidx % 32; const long tok = (long)blockIdx.x * M; const int ml = (int)min((long)M, p.tokens - tok);
+  Tensor sA = make_tensor(make_smem_ptr((E*)sm), typename T::SmemLayoutQ{}); Tensor sB = make_tensor(sA.data() + size(sA), typename T::SmemLayoutKV{});
+  typename T::TiledMma mma; auto thr = mma.get_thread_slice(tidx);
+  auto scA = make_tiled_copy_A(typename T::SmemCopyAtom{}, mma); auto stA = scA.get_thread_slice(tidx); Tensor tA = stA.partition_S(sA); Tensor rA = thr.partition_fragment_A(sA);
+  auto scB = make_tiled_copy_B(typename T::SmemCopyAtom{}, mma); auto stB = scB.get_thread_slice(tidx); Tensor rB = thr.partition_fragment_B(sB); Tensor tB = stB.partition_S(sB);
+  auto scV = make_tiled_copy_B(typename T::SmemCopyAtomTransposed{}, mma); auto stV = scV.get_thread_slice(tidx);
+  Tensor sVt = make_tensor(sB.data(), typename T::SmemLayoutVtransposed{}); Tensor sVn = make_tensor(sB.data().get(), typename T::SmemLayoutVtransposedNoSwizzle{});
   Tensor rV = thr.partition_fragment_B(sVn); Tensor tV = stV.partition_S(sVt);
-  auto scC = make_tiled_copy_C(typename T::SmemCopyAtomO{}, mma); auto stC = scC.get_thread_slice(threadIdx.x);
-  load_tile<T>(sA, p.a + tok * D, D); load_tile<T>(sX, p.x + tok * D, D); load_tile<T>(sD, p.wp, D); cp_async_fence();
-  Tensor acc = partition_fragment_C(mma, Shape<Int<M>, Int<D>>{}); clear(acc);
-  #pragma unroll 1
-  for (int n = 0; n < D / N; ++n) {
-    cp_async_wait<0>(); __syncthreads();
+  auto scC = make_tiled_copy_C(typename T::SmemCopyAtomO{}, mma); auto stC = scC.get_thread_slice(tidx);
+  auto rows = [&](const E* g) {  // 128 rows of tokens; rows that do not exist are copies of the last one
     #pragma unroll
-    for (int i = 0; i < N / 16; ++i) {
-      Tensor va = stA.retile_D(rA); cute::copy(scA, tA(_, _, n * (N / 16) + i), va(_, _, 0)); Tensor vv = stV.retile_D(rV); cute::copy(scV, tV(_, _, i), vv(_, _, i));
-      cute::gemm(mma, rA(_, _, 0), rV(_, _, i), acc);
-    }
-    __syncthreads(); if (n + 1 < D / N) load_tile<T>(sD, p.wp + (n + 1) * N * D, D); cp_async_fence();
-  }
+    for (int i = 0; i < M * D * 2 / 16 / (32 * W); ++i) { const int j = tidx + i * 32 * W, r = j / 32, c = j % 32 * 8; cp16(&sA(r, c), g + (tok + min(r, ml - 1)) * D + c); } };
+  rows(p.a);
+  // The stream: tiles 0 to 15 are wp, tile 16 + 3 n + (0, 1, 2) is row 16 n of wg, wu, wd.
+  constexpr int FIRST = D / N, TILES = FIRST + 3 * 1024 / N; unsigned to[PIECES]; int from[PIECES];
+  #pragma unroll
+  for (int i = 0; i < PIECES; ++i) { const int j = tidx + i * 32 * W, r = j / 32, c = j % 32 * 8; to[i] = (unsigned)__cvta_generic_to_shared(&sB(r, c)); from[i] = r * D + c; }
+  auto fetch = [&](int j) { if (j < TILES) { const int n = (j - FIRST) / 3, k = (j - FIRST) % 3; const E* g = j < FIRST ? p.wp + j * N * D : (k == 0 ? p.wg : k == 1 ? p.wu : p.wd) + n * N * D;
+      #pragma unroll
+      for (int i = 0; i < PIECES; ++i) cp16(to[i] + j % RING * TILE, g + from[i]); }
+    cp_async_fence(); };
+  auto slot = [&](auto& t, int j) { return make_tensor(t.data() + j % RING * (TILE / 2), t.layout()); };
+  #pragma unroll
+  for (int j = 0; j < RING - 2; ++j) fetch(j);
+  Pace<W> pace(sm + M * D * 2 + RING * TILE); pace.start(); cp_async_wait<RING - 3>(); pace.tell();
+  auto begin = [&](int j) { pace.wait(); fetch(j + RING - 2); };  // everybody has told in tile j - 1: tile j is here, and nobody reads tile j - 2 any more
+  auto done = [&]() { cp_async_wait<RING - 3>(); pace.tell(); };  // somewhere in tile j: this warp is past tile j - 1, and its part of tile j + 1 is here
+  Tensor acc = partition_fragment_C(mma, Shape<Int<M>, Int<D>>{}); clear(acc);
+  auto down = [&](int j, auto& tP) { Tensor s = slot(tV, j); Tensor v = stV.retile_D(rV); cute::copy(scV, s(_, _, _0{}), v(_, _, _0{})); done(); cute::gemm(mma, tP, rV(_, _, _0{}), acc); };
+  #pragma unroll 1
+  for (int j = 0; j < FIRST; ++j) { begin(j); Tensor va = stA.retile_D(rA); cute::copy(scA, tA(_, _, j), va(_, _, _0{})); Tensor tP = rA(_, _, _0{}); down(j, tP); }
   Tensor a = make_tensor(acc.data(), convert_layout_acc_rowcol(acc.layout()));
-  { Tensor r = make_fragment_like<E>(acc); Tensor d = stC.retile_S(r); Tensor s = stC.partition_D(sX); cute::copy(scC, s, d); Tensor x = make_tensor(r.data(), convert_layout_acc_rowcol(r.layout()));
+  __syncthreads(); rows(p.x); cp_async_fence();
+  { Tensor r = make_fragment_like<E>(acc); Tensor d = stC.retile_S(r); Tensor s = stC.partition_D(sA); Tensor x = make_tensor(r.data(), convert_layout_acc_rowcol(r.layout())); cp_async_wait<0>(); __syncthreads(); cute::copy(scC, s, d);
     #pragma unroll
     for (int m = 0; m < 2; ++m) { float ss = 0;
       #pragma unroll
@@ -163,26 +175,33 @@ __global__ void post(__grid_constant__ const Post p) {
       #pragma unroll
       for (int c = 0; c < size<1>(a); ++c) x(m, c) = E(a(m, c) * ss * p.mod[acol(c)] + p.mod[D + acol(c)]);
     }
-    __syncthreads(); Tensor sh = stC.partition_D(sA); cute::copy(scC, d, sh); }
-  load_tile<T>(sG, p.wg, D); load_tile<T>(sU, p.wu, D); cp_async_fence();
+    __syncthreads(); cute::copy(scC, d, s); __syncthreads(); }
+  auto up = [&](int j, auto& out) { begin(j); clear(out); Tensor s = slot(tB, j); Tensor va = stA.retile_D(rA); Tensor vb_ = stB.retile_D(rB); constexpr int STEPS = D / 16;
+    cute::copy(scA, tA(_, _, _0{}), va(_, _, _0{})); cute::copy(scB, s(_, _, _0{}), vb_(_, _, _0{}));
+    #pragma unroll
+    for (int i = 0; i < STEPS; ++i) {
+      if (i + 1 < STEPS) { cute::copy(scA, tA(_, _, i + 1), va(_, _, (i + 1) % 2)); cute::copy(scB, s(_, _, i + 1), vb_(_, _, (i + 1) % 2)); }
+      if (i == STEPS / 2) done();
+      cute::gemm(mma, rA(_, _, i % 2), rB(_, _, i % 2), out); } };
+  // Meanwhile the L2 cache is asked, a few lines at a time, for the tokens of the block that follows on some processor.  All blocks run in step, so without this
+  // they would all wait for the memory at once, with nothing to multiply.
+  const long next = tok + 48 * M; const int lines = (int)max(0l, min((long)M, p.tokens - next)) * (D * 2 / 32);
   #pragma unroll 1
-  for (int n = 0; n < 1024 / N; ++n) {
-    cp_async_wait<0>(); __syncthreads();
-    load_tile<T>(sD, p.wd + n * N * D, D); cp_async_fence();
-    Tensor g = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); Tensor u = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); clear(g); clear(u);
-    vb::gemm(g, rA, rB, tA, tG, mma, scA, scB, stA, stB); vb::gemm(u, rA, rB, tA, tU, mma, scA, scB, stA, stB);
-    cp_async_wait<0>(); __syncthreads();
-    if (n + 1 < 1024 / N) { load_tile<T>(sG, p.wg + (n + 1) * N * D, D); load_tile<T>(sU, p.wu + (n + 1) * N * D, D); } cp_async_fence();
+  for (int j = FIRST; j < TILES; j += 3) {
+    { const int n = (j - FIRST) / 3, u = (n % 32 * 2 + tidx / 32 % 2) * 32 + lane; if (tidx / 64 == n % (W / 2) && u < lines) ask((n < 32 ? p.a : p.x) + next * D + u * 16); }
+    Tensor g = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); Tensor u = partition_fragment_C(mma, Shape<Int<M>, Int<N>>{}); up(j, g); up(j + 1, u); begin(j + 2);
     #pragma unroll
     for (int i = 0; i < size(g); ++i) g(i) = g(i) / (1.f + expf(-g(i))) * u(i);
-    Tensor rP = vb::convert_type<E>(g); Tensor tP = make_tensor(rP.data(), convert_layout_acc_Aregs<typename T::TiledMma>(rP.layout()));
-    gemm_rs(acc, tP, rV, tV, mma, scV, stV);
+    Tensor rP = vb::convert_type<E>(g); Tensor tP = make_tensor(rP.data(), convert_layout_acc_Aregs<typename T::TiledMma>(rP.layout())); Tensor q = tP(_, _, _0{}); down(j + 2, q);
   }
   __syncthreads();
   Tensor rO = vb::convert_type<E>(acc); Tensor d = stC.retile_S(rO); Tensor s = stC.partition_D(sA); cute::copy(scC, d, s); __syncthreads();
-  store_tile<T>(sA, p.x + tok * D, D);
+  for (int i = tidx; i < ml * 32; i += 32 * W) *(uint4*)(p.x + (tok + i / 32) * D + i % 32 * 8) = *(uint4*)&sA(i / 32, i % 32 * 8);
 }
 constexpr size_t A = Tile<32>::A, B = Tile<32>::B;
 }  // namespace vb
 extern "C" int vb_pre(const vb::Pre* p, long tokens, void* stream) { return vb::launch("pre", vb::pre, *p, dim3((unsigned)(tokens / vb::M)), 128, 2 * vb::A + 2 * vb::B, stream); }
-extern "C" int vb_post(const vb::Post* p, long tokens, void* stream) { return vb::launch("post", vb::post, *p, dim3((unsigned)(tokens / vb::M)), 128, vb::A + 3 * vb::B, stream); }
+extern "C" int vb_post(vb::Post* p, long tokens, void* stream) {
+  p->tokens = tokens;
+  return vb::launch("post", vb::post, *p, dim3((unsigned)((tokens + vb::POST_M - 1) / vb::POST_M)), 32 * vb::POST_W, vb::POST_M * vb::D * 2 + vb::POST_RING * vb::POST_N * vb::D * 2 + 16, stream);
+}

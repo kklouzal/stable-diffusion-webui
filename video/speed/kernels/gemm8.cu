@@ -6,12 +6,13 @@
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
+#include "tile.h"
 namespace vb {
 using namespace cute;
-struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const void *bias, *gate, *residual; const int* row; void* out; long m; int n, k, sw_step, chunk, act, half; const void *turn, *norm[2]; float eps; int head, weave; };
+struct Gemm8 { const int8_t *a, *w; const float *sa, *sw; const void *bias, *gate, *residual; const int* row; void* out; long m; int n, k, sw_step, chunk, act, half; const void *turn, *norm[2]; float eps; int head, weave; float gain; };
 // act: 0 none, 2 tanh GELU, 3 SwiGLU (n counts both halves), 4 norm and turn.  half: fp16 instead of bf16.  For 4: heads of 128 or 64 columns; weave: q, k and v
 // alternate head by head instead of following each other; turn [m, 2 P] holds the cosines and sines of a head's pairs (i, i + P), i < P = 3/8 head; norm: weights
-// for q and k, if any.
+// for q and k, if any; gain: a further factor of q.
 
 template<int M_, int N_, int K_, int S_, int WM, int WN> struct Shape8 {  // WM x WN warps share the tile
   static constexpr int M = M_, N = N_, K = K_, S = S_, W = WM * WN, bits = K == 64 ? 2 : 3;
@@ -20,7 +21,6 @@ template<int M_, int N_, int K_, int S_, int WM, int WN> struct Shape8 {  // WM 
   using Mma = TiledMMA<MMA_Atom<SM80_16x8x32_S32S8S8S32_TN>, Layout<Shape<Int<WM>, Int<WN>, _1>>, Tile<Int<16 * WM>, Int<16 * WN>, _32>>;
   static constexpr int TA = M * K, TB = N * K, bytes = S * (TA + TB) > M * N * 2 ? S * (TA + TB) : M * N * 2;
 };
-__device__ __forceinline__ void cp16(void* d, const void* s) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(d)), "l"(s)); }
 // A thread's share of a [ROWS, K]-byte tile, 16 bytes at a time.  Addresses are settled before the main loop: worked out inside it, they
 // would keep every warp busy just behind the barrier while the matrix units run dry.
 template<int ROWS, int K, int T, class L> struct Share {
@@ -107,7 +107,7 @@ template<class C, class E, int ACT, int D, int R> __global__ __maxnreg__(R) void
         __syncthreads();
         for (int u = tidx; u < H * ROW; u += T) { const int r = u / ROW, c = u / JOBS % CELLS, job = u % JOBS, q = job < P / 8 ? job * 8 : 2 * P + (job - P / 8) * 8, what = kind(c); if (h + r >= ml) continue;
           const float *x = fs + r * N + c * D + q, *part = red + (r * CELLS + c) * SIDE; const float4 a = ((const float4*)part)[0], b = ((const float4*)part)[1]; E* o = g + (long)(h + r) * no + c * D + q;
-          const E* norm = what < 2 ? (const E*)p.norm[what] : nullptr; const float inv = what < 2 ? rsqrtf(((a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w))) / D + p.eps) : 1.f;
+          const E* norm = what < 2 ? (const E*)p.norm[what] : nullptr; const float inv = what < 2 ? rsqrtf(((a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w))) / D + p.eps) * (what ? 1.f : p.gain) : 1.f;
           auto take = [&](float* v, int at) { *(float4*)v = *(const float4*)(x + at); *(float4*)(v + 4) = *(const float4*)(x + at + 4); uint4 w; if (norm) w = *(const uint4*)(norm + q + at);
             #pragma unroll
             for (int e = 0; e < 8; ++e) { v[e] *= inv; if (norm) v[e] *= float(((const E*)&w)[e]); } };

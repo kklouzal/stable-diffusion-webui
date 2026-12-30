@@ -39,7 +39,7 @@ def forward(self, x, rotary_pos_emb=None):
 
     with CastBiasWeightContext(self.norm1, stream, offloadable=True) as (weight, _):
         q8, s = native.quantize(stream, norm_eps=self.norm1.eps, weight=weight)
-    heads = project(attn.to_qkv, q8, s, stream, heads=(64, True, None, None, attn.norm_q.eps, turn_of(rotary_pos_emb)))
+    heads = project(attn.to_qkv, q8, s, stream, heads=(64, True, None, None, attn.norm_q.eps, turn_of(rotary_pos_emb), 1.0))
     q, k, v = heads.view(clips, tokens, attn.heads, 3, 64).transpose(1, 2).unbind(3)
     q8, s = native.quantize(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(stream.shape))
     del heads, q, k, v

@@ -9,17 +9,30 @@ import comfy_kitchen
 import torch
 from comfy.ldm.lightricks.vae import na_diffusion_decoder as engine
 
-from . import native
+from . import early, native
+from .early import Clip
 from .memory import touched
 
 SLAB = 8  # frames
 WIDTH = 256 * 2  # bytes per token of the last stage
 
 
-class Pass:
-    """One block's way through the clip.  It pulls the block before it along where that has not finished the frames it needs."""
+class Start:
+    """What the first block works on: the noise, embedded as far as somebody needs it."""
 
-    def __init__(self, stage, block, rings, source=None):
+    def __init__(self, stage, noise):
+        self.stage, self.noise, self.done = stage, noise, 0
+
+    def advance(self, to):
+        while self.done < to:
+            a, self.done = self.done, min(self.done + SLAB, len(self.stage.x))
+            self.stage.x.slab(a, self.done).copy_(self.stage.decoder.conv_in_x_t(engine.patchify(self.noise[:, :, a:self.done], 4).permute(0, 2, 3, 4, 1))[0])
+
+
+class Pass:
+    """One block's way through the clip.  It pulls the one before it along where that has not finished the frames it needs."""
+
+    def __init__(self, stage, block, rings, source):
         self.stage, (self.window, before, after), self.rings, self.source = stage, block, rings, source
         self.before, self.after = ({n: t.data_ptr() for n, t in part.items()} for part in (before, after))
         self.ready = self.done = 0  # frames whose queries, keys and values were made, and frames that are finished
@@ -27,19 +40,19 @@ class Pass:
     def advance(self, to):
         frames, height, width = self.stage.size
         plane, (q, k, v, out) = height * width, self.rings
-        x, context = self.stage.x.data_ptr(), self.stage.context.data_ptr()
+        x, context = self.stage.x, self.stage.context
         while self.done < min(to, frames):
             a, b = self.done, min(self.done + SLAB, frames)
             need = min(frames, max(b + self.window[0] // 2, self.window[0]))
-            if need > self.ready:
-                if self.source:
-                    self.source.advance(need)
+            self.source.advance(need)
+            while self.ready < need:
+                end = min(need, (self.ready // Clip.PIECE + 1) * Clip.PIECE)
                 turn = {f"rope_{axis}": t.data_ptr() for axis, t in zip("thw", self.stage.rope)}
-                native.decoder_before((need - self.ready) * plane, x=x, context=context + self.ready * plane * WIDTH, q=q.data_ptr(), k=k.data_ptr(), v=v.data_ptr(), **self.before, **turn,
-                                      first=self.ready, height=height, width=width, ring=q.shape[0])
-                self.ready = need
-            native.neighbours(q, k, v, out, (frames, height, width), 4, (a, b), self.window, q.shape[0], q.shape[0])
-            native.decoder_after((b - a) * plane, x=x + a * plane * WIDTH, out=out.data_ptr(), **self.after)
+                native.decoder_before((end - self.ready) * plane, x=x[self.ready].data_ptr() - self.ready * plane * WIDTH, context=context[self.ready].data_ptr(), q=q.data_ptr(), k=k.data_ptr(),
+                                      v=v.data_ptr(), **self.before, **turn, first=self.ready, height=height, width=width, ring=q.shape[0])
+                self.ready = end
+            native.neighbours(q, k, v, out, (frames, height, width), 4, (a, b), self.window, q.shape[0], q.shape[0], native.UNIT)
+            native.decoder_after((b - a) * plane, x=x[a].data_ptr(), out=out.data_ptr(), **self.after)
             self.done = b
 
 
@@ -56,7 +69,7 @@ class LastStage:
             scale1, shift1, _, scale2, shift2, _, _ = [shared[i] + table[i] for i in range(7)]
             self.blocks.append((attn.kernel_size, dict(
                 wc=cast(block.context_proj.weight.T), bc=cast(block.context_proj.bias, exact), wq=cast(attn.qkv.weight), bq=cast(attn.qkv.bias, exact),
-                modulation=torch.cat([(1 + scale1) * cast(block.norm1.weight, exact), shift1]), q_norm=cast(attn.q_norm.weight, exact) * attn.scale, k_norm=cast(attn.k_norm.weight, exact),
+                modulation=torch.cat([(1 + scale1) * cast(block.norm1.weight, exact), shift1]), q_norm=cast(attn.q_norm.weight, exact) * (attn.scale * native.LOG2_E), k_norm=cast(attn.k_norm.weight, exact),
             ), dict(
                 wp=cast(attn.proj.weight.T), bp=cast(attn.proj.bias, exact), w_gate=cast(mlp.w_gate.weight), w_up=cast(mlp.w_up.weight), w_down=cast(mlp.w_down.weight.T),
                 modulation=torch.cat([(1 + scale2) * cast(block.norm2.weight, exact), shift2]))))
@@ -76,20 +89,21 @@ class LastStage:
     def pictures(self, context, noise, into, have):
         """noise [1, 3, frames, 4 height, 4 width] -> pictures from 0 to 1 in into [frames, 4 height, 4 width, 3].  Calls have(into, n) when the first n are there."""
         d, self.context = self.decoder, context
-        self.size = frames, height, width = context.shape[:3]
-        self.x = torch.empty_like(context)
-        for i in range(0, frames, SLAB):
-            self.x[i:i + SLAB] = d.conv_in_x_t(engine.patchify(noise[:, :, i:i + SLAB], 4).permute(0, 2, 3, 4, 1))[0]
+        self.size = frames, height, width = context.size[:3]
+        self.x = Clip(noise, *context.size)
         self.rope = [torch.stack(t, -1).contiguous() for t in engine._rope_tables(self.size, self.turns, "cuda")]
-        rings = [[context.new_empty(min(frames, n), height, width, 256) for n in (SLAB + 10, SLAB + 10, SLAB + 10, SLAB)] for _ in range(2)]
+        rings = lambda: [noise.new_empty(min(frames, n), height, width, 256) for n in (SLAB + 10, SLAB + 10, SLAB + 10, SLAB)]
+        own = rings()
         *whole, first, second = self.blocks
+        source = Start(self, noise)
         for block in whole:
-            Pass(self, block, rings[0]).advance(frames)
+            source = Pass(self, block, own, source)
+            source.advance(frames)
         # The last two blocks take turns, so that the first pictures come out early and the file is written meanwhile.
-        last = Pass(self, second, rings[1], Pass(self, first, rings[0]))
+        last = Pass(self, second, rings(), Pass(self, first, own, source))
         for i in range(0, frames, SLAB):
             last.advance(i + SLAB)
-            part = d.conv_out(d.norm_out(self.x[i:i + SLAB]))
+            part = d.conv_out(d.norm_out(self.x.slab(i, i + SLAB)))
             n = part.shape[0]
             part = part.view(n, height, width, 3, 4, 4).permute(0, 1, 5, 2, 4, 3).reshape(n, height * 4, width * 4, 3)
             into[i:i + n].copy_(part.float().add_(1).div_(2).clamp_(0, 1))
@@ -103,7 +117,7 @@ def is_ltx(vae):
 
 def pictures(latent, vae, have):
     """An LTX-2.5 clip decoded whole, or None where that does not fit: another decoder, or a clip too large for the free memory."""
-    if not is_ltx(vae) or latent.shape[0] != 1 or not LastStage.fits(vae.first_stage_model.decoder):
+    if not is_ltx(vae) or latent.shape[0] != 1 or not (early.fits(vae.first_stage_model.decoder) and LastStage.fits(vae.first_stage_model.decoder)):
         return None
     decoder, memory = vae.first_stage_model.decoder, comfy.model_management
     frames, height, width = (latent.shape[2] - 1) * 8 + 1, latent.shape[3] * 8, latent.shape[4] * 8
@@ -112,8 +126,9 @@ def pictures(latent, vae, have):
     if memory.get_free_memory(vae.device) < need:
         return None
     with torch.inference_mode():
-        context = decoder.forward_pre_diffusion(vae.first_stage_model.per_channel_statistics.un_normalize(latent.to(vae.device, vae.vae_dtype)))[0]
-        if context.shape[:3] != (frames, height, width):
+        latent = vae.first_stage_model.per_channel_statistics.un_normalize(latent.to(vae.device, vae.vae_dtype))
+        context = early.stages(decoder, latent)
+        if tuple(context.size[:3]) != (frames, height, width):
             return None
         noise = torch.randn(1, 3, frames, height * 4, width * 4, dtype=vae.vae_dtype, device=vae.device, generator=torch.Generator(vae.device).manual_seed(0))
         return LastStage(decoder).pictures(context, noise, touched(torch.empty(frames, height * 4, width * 4, 3)), have)

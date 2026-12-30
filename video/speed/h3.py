@@ -53,7 +53,7 @@ def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, at
     with CastBiasWeightContext(self.norm1, x, offloadable=True) as (weight, _):
         q8, s = native.quantize(x, norm_eps=self.norm1.eps, weight=weight, scale=scale1, shift=shift1, row=row)
     cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device, dtype=x.dtype)
-    q, k, v = project(attn.qkv_proj, q8, s, x, heads=(128, False, cast(attn.q_norm), cast(attn.k_norm), attn.q_norm.eps, turn_of(rope_freqs))).split(inner, dim=-1)
+    q, k, v = project(attn.qkv_proj, q8, s, x, heads=(128, False, cast(attn.q_norm), cast(attn.k_norm), attn.q_norm.eps, turn_of(rope_freqs), native.fold(128))).split(inner, dim=-1)
     del q8, s
     out = attend(q, k, v, attn.heads)
     del q, k, v

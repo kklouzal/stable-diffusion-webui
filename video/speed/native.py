@@ -7,6 +7,7 @@ import torch
 _P, _I, _L, _F = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
 _lib = ctypes.CDLL(str(pathlib.Path(__file__).with_name("kernels.so")))
 LOG2_E = 1.4426950408889634
+UNIT = 1 / LOG2_E  # the attention's scale for queries that carry fold(dim): the softmax's weights are then plain powers of two of q k
 
 
 class _Attention(ctypes.Structure):
@@ -19,7 +20,7 @@ class _Quant(ctypes.Structure):
 
 class _Product(ctypes.Structure):
     _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I), ("half", _I)]
-    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I)]
+    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I), ("gain", _F)]
 
 
 class _Before(ctypes.Structure):
@@ -27,7 +28,7 @@ class _Before(ctypes.Structure):
 
 
 class _After(ctypes.Structure):
-    _fields_ = [(n, _P) for n in "x out wp bp w_gate w_up w_down modulation".split()]
+    _fields_ = [(n, _P) for n in "x out wp bp w_gate w_up w_down modulation".split()] + [("tokens", _L)]
 
 
 class _Norm(ctypes.Structure):
@@ -35,7 +36,7 @@ class _Norm(ctypes.Structure):
 
 
 class _Rope(ctypes.Structure):
-    _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("tab", _P * 3), ("pos", _P * 3), ("n", _L), ("width", _I), ("head", _I), ("skip", _I), ("eps", _F)]
+    _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("tab", _P * 3), ("pos", _P * 3), ("n", _L), ("width", _I), ("head", _I), ("skip", _I), ("eps", _F), ("gain", _F)]
 
 
 def call(name, *args):
@@ -58,6 +59,11 @@ def upload(to, source):
 
 def ptr(t):
     return None if t is None else t.data_ptr()
+
+
+def fold(dim):
+    """What heads of this size multiply q k with, as an exponent of two.  In the queries it costs nothing; a dense attention called with scale=UNIT is 3 % faster."""
+    return dim ** -0.5 * LOG2_E
 
 
 def attention(q, k, v, scale=None):
@@ -106,17 +112,17 @@ def rms_norm(x, weight=None, eps=1e-6):
     return out
 
 
-def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0):
-    """RMS norm over the whole row and the split-half rotary embedding, in place on [n, K] bf16."""
+def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0, gain=1.0):
+    """gain times the RMS norm over the whole row, and the split-half rotary embedding, in place on [n, K] bf16."""
     pad = lambda ts: (_P * 3)(*([ptr(t) for t in ts] + [None] * (3 - len(ts))))
-    call("vb_norm_rope", ctypes.byref(_Rope(ptr(x), ptr(weight), ptr(x), pad(tables), pad(positions), x.shape[0], x.shape[1], head, skip, eps)))
+    call("vb_norm_rope", ctypes.byref(_Rope(ptr(x), ptr(weight), ptr(x), pad(tables), pad(positions), x.shape[0], x.shape[1], head, skip, eps, gain)))
     return x
 
 
 def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16):
     """int8 q @ weight.T with its scales and bias, as bf16 or fp16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
 
-    heads = (size 128 or 64, woven, norm weight of q, of k, eps, cosines and sines [n, 2 P]) says that the result is q, k and v in heads of that size, one after the
+    heads = (size 128 or 64, woven, norm weight of q, of k, eps, cosines and sines [n, 2 P], gain of q) says that the result is q, k and v in heads of that size, one after the
     other or, woven, taking turns head by head, and has q and k normalised per head (weights may be None) and their pairs (i, i + P), P = 3/8 size, rotated.
 
     With a residual: residual + gate[row] * product, written over the residual.
@@ -127,14 +133,14 @@ def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual
     out = torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
     call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
                                            int(weight_scale.numel() > 1), chunk, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
-                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1]) if heads else ()))))
+                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()))))
     return out
 
 
-def neighbours(q, k, v, out, size, heads, frames, window, ring=0, q_ring=0, scale=1.0):
+def neighbours(q, k, v, out, size, heads, frames, window, ring=0, q_ring=0, scale=1.0, wide=0):
     """3D neighbourhood attention with heads of 64 for the queries of some frames; windows shift inwards at the edges.  With a ring, k and v hold only that
-    many frames (frame t at t % ring); with q_ring so does q."""
-    call("vb_na", *(_P(ptr(t)) for t in (q, k, v, out)), *size, heads, *frames, ring or size[0], *window, _F(scale), q_ring)
+    many frames (frame t at t % ring); with q_ring so does q.  wide: elements from one token to the next in q, k and v, where they are not packed."""
+    call("vb_na", *(_P(ptr(t)) for t in (q, k, v, out)), *size, heads, *frames, ring or size[0], *window, _F(scale * LOG2_E), q_ring, wide)
 
 
 def decoder_before(tokens, **fields):
@@ -143,3 +149,18 @@ def decoder_before(tokens, **fields):
 
 def decoder_after(tokens, **fields):
     call("vb_post", ctypes.byref(_After(**fields)), _L(tokens))
+
+
+class _Turn(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("qkv", "q_norm", "k_norm", "rope_t", "rope_h", "rope_w")] + [("first", _L), ("height", _I), ("width", _I), ("heads", _I)]
+
+
+def turn(qkv, q_norm, k_norm, rope, first, height, width):
+    """Rows of queries, keys and values in heads of 64, bf16, from token first of the clip on: norms and turns the queries and keys of each head in place."""
+    call("vb_turn", ctypes.byref(_Turn(ptr(qkv), ptr(q_norm), ptr(k_norm), *map(ptr, rope), first, height, width, qkv.shape[1] // 192)), _L(qkv.shape[0]))
+
+
+def gate(g, u):
+    """silu(g) * u in place of g, both packed bf16."""
+    call("vb_gate", _P(ptr(g)), _P(ptr(u)), _L(g.numel()))
+    return g
