@@ -10,7 +10,7 @@ for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "read
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .writer import SpeedVideoFile
+from .writer import SpeedVideoFile  # noqa: E402  (the parts come first)
 
 
 class SpeedReady:

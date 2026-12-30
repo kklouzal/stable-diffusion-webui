@@ -6143,7 +6143,8 @@ def _file_revision(st: os.stat_result) -> str:
 
 
 def _gallery_thumbnail_revision(source_stat: os.stat_result) -> str:
-    return f"{_GALLERY_THUMB_RECIPE}-{_file_revision(source_stat)}"
+    # Without the device number: a network share can get another one with every start of the machine.
+    return f"{_GALLERY_THUMB_RECIPE}-{_file_revision(source_stat).partition('-')[2]}"
 
 
 def _iter_gallery_files(root: Path):

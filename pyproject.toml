@@ -31,4 +31,4 @@ ignore = [
 
 [tool.ruff.lint.flake8-bugbear]
 # Allow default arguments like, e.g., `data: List[str] = fastapi.Query(None)`.
-extend-immutable-calls = ["fastapi.Depends", "fastapi.security.HTTPBasic"]
+extend-immutable-calls = ["fastapi.Body", "fastapi.Depends", "fastapi.security.HTTPBasic"]

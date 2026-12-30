@@ -51,7 +51,7 @@ def run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
     return _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
 
 
-def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):  # noqa: B006  (as in the engine)
     if not fits(self, x, rope_freqs, attention, transformer_options):
         return _before(self, x, t_emb, mod_segments, rope_freqs, transformer_options, attention)
     x = x.contiguous()

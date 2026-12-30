@@ -50,6 +50,15 @@ def _gallery(monkeypatch, tmp_path):
     return root
 
 
+def test_a_thumbnail_outlives_a_new_device_number_but_not_a_new_picture(tmp_path):
+    (tmp_path / "a.png").write_bytes(b"a")
+    values = list((tmp_path / "a.png").stat())
+    revision = lambda **changes: app._gallery_thumbnail_revision(app.os.stat_result(
+        [changes.get(name, value) for name, value in zip(("mode", "ino", "dev", "nlink", "uid", "gid", "size"), values)] + values[7:]))
+    assert revision() == revision(dev=values[2] + 1)
+    assert len({revision(), revision(size=2), revision(ino=1)}) == 3
+
+
 def test_one_undecodable_file_name_does_not_hide_the_gallery(tmp_path, monkeypatch, caplog):
     root = _gallery(monkeypatch, tmp_path)
     (root / "good.png").write_bytes(b"x")

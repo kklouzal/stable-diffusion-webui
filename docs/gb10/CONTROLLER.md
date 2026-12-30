@@ -29,7 +29,7 @@ What it uses, below `/opt/stable-diffusion-webui` in the container; `gb10/run.sh
 | `gallery/thumbnails` | `GalleryThumbnails`, likewise | the page's own small copies of them |
 | `outputs`, `models`, `extensions` | as for A1111 | |
 
-**The gallery** is a viewer: a picture is looked at and chosen as an input, never changed, moved, renamed or deleted, and its permissions stay as they are. A picture that the container's user (2323) may not read has no thumbnail and cannot be chosen. Without a `Gallery` entry the page shows none.
+**The gallery** is a viewer: a picture is looked at and chosen as an input, never changed, moved, renamed or deleted, and its permissions stay as they are. A picture that the container's user (2323) may not read has no thumbnail and cannot be chosen. Without a `Gallery` entry the page shows none. With a link to another computer the container starts only while that one can be reached, as with `Outputs`; if it was off when this machine started, run `docker start gb10-a1111-latest` once it is back.
 
 Settings are environment variables with defaults in `controller/app.py`. `gb10/run.sh` passes only the port (`CONTROLLER_PORT`, default 8871). The more useful of the others:
 
@@ -46,7 +46,7 @@ Settings are environment variables with defaults in `controller/app.py`. `gb10/r
 
 ## Security Posture
 
-The page has no login and is intended for a trusted private LAN, not direct internet exposure. Whoever can open it can use A1111, change its settings, and delete LoRA copies. Keep the controller and A1111 ports behind LAN firewalling or an authenticated reverse proxy if the host is reachable from anywhere less trusted.
+The page has no login and is intended for a trusted private LAN, not direct internet exposure. Whoever can open it can use A1111, change its settings, and delete models. Keep the controller and A1111 ports behind LAN firewalling or an authenticated reverse proxy if the host is reachable from anywhere less trusted.
 
 ## UI Doctrine
 
