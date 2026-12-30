@@ -166,6 +166,10 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await unload
         self.assertEqual((await self.until(job, "done", "failed"))["state"], "done")
 
+    async def test_the_engine_leaves_memory_to_other_programs(self):
+        import service
+        self.assertEqual([service.memory_to_leave(free) for free in (100, 44, 40, 32)], [20, 20, 16, 8])
+
     async def test_too_little_memory_and_bad_requests_are_explained(self):
         self.free_gb = 10.0
         self.assertIn("Not enough free memory", (await self.until(await self.make(), "failed"))["error"])

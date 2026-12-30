@@ -52,7 +52,6 @@ class Model:
     max_megapixels: float
     seconds: tuple[float, float, float]  # shortest, longest, default
     fps: tuple[int, ...]
-    needs_gb: float  # system memory a run takes while this model is not loaded yet
     negative_prompt: str | None = None  # the default text; None: the model has no negative prompt
     negative_note: str = ""
     guidance: tuple[float, float, float] | None = None  # lowest, highest, default
@@ -118,9 +117,7 @@ MODELS = {model.id: model for model in (
         max_megapixels=1.7,
         seconds=(4, 15, 5),
         fps=(24,),
-        needs_gb=40,
-        negative_note="MiniMax-H3 has no negative prompt",
-        sparse_hint="Skips the weakest links between frames. Quicker, and slightly less exact",
+        sparse_hint="Takes a little over half the time. Small details can come out differently",
         notice="Its licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission.",
     ),
     Model(
@@ -138,9 +135,8 @@ MODELS = {model.id: model for model in (
         max_megapixels=2.1,
         seconds=(2, 20, 5),
         fps=(24, 25, 30, 48),
-        needs_gb=36,
         negative_prompt="blurry, low quality, distorted face, deformed hands, extra limbs, text, watermark, logo, flickering",
-        negative_note="Used only when Prompt strength is above 1, which doubles the time",
+        negative_note="The negative prompt counts only when Prompt strength is above 1, which doubles the time",
         guidance=(1, 4, 1),
         image_strength=(0.3, 1, 0.7),
     ),

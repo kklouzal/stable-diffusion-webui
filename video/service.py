@@ -34,6 +34,8 @@ PORT = int(os.environ.get("VIDEO_PORT", "7861"))
 ENGINE_PORT = int(os.environ.get("VIDEO_ENGINE_PORT", "8188"))
 IDLE_SECONDS = float(os.environ.get("VIDEO_IDLE_SECONDS", "600"))
 KEEP_FREE_GB = float(os.environ.get("VIDEO_KEEP_FREE_GB", "20"))  # the engine drops idle models rather than use this memory
+ENGINE_GB = 24  # either model works in this without slowing down: about 20 GB of weights and the frames in progress
+LEAST_FREE_GB = 8  # what a machine with little free memory still keeps
 ENGINE_READY_SECONDS = 180
 CANCEL_SECONDS = 20  # an engine that has not stopped a cancelled job by then is stopped itself
 MAX_WAITING = 10
@@ -55,6 +57,11 @@ class Cancelled(Exception):
 def available_memory_gb() -> float:
     with open("/proc/meminfo") as f:
         return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) / 2**20
+
+
+def memory_to_leave(free_gb: float) -> float:
+    """What the engine must leave free: KEEP_FREE_GB, or less where that would not leave ENGINE_GB for the engine."""
+    return max(LEAST_FREE_GB, min(KEEP_FREE_GB, free_gb - ENGINE_GB))
 
 
 def decode_image(value, label: str, size: tuple[int, int]) -> Image.Image:
@@ -90,9 +97,14 @@ class Engine:
         return self.process is not None and self.process.returncode is None
 
     async def start(self) -> None:
+        """Starts the engine unless it runs; refuses when the machine has too little memory for a video."""
         if self.running:
             return
         await self.stop()
+        free_gb = await asyncio.to_thread(available_memory_gb)
+        if free_gb < ENGINE_GB + LEAST_FREE_GB:
+            raise JobFailed(f"Not enough free memory: a video needs about {ENGINE_GB + LEAST_FREE_GB} GB and {free_gb:.0f} GB is free. "
+                            "Stop another program that holds a lot of memory, then try again.")
         for name in ("input", "output", "temp", "user"):
             shutil.rmtree(RUN_ROOT / name, ignore_errors=True)
             (RUN_ROOT / name).mkdir(parents=True)
@@ -102,7 +114,7 @@ class Engine:
             "--output-directory", str(RUN_ROOT / "output"), "--temp-directory", str(RUN_ROOT / "temp"),
             "--user-directory", str(RUN_ROOT / "user"), "--front-end-root", "/opt/video/no-web-page",
             "--disable-all-custom-nodes", "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
-            "--vram-headroom", str(KEEP_FREE_GB),
+            "--vram-headroom", f"{memory_to_leave(free_gb):.1f}",
             "--database-url", "sqlite:///:memory:", cwd=RUN_ROOT, start_new_session=True)
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
         deadline = time.monotonic() + ENGINE_READY_SECONDS
@@ -253,7 +265,8 @@ class Service:
     async def run(self, job: Job) -> None:
         job.state, job.phase, job.started = "running", "Starting the video engine", time.time()
         try:
-            await self.make_room(job.request.model)
+            if self.engine.model_id != job.request.model.id:
+                await self.engine.stop()  # drops the other model's files
             await self.engine.start()
             if job.cancel_requested:
                 raise Cancelled
@@ -282,16 +295,6 @@ class Service:
             job.images = []
             for path in (RUN_ROOT / "input").glob(f"{job.id}-*"):
                 path.unlink(missing_ok=True)
-
-    async def make_room(self, model) -> None:
-        """Another model's files are dropped first; then the machine must have the memory this one needs."""
-        if self.engine.running and self.engine.model_id == model.id:
-            return
-        await self.engine.stop()
-        free = await asyncio.to_thread(available_memory_gb)
-        if free < model.needs_gb:
-            raise JobFailed(f"Not enough free memory: {model.label.split(' ·')[0]} needs about {model.needs_gb:.0f} GB and {free:.0f} GB is free. "
-                            "Stop another program that holds a lot of memory, then try again.")
 
     @staticmethod
     def keep(video: Path, job: Job) -> str:
