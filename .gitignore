@@ -68,3 +68,4 @@ gb10/warm-delay-*.patch
 # Claude Code session state (agent worktrees, settings)
 .claude/
 /modules/video/speed/kernels.so
+/controller/state/
