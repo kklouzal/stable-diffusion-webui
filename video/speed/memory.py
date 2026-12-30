@@ -45,6 +45,22 @@ def get_free_memory(dev=None, torch_free_too=False):
     return (free, inside) if torch_free_too else free
 
 
+_load_models_gpu = comfy.model_management.load_models_gpu
+
+
+def load_models_gpu(models, memory_required=0, **options):
+    """The engine makes room for a dynamically loaded model page by page while that model already runs, and each time waits for all the work queued so far.
+    This makes the room beforehand, out of the models that have been idle for longest.  With the kernels here both video models work in less than a third of
+    what the engine expects them to need besides their weights."""
+    wanted = [model for model in models if model.is_dynamic()]
+    if wanted:
+        missing = sum(model.model_size() - model.loaded_size() for model in wanted) + memory_required / 3 - get_free_memory(wanted[0].load_device)
+        for other in reversed(comfy.model_management.current_loaded_models):
+            if missing > 0 and other.model.is_dynamic() and not any(other.model.is_clone(model) for model in wanted):
+                missing -= other.model.partially_unload(None, missing)
+    return _load_models_gpu(models, memory_required, **options)
+
+
 _decode = MiniMaxH3VideoVAE.decode
 
 
@@ -93,6 +109,7 @@ def copy_from(self, src, non_blocking=False):
 
 def install():
     comfy.model_management.get_free_memory = get_free_memory
+    comfy.model_management.load_models_gpu = load_models_gpu
     comfy.model_management.vae_offload_device = comfy.model_management.get_torch_device
     comfy.sd1_clip.model_management = _Memory()
     MiniMaxH3VideoVAE.decode = decode

@@ -30,6 +30,10 @@ class _After(ctypes.Structure):
     _fields_ = [(n, _P) for n in "x out wp bp w_gate w_up w_down modulation".split()]
 
 
+class _Norm(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("n", _L), ("width", _I), ("kind", _I), ("eps", _F)]
+
+
 class _Rope(ctypes.Structure):
     _fields_ = [(n, _P) for n in ("x", "weight", "o")] + [("tab", _P * 3), ("pos", _P * 3), ("n", _L), ("width", _I), ("head", _I), ("skip", _I), ("eps", _F)]
 
@@ -84,6 +88,22 @@ def quantize(x, act=None, norm_eps=None, weight=None, scale=None, shift=None, ro
     call("vb_quant", ctypes.byref(_Quant(ptr(x), ptr(weight), ptr(scale), ptr(shift), ptr(head), ptr(head_bias), ptr(row), ptr(gates), ptr(q), ptr(s), n, width,
                                          ACT[act] if norm_eps is None else 0, 0 if gates is None else width // gates.shape[1], norm_eps or 0.0, x.dtype == torch.float16)))
     return (q, s) if heads is None else (q, s, gates)
+
+
+KIND = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+
+
+def rms_norm(x, weight=None, eps=1e-6):
+    """x / sqrt(mean(x^2) + eps) * weight over the last dimension, or None for tensors that the kernel does not take."""
+    width = x.shape[-1]
+    if not x.is_cuda or x.dtype not in KIND or width % 8:
+        return None
+    x = x.contiguous()
+    if x.data_ptr() % 16 or weight is not None and (not weight.is_cuda or weight.dtype != x.dtype or weight.shape != (width,) or not weight.is_contiguous() or weight.data_ptr() % 16):
+        return None
+    out = torch.empty_like(x)
+    call("vb_rms_norm", ctypes.byref(_Norm(ptr(x), ptr(weight), ptr(out), x.numel() // width, width, KIND[x.dtype], eps)))
+    return out
 
 
 def norm_rope(x, weight, eps, head, tables=(), positions=(), skip=0):

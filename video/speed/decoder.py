@@ -12,7 +12,7 @@ from comfy.ldm.lightricks.vae import na_diffusion_decoder as engine
 from . import native
 from .memory import touched
 
-SLAB = 16  # frames
+SLAB = 8  # frames
 WIDTH = 256 * 2  # bytes per token of the last stage
 
 
