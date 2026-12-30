@@ -277,14 +277,19 @@ def sgm_resblock_forward(orig_func, self, x, emb):
     h = nhwc_group_norm.group_norm(in_layers[0], x, act="silu")
     if h is None:
         return orig_func(self, x, emb)
-    h = in_layers[2](h)
+    h, bias = openclaw_layout_folds.conv_deferring_bias(in_layers[2], h)
     emb_out = self.emb_layers(emb).type(h.dtype)
-    while len(emb_out.shape) < len(h.shape):
-        emb_out = emb_out[..., None]
-    h = h + emb_out
-    fused = nhwc_group_norm.group_norm(out_layers[0], h, act="silu") if bf16_native_norm_eligible(out_layers[0], h) else None
-    h = out_layers(h) if fused is None else out_layers[3](out_layers[2](fused))
-    return self.skip_connection(x) + h
+    fused = None
+    if emb_out.dim() == 2 and bf16_native_norm_eligible(out_layers[0], h):
+        fused = nhwc_group_norm.group_norm(out_layers[0], h, act="silu", conv_bias=bias, embedding=emb_out)
+    if fused is None:
+        while len(emb_out.shape) < len(h.shape):
+            emb_out = emb_out[..., None]
+        h, bias = out_layers(openclaw_layout_folds.add_bias(h, bias) + emb_out), None
+    else:
+        h, bias = openclaw_layout_folds.conv_deferring_bias(out_layers[3], out_layers[2](fused))
+    skip, skip_bias = openclaw_layout_folds.conv_deferring_bias(self.skip_connection, x)
+    return openclaw_layout_folds.add_skip(skip, h, bias, skip_bias)
 
 
 class VaeGroupNorm(torch.nn.GroupNorm):
@@ -328,16 +333,16 @@ def sgm_vae_resnet_block_forward(orig_func, self, x, temb, **kwargs):
     h = nhwc_group_norm.group_norm(norm1, x, act="silu")
     if h is None:
         return orig_func(self, x, temb, **kwargs)
-    h = self.conv1(h)
+    h, bias = openclaw_layout_folds.conv_deferring_bias(self.conv1, h)
     if temb is not None:
-        h = h + self.temb_proj(nonlinearity(temb))[:, :, None, None]
-    fused = nhwc_group_norm.group_norm(norm2, h, act="silu") if nhwc_group_norm.vae_norm_eligible(norm2, h) else None
-    h = nonlinearity(norm2(h)) if fused is None else fused
-    h = self.dropout(h)
-    h = self.conv2(h)
+        h, bias = openclaw_layout_folds.add_bias(h, bias) + self.temb_proj(nonlinearity(temb))[:, :, None, None], None
+    fused = nhwc_group_norm.group_norm(norm2, h, act="silu", conv_bias=bias) if nhwc_group_norm.vae_norm_eligible(norm2, h) else None
+    h = nonlinearity(norm2(openclaw_layout_folds.add_bias(h, bias))) if fused is None else fused
+    h, bias = openclaw_layout_folds.conv_deferring_bias(self.conv2, self.dropout(h))
+    skip_bias = None
     if self.in_channels != self.out_channels:
-        x = self.conv_shortcut(x) if self.use_conv_shortcut else self.nin_shortcut(x)
-    return x + h
+        x, skip_bias = openclaw_layout_folds.conv_deferring_bias(self.conv_shortcut if self.use_conv_shortcut else self.nin_shortcut, x)
+    return openclaw_layout_folds.add_skip(x, h, bias, skip_bias)
 
 
 def transformer_block_init(orig_func, self, *args, **kwargs):

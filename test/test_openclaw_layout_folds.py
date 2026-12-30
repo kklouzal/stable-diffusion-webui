@@ -595,7 +595,7 @@ def test_cuda_conv_defers_its_bias_only_when_nothing_else_reads_the_output(defau
         expected = conv(x)
         y, bias = folds.conv_deferring_bias(conv, x)
         assert bias is conv.bias and not torch.equal(y, expected)
-        assert torch.equal(folds._add_bias(y, bias), expected)
+        assert torch.equal(folds.add_bias(y, bias), expected)
         assert "_conv_forward" not in vars(conv)
 
         seen = []

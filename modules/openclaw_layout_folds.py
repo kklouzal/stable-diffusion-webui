@@ -207,11 +207,11 @@ def _tiled_group_norm_add(h: torch.Tensor, other: torch.Tensor | None, bias: tor
     return out
 
 
-def _tiled_bias_and_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor) -> torch.Tensor | None:
-    """Try skip + (h + bias) for a dense skip operand of h's shape in either layout, which the result keeps."""
+def _tiled_bias_and_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor, skip_bias: torch.Tensor | None) -> torch.Tensor | None:
+    """Try (skip + skip_bias) + (h + bias) for a dense skip operand of h's shape in either layout, which the result keeps."""
     if skip.shape != h.shape or (skip_nhwc := _decoder_nhwc(skip)) is None:
         return None
-    ready = _tiled_add_grid(h, skip, bias)
+    ready = _tiled_add_grid(h, skip, bias, *(() if skip_bias is None else (skip_bias,)))
     if ready is None:
         return None
 
@@ -219,7 +219,8 @@ def _tiled_bias_and_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor
     _, c, rows, cols = h.shape
     out = torch.empty(h.shape, dtype=h.dtype, device=h.device, memory_format=_CL if skip_nhwc else torch.contiguous_format)
     kernels.channels_last_bias_and_skip[grid](
-        h, bias, skip, out, c, rows * cols, SKIP_NCHW=not skip_nhwc, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
+        h, bias, skip, bias if skip_bias is None else skip_bias, out, c, rows * cols,
+        SKIP_NCHW=not skip_nhwc, SKIP_BIAS=skip_bias is not None, BLOCK_C=_ADD_TILE, BLOCK_HW=_ADD_TILE, num_warps=4,
         extern_libs=extern_libs, enable_reflect_ftz=False, enable_fp_fusion=False,
     )
     return out
@@ -232,7 +233,8 @@ def conv_deferring_bias(conv: torch.nn.Module, x: torch.Tensor) -> tuple[torch.T
     padding run. Hooks and functional LoRA read the finished output, so they keep the stock call."""
     if (
         type(conv) is not torch.nn.Conv2d or conv.bias is None or not x.is_cuda or x.dtype != torch.bfloat16
-        or conv.weight.dtype != torch.bfloat16 or conv.bias.dtype != torch.bfloat16 or not nhwc_group_norm.is_nhwc(conv.weight) or conv.out_channels % _ADD_TILE
+        or conv.weight.dtype != torch.bfloat16 or conv.bias.dtype != torch.bfloat16 or conv.out_channels % _ADD_TILE
+        or not (nhwc_group_norm.is_nhwc(conv.weight) or conv.kernel_size == (1, 1))  # A 1x1 weight is dense in both layouts.
         or torch.is_grad_enabled() or getattr(shared.opts, "lora_functional", False)
         or nhwc_group_norm.has_forward_hooks(conv) or "_conv_forward" in vars(conv) or torch.nn.Conv2d._conv_forward is not _CONV_FORWARD
         or not openclaw_gb10_triton.torch_build_supported() or openclaw_gb10_triton.torch_dispatch_intercepted()
@@ -254,7 +256,7 @@ def conv_deferring_bias(conv: torch.nn.Module, x: torch.Tensor) -> tuple[torch.T
     return y, deferred
 
 
-def _add_bias(h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+def add_bias(h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     """What ATen's convolution does with the bias."""
     return h if bias is None else h.add_(bias.view(1, -1, 1, 1))
 
@@ -291,29 +293,29 @@ def add_for_group_norm(h: torch.Tensor, other: torch.Tensor, norm: torch.nn.Modu
         and _gn_reads_nchw(h)
     ):
         if openclaw_gb10_triton.torch_dispatch_intercepted():
-            return (_add_bias(h, bias) + other).contiguous()
+            return (add_bias(h, bias) + other).contiguous()
         tiled = _tiled_group_norm_add(h, other, bias)
         if tiled is not None:
             return tiled
-        h = _add_bias(h, bias)
+        h = add_bias(h, bias)
         if torch.broadcast_shapes(h.shape, other.shape) == h.shape:
             return torch.add(h, other, out=torch.empty(h.shape, dtype=torch.result_type(h, other), device=h.device))
         return h + other
-    return _add_bias(h, bias) + other
+    return add_bias(h, bias) + other
 
 
 def bias_for_group_norm(h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     """h + bias for a GroupNorm that reads an NCHW copy of a channels_last h (modules/openclaw_gn_transpose.py makes it)."""
     if bias is not None and gn_transpose.ENABLED and (tiled := _tiled_group_norm_add(h, None, bias)) is not None:
         return tiled
-    return _add_bias(h, bias)
+    return add_bias(h, bias)
 
 
-def add_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-    """skip + (h + bias)"""
-    if bias is not None and (tiled := _tiled_bias_and_skip(skip, h, bias)) is not None:
+def add_skip(skip: torch.Tensor, h: torch.Tensor, bias: torch.Tensor | None, skip_bias: torch.Tensor | None = None) -> torch.Tensor:
+    """(skip + skip_bias) + (h + bias)"""
+    if bias is not None and (tiled := _tiled_bias_and_skip(skip, h, bias, skip_bias)) is not None:
         return tiled
-    return skip + _add_bias(h, bias)
+    return add_bias(skip, skip_bias) + add_bias(h, bias)
 
 
 def _plain_silu(module: torch.nn.Module) -> bool:
@@ -343,7 +345,8 @@ def sgm_resblock_forward(orig_func, self, x, emb):
         emb_out = emb_out[..., None]
     h = add_for_group_norm(h, emb_out, out_layers[0], bias)
     h, bias = conv_deferring_bias(out_layers[3], out_layers[2](silu_for_conv(out_layers[0](h), out_layers[3])))
-    return add_skip(self.skip_connection(x), h, bias)
+    skip, skip_bias = conv_deferring_bias(self.skip_connection, x)
+    return add_skip(skip, h, bias, skip_bias)
 
 
 def sgm_vae_resnet_block_forward(orig_func, self, x, temb, **kwargs):
@@ -355,9 +358,10 @@ def sgm_vae_resnet_block_forward(orig_func, self, x, temb, **kwargs):
     h, bias = conv_deferring_bias(self.conv1, silu_for_conv(self.norm1(x), self.conv1))
     h = bias_for_group_norm(h, bias)
     h, bias = conv_deferring_bias(self.conv2, self.dropout(silu_for_conv(self.norm2(h), self.conv2)))
+    skip_bias = None
     if self.in_channels != self.out_channels:
-        x = self.conv_shortcut(x) if self.use_conv_shortcut else self.nin_shortcut(x)
-    return add_skip(x, h, bias)
+        x, skip_bias = conv_deferring_bias(self.conv_shortcut if self.use_conv_shortcut else self.nin_shortcut, x)
+    return add_skip(x, h, bias, skip_bias)
 
 
 def install():

@@ -47,9 +47,10 @@ def channels_last_add_to_nchw(
 
 @triton.jit
 def channels_last_bias_and_skip(
-    source, bias, skip, target, channels, pixels, SKIP_NCHW: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_HW: tl.constexpr,
+    source, bias, skip, skip_bias, target, channels, pixels,
+    SKIP_NCHW: tl.constexpr, SKIP_BIAS: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_HW: tl.constexpr,
 ):
-    # skip + (source + bias), written in the layout of the skip operand, as ATen does.
+    # (skip + skip_bias) + (source + bias), written in the layout of the skip operand, as ATen does.
     hw = tl.program_id(0).to(tl.int64) * BLOCK_HW + tl.arange(0, BLOCK_HW)
     c = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
     base = tl.program_id(2).to(tl.int64) * channels * pixels
@@ -57,5 +58,8 @@ def channels_last_bias_and_skip(
     channels_last = base + hw[:, None] * channels + c[None, :]
     value = _add_conv_bias(tl.load(source + channels_last, mask=mask, other=0).to(tl.float32), bias, c, channels)
     position = base + c[None, :] * pixels + hw[:, None] if SKIP_NCHW else channels_last
-    value = libdevice.add_rn(tl.load(skip + position, mask=mask, other=0).to(tl.float32), value)
+    skipped = tl.load(skip + position, mask=mask, other=0).to(tl.float32)
+    if SKIP_BIAS:
+        skipped = _add_conv_bias(skipped, skip_bias, c, channels)
+    value = libdevice.add_rn(skipped, value)
     tl.store(target + position, value.to(tl.bfloat16), mask=mask)

@@ -213,7 +213,10 @@ def launch_config(n: int, c: int, hw: int) -> dict[str, int]:
     }
 
 
-def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bias: torch.Tensor, eps: float, silu: bool) -> torch.Tensor | None:
+def _launch(
+    kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bias: torch.Tensor, eps: float, silu: bool,
+    conv_bias: torch.Tensor | None = None, embedding: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     n, c, h, w = x.shape
     hw = h * w
     config = launch_config(n, c, hw)
@@ -230,8 +233,10 @@ def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bi
     partial = torch.empty((2, n, tiles, c), device=x.device, dtype=torch.float32)
     stats = torch.empty((n, groups, 2), device=x.device, dtype=torch.float32)
     y = torch.empty_like(x)  # channels_last, like x
+    addends = (x if conv_bias is None else conv_bias, x if embedding is None else embedding)
+    added = {"BIAS": conv_bias is not None, "EMBEDDING": embedding is not None}
     kernels.channel_stats_kernel[(tiles, chunks)](
-        x, partial[0], partial[1], hw, c, tiles,
+        x, *addends, partial[0], partial[1], hw, c, tiles, **added,
         TILE_HW=config["tile_hw"], BLOCK_HW=config["stats_block_hw"], BLOCK_C=block_c, num_warps=4, enable_fp_fusion=True,
     )
     kernels.group_stats_kernel[(n, groups)](
@@ -240,14 +245,25 @@ def _launch(kernels: Any, x: torch.Tensor, groups: int, weight: torch.Tensor, bi
     )
     apply_block_hw = config["apply_block_hw"]
     kernels.apply_kernel[(-(-hw // apply_block_hw), chunks)](
-        x, y, weight, bias, stats, hw, c, c // groups, groups,
+        x, *addends, y, weight, bias, stats, hw, c, c // groups, groups, **added,
         BLOCK_HW=apply_block_hw, BLOCK_C=block_c, SILU=silu, num_warps=8, enable_fp_fusion=True,
     )
     return y
 
 
-def group_norm(module: torch.nn.GroupNorm, x: torch.Tensor, act: str | None = None) -> torch.Tensor | None:
+def _addend_ready(t: torch.Tensor, x: torch.Tensor, shape: tuple[int, ...]) -> bool:
+    return (type(t) in (torch.Tensor, torch.nn.Parameter) and t.device == x.device and t.dtype == x.dtype
+            and t.layout == torch.strided and t.shape == shape and t.is_contiguous() and not t.is_neg())
+
+
+def group_norm(
+    module: torch.nn.GroupNorm, x: torch.Tensor, act: str | None = None,
+    conv_bias: torch.Tensor | None = None, embedding: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     """GroupNorm `module` (then SiLU when act == "silu") of channels_last `x` on the NHWC kernels, or None.
+
+    conv_bias [C] and embedding [N, C] are added to x first, in that order, each add rounded to x's dtype: the values of
+    x.add(conv_bias) and .add(embedding), without the two passes over the activations.
 
     The caller owns the precision decision (the torch path it replaces must compute in x's dtype from x's dtype weights)
     and the scope check. None means: take the torch path, nothing was computed. Output is channels_last, x's dtype.
@@ -281,7 +297,11 @@ def group_norm(module: torch.nn.GroupNorm, x: torch.Tensor, act: str | None = No
            for t in (weight, bias)):
         _fallback("unsupported_affine")
         return None
-    y = _launch(kernels, x, groups, weight, bias, float(module.eps), act == "silu")
+    if ((conv_bias is not None and not _addend_ready(conv_bias, x, (channels,)))
+            or (embedding is not None and not _addend_ready(embedding, x, (x.shape[0], channels)))):
+        _fallback("unsupported_addend")
+        return None
+    y = _launch(kernels, x, groups, weight, bias, float(module.eps), act == "silu", conv_bias, embedding)
     if y is not None:
         _COUNTS["group_norm_silu" if act else "group_norm"] += 1
     return y
