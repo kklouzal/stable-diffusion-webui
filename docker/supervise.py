@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Runs the container's two programs: A1111, and the controller page that people use it with.
 
-A1111 ending by itself ends the container, and Docker starts both anew. The page ending by itself is only started again: no
-generation is lost for it. The page can have A1111 restarted, which it does when A1111 hangs, and stays up meanwhile: it connects
-to the socket, sends "restart", and gets "ok" once A1111 was started again, or the reason why not.
+Either is started again when it ends by itself, and the other one stays: the page repeats the generation that a crash of A1111
+cost it. Only an A1111 that ends soon after its start ends the container: a deploy (gb10/run.sh) notices that, and Docker spaces
+out the attempts. The page can have A1111 restarted, which it does when A1111 hangs: it connects to the socket, sends "restart",
+and gets "ok" once A1111 was started again, or the reason why not.
 """
 import os
 import queue
@@ -12,10 +13,12 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 STOP_SECONDS = 110  # for A1111 to end by itself; below the 120 s after which `docker stop` (gb10/run.sh) kills the container
 KILL_SECONDS = 30  # a killed process stays until the GPU driver lets go of it
+SOON_SECONDS = 600  # an A1111 that ends within them does not work; loading and the warm-up take one or two minutes
 PAGE_PAUSE_SECONDS = 5  # before a page that ended is started again
 
 
@@ -26,9 +29,10 @@ def log(text):
 class Program:
     def __init__(self, name, command, ended):
         self.name, self.command, self.ended = name, command, ended
-        self.process = None
+        self.process, self.started = None, 0.0
 
     def start(self):
+        self.started = time.monotonic()
         self.process = subprocess.Popen(self.command)
         threading.Thread(target=self._watch, args=(self.process,), daemon=True).start()
 
@@ -110,7 +114,10 @@ class Supervisor:
                     continue  # the one that a restart replaced
                 log(f"{program.name} ended with status {process.returncode}")
                 if program is self.webui:
-                    break
+                    if time.monotonic() - program.started < SOON_SECONDS:
+                        break
+                    program.start()
+                    continue
                 threading.Timer(PAGE_PAUSE_SECONDS, self.events.put, [("start page", None)]).start()
         self.page.process.terminate()
         if self.webui.process.poll() is None:

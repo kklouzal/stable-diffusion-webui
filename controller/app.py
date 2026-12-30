@@ -316,7 +316,8 @@ def long_runtime_job(label: str, *, detail: Any = None):
 def serialized_a1111_runtime(func):
     """Serialize a route with all other work that drives or mutates the A1111 runtime.
 
-    Routes normally wait their turn. During a long-running job they return its label and a 409 response.
+    Routes normally wait their turn, and for an A1111 that is loading. During a long-running job they return its label
+    and a 409 response.
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -327,6 +328,8 @@ def serialized_a1111_runtime(func):
             if label:
                 return jsonify({"ok": False, "error": f"Busy: {label} is running. Abort it or wait for it to finish.", "busy": label}), 409
         try:
+            with _A1111_RESTART_LOCK:  # held while A1111 loads, at the container's start or after a restart
+                pass
             return func(*args, **kwargs)
         finally:
             _A1111_RUNTIME_LOCK.release()
@@ -2899,11 +2902,10 @@ def restart_a1111(*, unless_restarted_since: float) -> bool:
 
 
 def await_a1111_start() -> None:
-    """A1111 starts along with this page and takes a while to load: a generation asked for meanwhile waits for it, as for
-    any restart, instead of having it start once more."""
+    """A1111 starts along with this page and takes a while to load: what drives it meanwhile waits for the lock, as during
+    any restart (serialized_a1111_runtime)."""
     with _A1111_RESTART_LOCK:
-        if wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS):
-            _A1111_RESTART_STATE["completed_at"] = time.time()
+        wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS)
 
 
 def _a1111_progress_signature(progress: float, state: dict[str, Any]) -> tuple[Any, ...]:

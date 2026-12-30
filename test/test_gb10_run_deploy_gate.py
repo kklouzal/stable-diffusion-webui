@@ -131,6 +131,9 @@ elif command == "run":
         fail(f"Error: name {name} in use")
     env = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"]
     containers[name] = {"image": image_id, "labels": options("--label"), "status": "exited" if image_id in state["crash_images"] else "running", "restarts": 0, "env": env, "run_args": argv}
+elif command == "exec" and argv[2:] == ["test", "-e", "/opt/stable-diffusion-webui/controller/app.py"]:
+    if containers[argv[1]]["image"] not in state["page_images"]:
+        fail("")
 elif command == "logs":
     print("fake container log line")
 else:
@@ -266,7 +269,7 @@ def deploy(tmp_path):
         "tags": {"local/gb10-a1111:latest": NEW_ID, "local/gb10-a1111:old": UNLABELED_ID},
         "images": {NEW_ID: NEW_LABELS, OLD_ID: {}, UNLABELED_ID: {"org.opencontainers.image.version": "24.04"}},
         "containers": {"gb10-a1111-latest": {"image": OLD_ID, "status": "running", "restarts": 0, "env": ["A1111_PORT=7860"]}},
-        "unready_images": [], "crash_images": [], "smoke_fail_images": [], "ps_failures": [], "calls": [],
+        "unready_images": [], "crash_images": [], "smoke_fail_images": [], "page_images": [NEW_ID], "ps_failures": [], "calls": [],
     }
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
@@ -414,8 +417,9 @@ def test_the_page_gets_its_port_and_state_and_reads_the_gallery_only(deploy, tmp
     assert [mount for mount in _mounts(deploy) if "/gallery/" in mount] == [f"{deploy.host}/Gallery:{app}/gallery/pictures:ro", f"{deploy.host}/GalleryThumbnails:{app}/gallery/thumbnails"]
     assert f"{deploy.host}/Controller:{app}/controller/state" in _mounts(deploy)
     assert "A1111_CONTROLLER_PORT=8871" in deploy.state()["containers"]["gb10-a1111-latest"]["env"]
-    # No command names the pictures but to look whether they are there.
-    assert {command for command in deploy.sudo_commands() if command.split()[-1].endswith("/Gallery")} == {f"test -d {deploy.host}/Gallery"}
+    # No command names the pictures but to look whether they are there and may be read.
+    as_the_page = "setpriv --reuid=2323 --regid=2323 --clear-groups test"
+    assert {command for command in deploy.sudo_commands() if command.split()[-1].endswith("/Gallery")} == {f"{test} {deploy.host}/Gallery" for test in ("test -d", f"{as_the_page} -r", f"{as_the_page} -x")}
     assert (pictures / "a.png").stat() == before
 
 
@@ -435,13 +439,32 @@ def test_an_unreachable_gallery_stops_the_deploy_before_anything_changes(deploy,
     assert not any(call[:1] in (["stop"], ["rename"], ["run"]) for call in deploy.state()["calls"])
 
 
-def test_another_server_on_the_page_s_port_stops_the_deploy_before_production_does(deploy):
-    """The replaced container has no page, so whoever answers there now would answer for the new one too."""
+def test_a_thumbnail_folder_that_is_not_there_stops_the_deploy_before_anything_changes(deploy, tmp_path):
+    (tmp_path / "pictures").mkdir()
+    (deploy.host / "Gallery").symlink_to(tmp_path / "pictures")
+    (deploy.host / "GalleryThumbnails").symlink_to(tmp_path / "unmounted")
+
+    result = deploy.run()
+
+    assert result.returncode != 0 and "thumbnail folder is missing or not writable" in result.stdout
+    assert not any(call[:1] in (["stop"], ["rename"], ["run"]) for call in deploy.state()["calls"])
+
+
+@pytest.mark.parametrize("previous", ["no page", "an older image that was given the port", "a page on that port"])
+def test_another_server_on_the_page_s_port_stops_the_deploy_before_production_does(deploy, previous):
+    """Whoever answers there would answer for the new page too. Only a page on that port has to stop before this can be told."""
     with socket.create_server(("127.0.0.1", 0)) as other:
-        result = deploy.run(CONTROLLER_PORT=str(other.getsockname()[1]))
+        port = str(other.getsockname()[1])
+        if previous != "no page":
+            containers = deploy.state()["containers"]
+            containers["gb10-a1111-latest"]["env"].append(f"A1111_CONTROLLER_PORT={port}")
+            deploy.set(containers=containers, page_images=[NEW_ID, OLD_ID] if previous == "a page on that port" else [NEW_ID])
+        result = deploy.run(CONTROLLER_PORT=port)
 
     assert result.returncode != 0 and "choose another CONTROLLER_PORT or stop it" in result.stdout
-    assert not any(call[:1] in (["stop"], ["rename"], ["run"]) for call in deploy.state()["calls"])
+    calls = deploy.state()["calls"]
+    assert not any(call[0] == "run" for call in calls)
+    assert any(call[0] == "stop" for call in calls) == (previous == "a page on that port")
 
 
 def test_the_caller_can_turn_the_layout_switches_off(deploy):

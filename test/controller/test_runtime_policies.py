@@ -125,17 +125,19 @@ def test_restart_is_deduplicated_after_a_completed_restart(monkeypatch):
     assert calls == []
 
 
-def test_a_generation_during_the_start_waits_for_a1111_instead_of_restarting_it(monkeypatch):
-    monkeypatch.setattr(app, "_A1111_RESTART_STATE", {"completed_at": 0.0, "error": ""})
-    asked, loading, loaded = [], app.threading.Event(), app.threading.Event()
-    monkeypatch.setattr(app, "ask_supervisor_for_restart", lambda: asked.append(1))
+def test_a_generation_during_the_start_waits_for_a1111(monkeypatch):
+    loading, loaded, was_loaded = app.threading.Event(), app.threading.Event(), []
     monkeypatch.setattr(app, "wait_for_a1111_ready", lambda timeout: loading.set() or loaded.wait(10))
+
+    def prepare(*args, **kwargs):  # the first step, which may already ask A1111 for its LoRAs
+        was_loaded.append(loaded.is_set())
+        raise app.ApiError(400, "far enough")
+    monkeypatch.setattr(app, "prepare_generation", prepare)
     app.threading.Thread(target=app.await_a1111_start, daemon=True).start()
     assert loading.wait(10)
-    failed_at = app.time.time()
     app.threading.Timer(.1, loaded.set).start()
-    assert app.restart_a1111(unless_restarted_since=failed_at) is True
-    assert asked == []
+    assert app.app.test_client().post("/api/txt2img").json["error"] == "far enough"
+    assert was_loaded == [True]
 
 
 @pytest.mark.parametrize("answer, error", [("ok", None), ("A1111 did not end, not even when killed", "not even when killed"), ("", "the container is stopping"), (None, "No such file")])

@@ -113,8 +113,8 @@ touches production.
 
 Order of operations:
 
-1. Create the host directories, the `Outputs` symlink and the `config/` files. Check that a `Gallery` link leads somewhere. Check runtime access to the central
-   model directories and aliases.
+1. Create the host directories, the `Outputs` symlink and the `config/` files. Check runtime access to the central
+   model directories and aliases, to `Gallery` (reading) and to `GalleryThumbnails` (writing).
 2. Discover the owned extensions under `extensions/`.
 3. Run the checks that can fail without touching production:
    - no `${CONTAINER_NAME}-previous` container is left from an unfinished deploy
@@ -136,7 +136,7 @@ Order of operations:
    - `models/` (ControlNet models)
 6. Patch the host-installed third-party extensions in place: `gb10/patch-*.py`, built on the `gb10/patchlib.py`
    contract. Each patcher accepts a pristine upstream file or an already-patched one, and fails on anything else.
-7. Set runtime ownership on the app-owned extension, config and app-cache directories, then start the new
+7. Set runtime ownership on the app-owned extension, config, app-cache and `Controller` directories, then start the new
    container from the image ID. Model-store provisioning and ownership belong to the store operator.
 8. Wait until the new container answers `/sdapi/v1/progress` (`READY_TIMEOUT`), then run `gb10/smoke-test.sh`. A
    container that exits or restarts fails at once. The API answers while the startup warm-up runs; the smoke test

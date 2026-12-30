@@ -141,6 +141,16 @@ if sudo test -d "${HOST_ROOT}/Gallery"; then
   if ! sudo test -L "${HOST_ROOT}/GalleryThumbnails" && ! sudo test -d "${HOST_ROOT}/GalleryThumbnails"; then
     sudo install -d -o 2323 -g 2323 "${HOST_ROOT}/GalleryThumbnails"
   fi
+  # Without these the page would run, but show no pictures; permissions are never changed here.
+  if ! sudo setpriv --reuid=2323 --regid=2323 --clear-groups test -r "${HOST_ROOT}/Gallery" ||
+     ! sudo setpriv --reuid=2323 --regid=2323 --clear-groups test -x "${HOST_ROOT}/Gallery"; then
+    echo "ERROR: gallery is not readable/searchable by runtime UID/GID 2323: ${HOST_ROOT}/Gallery" >&2
+    exit 1
+  fi
+  if ! sudo setpriv --reuid=2323 --regid=2323 --clear-groups test -w "${HOST_ROOT}/GalleryThumbnails"; then
+    echo "ERROR: thumbnail folder is missing or not writable by runtime UID/GID 2323: ${HOST_ROOT}/GalleryThumbnails" >&2
+    exit 1
+  fi
   GALLERY_MOUNTS=(
     -v "${HOST_ROOT}/Gallery:/opt/stable-diffusion-webui/gallery/pictures:ro"
     -v "${HOST_ROOT}/GalleryThumbnails:/opt/stable-diffusion-webui/gallery/thumbnails"
@@ -318,7 +328,7 @@ mkdir "${PATCH_REHEARSAL_ROOT}" "${EXTENSION_BACKUP_ROOT}"
 DEPLOY_PHASE=checks
 PREVIOUS_IMAGE_ID=""
 PREVIOUS_PORT="${PORT}"
-PREVIOUS_CONTROLLER_PORT=""
+PREVIOUS_CONTROLLER_PORT=""  # stays empty when the replaced container has no page
 NEW_OWNED_EXTENSIONS=()
 # Marks the container this run creates, so a rollback never removes one it did not create.
 DEPLOY_LABEL="gb10.deploy=$(basename "${SCRATCH_ROOT}")"
@@ -443,8 +453,11 @@ if (( found == 0 )); then
   PREVIOUS_IMAGE_ID="$(sudo "${DOCKER_BIN}" inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
   previous_env="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}")"
   PREVIOUS_PORT="$(sed -n 's/^A1111_PORT=//p' <<<"${previous_env}")"
-  PREVIOUS_CONTROLLER_PORT="$(sed -n 's/^A1111_CONTROLLER_PORT=//p' <<<"${previous_env}")"  # empty: it has no page
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
+  # An older image, deployed to go back, was given a port too but has no page to use it.
+  if sudo "${DOCKER_BIN}" exec "${CONTAINER_NAME}" test -e /opt/stable-diffusion-webui/controller/app.py 2>/dev/null; then
+    PREVIOUS_CONTROLLER_PORT="$(sed -n 's/^A1111_CONTROLLER_PORT=//p' <<<"${previous_env}")"
+  fi
 fi
 # With host networking another server on a port would answer the readiness and smoke checks for the new container.
 # Only a live container on the same port has to stop before this can be told.

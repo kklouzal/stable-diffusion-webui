@@ -13,7 +13,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "docker" / "supervise.py"
 RUN = """
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("supervise", {script!r}); supervise = importlib.util.module_from_spec(spec); spec.loader.exec_module(supervise)
-supervise.STOP_SECONDS, supervise.PAGE_PAUSE_SECONDS = 2, .1
+supervise.STOP_SECONDS, supervise.PAGE_PAUSE_SECONDS, supervise.SOON_SECONDS = 2, .1, {soon}
 program = lambda name, code: [sys.executable, "-c", f"import os, signal, sys, time; open({folder!r} + '/' + {{name!r}}, 'a').write(f'{{{{os.getpid()}}}}\\\\n'); " + code]
 status = supervise.Supervisor(program("webui", {webui!r}), program("page", {page!r}), {folder!r} + "/s").run()
 sys.stdout.flush(); os._exit(status)
@@ -42,8 +42,8 @@ def alive(pid):
 def supervised(tmp_path):
     processes = []
 
-    def start(webui=STAY, page=STAY):
-        process = subprocess.Popen([sys.executable, "-c", RUN.format(script=str(SCRIPT), folder=str(tmp_path), webui=webui, page=page)], stdout=subprocess.PIPE, text=True)
+    def start(webui=STAY, page=STAY, soon=600):
+        process = subprocess.Popen([sys.executable, "-c", RUN.format(script=str(SCRIPT), folder=str(tmp_path), webui=webui, page=page, soon=soon)], stdout=subprocess.PIPE, text=True)
         processes.append(process)
         return process, lambda name: [int(line) for line in (tmp_path / name).read_text().split()] if (tmp_path / name).exists() else []
 
@@ -88,10 +88,17 @@ def test_the_page_is_started_again_when_it_ends(supervised):
 
 
 @pytest.mark.parametrize("code, status", [("sys.exit(3)", 3), ("os.kill(os.getpid(), signal.SIGKILL)", 137)])
-def test_a1111_ending_by_itself_ends_the_container_with_its_status(supervised, code, status):
+def test_a1111_ending_soon_ends_the_container_with_its_status(supervised, code, status):
     process, pids = supervised(webui="time.sleep(.5); " + code)
     assert process.wait(10) == status
     wait_for(lambda: not alive(pids("page")[0]))
+
+
+def test_a1111_crashing_later_is_started_again_and_the_page_stays(supervised, tmp_path):
+    process, pids = supervised(webui="time.sleep(.5); os.kill(os.getpid(), signal.SIGKILL)", soon=.2)
+    wait_for(lambda: len(pids("webui")) >= 3)
+    assert len(pids("page")) == 1 and process.poll() is None
+    assert ask(tmp_path) == b"ok"
 
 
 def test_stopping_the_container_ends_both(supervised):
