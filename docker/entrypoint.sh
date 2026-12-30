@@ -39,6 +39,11 @@ if [[ $# -gt 0 ]]; then
   exec gosu "$A1111_RUN_AS_USER:$A1111_RUN_AS_USER" "$@"
 fi
 
+# The image-to-video service, a process of its own beside A1111. VIDEO_SERVICE=0 leaves it out.
+if [[ "${VIDEO_SERVICE:-1}" != 0 ]]; then
+  gosu "$A1111_RUN_AS_USER:$A1111_RUN_AS_USER" /usr/local/bin/gb10-a1111-launch-video &
+fi
+
 # An empty COMMANDLINE_ARGS selects gb10-a1111-launch's API-only default (--nowebui --api ...).
 echo "Starting container-owned A1111 launch as ${A1111_RUN_AS_USER} with COMMANDLINE_ARGS=${COMMANDLINE_ARGS:-<launcher default>}"
 exec gosu "$A1111_RUN_AS_USER:$A1111_RUN_AS_USER" /usr/local/bin/gb10-a1111-launch

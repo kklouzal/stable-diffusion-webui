@@ -13,6 +13,12 @@ MODEL_HOST_ROOT="${MODEL_HOST_ROOT:-/models/local/stable-diffusion}"
 HF_MODEL_ROOT="${HF_MODEL_ROOT:-/models/hf}"
 TORCH_MODEL_ROOT="${TORCH_MODEL_ROOT:-/models/local/torch}"
 PORT="${PORT:-7860}"
+# The image-to-video service in the same container (docs/gb10/VIDEO.md). It answers on this machine only.
+VIDEO_PORT="${VIDEO_PORT:-7861}"
+VIDEO_ENGINE_PORT="${VIDEO_ENGINE_PORT:-8188}"
+VIDEO_MODEL_ROOT="${VIDEO_MODEL_ROOT:-${MODEL_HOST_ROOT}/Video}"
+VIDEO_IDLE_SECONDS="${VIDEO_IDLE_SECONDS:-600}"  # its engine stops after this long without a video
+VIDEO_KEEP_FREE_GB="${VIDEO_KEEP_FREE_GB:-20}"   # memory its engine leaves to other programs
 OUTPUTS_TARGET="${OUTPUTS_TARGET:-/mnt/nas-warehouse/StableDiffusion/Outputs}"
 DOCKER_BIN="${DOCKER_BIN:-/usr/bin/docker}"
 CPUSET_CPUS="${CPUSET_CPUS:-5-9,15-19}"
@@ -127,6 +133,13 @@ fi
 # not mounted) stops the deploy here, while production still runs.
 if ! sudo test -d "${HOST_ROOT}/Outputs"; then
   echo "ERROR: ${HOST_ROOT}/Outputs -> ${OUTPUTS_TARGET} is not a reachable directory (NAS not mounted?)" >&2
+  exit 1
+fi
+
+# Models are only read and may be missing: the service then lists them as not downloaded.
+sudo mkdir -p "${VIDEO_MODEL_ROOT}" "${HOST_ROOT}/Outputs/img2vid-videos"
+if ! sudo setpriv --reuid=2323 --regid=2323 --clear-groups test -w "${HOST_ROOT}/Outputs/img2vid-videos"; then
+  echo "ERROR: ${HOST_ROOT}/Outputs/img2vid-videos is not writable by runtime UID/GID 2323" >&2
   exit 1
 fi
 
@@ -423,23 +436,25 @@ if (( found == 0 )); then
   PREVIOUS_PORT="$(sudo "${DOCKER_BIN}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" | sed -n 's/^A1111_PORT=//p')"
   PREVIOUS_PORT="${PREVIOUS_PORT:-${PORT}}"
 fi
-# With host networking another server on the port would answer the readiness and smoke checks for the new container.
+# With host networking another server on a port would answer the readiness and smoke checks for the new container.
 # Only a live container on the same port has to stop before this can be told.
-require_free_port() {
-  if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
-    echo "ERROR: port ${PORT} is in use by something other than ${CONTAINER_NAME}; choose another PORT or stop it." >&2
+require_free_port() {  # $1 port, $2 the variable that sets it
+  if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
+    echo "ERROR: port $1 is in use by something other than ${CONTAINER_NAME}; choose another $2 or stop it." >&2
     exit 1
   fi
 }
 if [[ -z "${PREVIOUS_IMAGE_ID}" || "${PREVIOUS_PORT}" != "${PORT}" ]]; then
-  require_free_port
+  require_free_port "${PORT}" PORT
 fi
 DEPLOY_PHASE=replacing
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]]; then
   sudo "${DOCKER_BIN}" stop -t "${STOP_TIMEOUT}" "${CONTAINER_NAME}" >/dev/null
   sudo "${DOCKER_BIN}" rename "${CONTAINER_NAME}" "${PREVIOUS_CONTAINER_NAME}"
 fi
-require_free_port
+require_free_port "${PORT}" PORT
+require_free_port "${VIDEO_PORT}" VIDEO_PORT
+require_free_port "${VIDEO_ENGINE_PORT}" VIDEO_ENGINE_PORT
 
 for extension_name in "${OWNED_EXTENSIONS[@]}"; do
   sudo mkdir -p "${HOST_ROOT}/Extensions/${extension_name}"
@@ -483,6 +498,13 @@ DOCKER_ARGS=(
   -e HF_MODULES_CACHE=/models/hf/modules
   -e HF_XET_CACHE=/models/hf/xet
   -e TORCH_HOME=/models/local/torch
+  -e VIDEO_PORT="${VIDEO_PORT}"
+  -e VIDEO_ENGINE_PORT="${VIDEO_ENGINE_PORT}"
+  -e VIDEO_MODEL_ROOT=/models/video
+  -e VIDEO_OUTPUT_ROOT=/opt/stable-diffusion-webui/outputs/img2vid-videos
+  -e VIDEO_IDLE_SECONDS="${VIDEO_IDLE_SECONDS}"
+  -e VIDEO_KEEP_FREE_GB="${VIDEO_KEEP_FREE_GB}"
+  -e VIDEO_TZ="$(cat /etc/timezone 2>/dev/null || echo UTC)"
 )
 # Switches without a deploy default reach the container only when the caller sets them.
 for name in OPENCLAW_FUSED_GEGLU OPENCLAW_GENERATION_PROFILE_CACHE_MAX OPENCLAW_TORCHAO_CACHE_MAX_BYTES OPENCLAW_TORCHAO_CACHE_QUOTA_DRY_RUN; do
@@ -500,6 +522,7 @@ DOCKER_ARGS+=(
   -v "${HF_MODEL_ROOT}:/models/hf"
   -v "${TORCH_MODEL_ROOT}:/models/local/torch"
   -v /models/remote/StableDiffusion:/models/remote/StableDiffusion:ro
+  -v "${VIDEO_MODEL_ROOT}:/models/video:ro"
   -v "${HOST_ROOT}/Outputs:/opt/stable-diffusion-webui/outputs"
   -v "${OPENCLAW_COMPILE_CACHE_ROOT}:/opt/stable-diffusion-webui/cache/compile"
   -v "${HOST_ROOT}/config/config.json:/opt/stable-diffusion-webui/config.json"
@@ -519,7 +542,7 @@ fi
 echo "Started ${CONTAINER_NAME} from ${IMAGE_TAG} (${TARGET_IMAGE_ID}); waiting up to ${READY_TIMEOUT} s for the API"
 
 wait_ready "${CONTAINER_NAME}" "${PORT}"
-CONTAINER_NAME="${CONTAINER_NAME}" PORT="${PORT}" DOCKER_BIN="${DOCKER_BIN}" "${PROJECT_ROOT}/gb10/smoke-test.sh"
+CONTAINER_NAME="${CONTAINER_NAME}" PORT="${PORT}" VIDEO_PORT="${VIDEO_PORT}" VIDEO_ENGINE_PORT="${VIDEO_ENGINE_PORT}" DOCKER_BIN="${DOCKER_BIN}" "${PROJECT_ROOT}/gb10/smoke-test.sh"
 
 DEPLOY_PHASE=deployed
 if [[ -n "${PREVIOUS_IMAGE_ID}" ]] && ! sudo "${DOCKER_BIN}" rm "${PREVIOUS_CONTAINER_NAME}" >/dev/null; then
@@ -541,5 +564,6 @@ echo "OpenClaw GroupNorm fast transpose: ${OPENCLAW_GN_FAST_TRANSPOSE}, layout f
 echo "OpenClaw startup warm-up: ${OPENCLAW_WARMUP}"
 echo "CUDA allocator: PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF}"
 echo "Compile/kernel cache namespace: ${OPENCLAW_COMPILE_CACHE_NAMESPACE} root=${OPENCLAW_COMPILE_CACHE_ROOT}"
+echo "Video service: http://127.0.0.1:${VIDEO_PORT}/video/v1/models, models ${VIDEO_MODEL_ROOT}, stops its engine after ${VIDEO_IDLE_SECONDS} s idle"
 echo "API: http://<GB10-LAN-IP>:${PORT}/sdapi/v1/progress (host networking)"
 echo "Browser UI has been removed; this image is API/headless only."

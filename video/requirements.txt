@@ -1,7 +1,6 @@
-# What ComfyUI v0.50.0 needs on top of the NGC PyTorch image, without its web page, node documentation and templates.
-# Torch, torchvision and every other package check-base.py names stay NGC's own: the build fails if one of them changes.
-
-# Added to the base, at the tested versions.
+# The packages of the video engine (ComfyUI v0.50.0) that the image lacks or has in an older version, all of them pinned:
+# they are installed without their dependencies into a folder that only the video processes see. Everything else, first of
+# all PyTorch, is what A1111 uses too; check-packages.py fails the build when that no longer satisfies one of these.
 alembic==1.20.1
 av==19.1.0
 blake3==1.0.12
@@ -14,7 +13,7 @@ spandrel==0.4.2
 SQLAlchemy==2.1.10
 torchsde==0.2.6
 transformers==5.27.1
-# Pulled in by the packages above; huggingface-hub replaces the base's older one.
+# Needed by the packages above.
 huggingface-hub==2.8.0
 kernels==0.19.3
 kornia-rs==0.2.1
@@ -23,19 +22,3 @@ shellingham==1.5.4
 tomlkit==0.15.3
 trampoline==0.1.2
 typer==0.31.1
-
-# In the base already, which is pinned by digest: these only state what the engine asks for.
-aiohttp>=3.11.8
-einops
-filelock
-Pillow>=10.1.0
-psutil
-pydantic~=2.0
-pydantic-settings~=2.0
-pyyaml
-requests
-safetensors>=0.8
-scipy
-tokenizers>=0.22.2
-tqdm
-yarl>=1.18.0

@@ -74,6 +74,10 @@ Environment overrides:
 | `HF_MODEL_ROOT` | `/models/hf` | Hugging Face hub, module, and Xet caches |
 | `TORCH_MODEL_ROOT` | `/models/local/torch` | torch.hub and torchvision model cache |
 | `PORT` | `7860` | passed as `A1111_PORT` to the launcher |
+| `VIDEO_PORT`, `VIDEO_ENGINE_PORT` | `7861`, `8188` | the [image-to-video service](../VIDEO.md) and its engine, both on 127.0.0.1 only |
+| `VIDEO_MODEL_ROOT` | `${MODEL_HOST_ROOT}/Video` | the video models, mounted read-only |
+| `VIDEO_IDLE_SECONDS` | `600` | the video engine stops after this long without a video |
+| `VIDEO_KEEP_FREE_GB` | `20` | memory the video engine leaves to other programs |
 | `OUTPUTS_TARGET` | `/mnt/nas-warehouse/StableDiffusion/Outputs` | target of the `${HOST_ROOT}/Outputs` symlink. run.sh creates the link and fails if it points elsewhere |
 | `DOCKER_BIN` | `/usr/bin/docker` | docker binary |
 | `CPUSET_CPUS` | `5-9,15-19` | `--cpuset-cpus` |
@@ -158,13 +162,15 @@ removes the failed container and exits non-zero.
 
 run.sh never deletes an owned extension that was removed from the checkout. Remove its host copy by hand.
 
-`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `DOCKER_BIN`, `BASE_URL`, `EXPECTED_SCRIPTS`,
-`WARMUP_TIMEOUT`) first waits until `/sdapi/v1/openclaw/warmup` is no longer `pending` or `running` and prints its
-outcome, then checks the running container in two parts:
+`gb10/smoke-test.sh` (overrides `CONTAINER_NAME`, `PORT`, `VIDEO_PORT`, `VIDEO_ENGINE_PORT`, `DOCKER_BIN`, `BASE_URL`,
+`EXPECTED_SCRIPTS`, `WARMUP_TIMEOUT`) first waits until `/sdapi/v1/openclaw/warmup` is no longer `pending` or `running` and prints its
+outcome, then checks the running container in three parts:
 - GET requests to `/sdapi/v1/progress`, `/sd-models`, `/scripts`, `/openclaw/precision-map` and
   `/openclaw/vae-decode-graphs`. Every name in `EXPECTED_SCRIPTS` (comma-separated, as `/sdapi/v1/scripts` lists it,
   in txt2img or img2img) must be loaded. The default lists ControlNet, Incantations, Dynamic Thresholding, TeaCache, the
   two openclaw scripts, Tiled Diffusion, Tiled VAE, Ultimate SD upscale and Detail Daemon.
+- the video service: it must list its models, start its engine and set up the usual model, which needs no GPU memory. With
+  less than 34 GB of free memory the engine is not checked, only warned about
 - a `docker exec` check that fails when torch in the container cannot use CUDA, checks the imports, and runs one small
   TorchAO MXFP8 and one NVFP4 `Linear` on the GPU. It runs as UID/GID 2323, so the kernels it compiles into the
   mounted compile cache stay writable by the app

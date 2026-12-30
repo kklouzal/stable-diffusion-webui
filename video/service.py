@@ -25,13 +25,13 @@ import aiohttp
 from aiohttp import web
 from PIL import Image, ImageOps
 
-from models import MAX_SEED, MODELS, PHASES, InvalidRequest, VideoRequest, build_graph
+from models import MAX_SEED, MODELS, PHASES, InvalidRequest, Model, VideoRequest, build_graph, preparing_graph
 
 MODEL_ROOT = Path(os.environ.get("VIDEO_MODEL_ROOT", "/models"))
 OUTPUT_ROOT = Path(os.environ.get("VIDEO_OUTPUT_ROOT", "/outputs"))
 RUN_ROOT = Path(os.environ.get("VIDEO_RUN_ROOT", "/opt/video/run"))
 ENGINE_ROOT = Path(os.environ.get("VIDEO_ENGINE_ROOT", "/opt/video/engine"))
-PORT = int(os.environ.get("VIDEO_PORT", "7861"))
+PORT = int(os.environ.get("VIDEO_PORT", "7861"))  # on this machine only: the controller is the one client
 ENGINE_PORT = int(os.environ.get("VIDEO_ENGINE_PORT", "8188"))
 IDLE_SECONDS = float(os.environ.get("VIDEO_IDLE_SECONDS", "600"))
 KEEP_FREE_GB = float(os.environ.get("VIDEO_KEEP_FREE_GB", "20"))  # the engine drops idle models rather than use this memory
@@ -98,7 +98,8 @@ class Engine:
 
     def __init__(self):
         self.process = None
-        self.model_id = None  # the model whose files the engine may still hold in memory
+        self.model_id = None  # the model that made the last video, which the engine may still hold in memory
+        self.prepared = False
         self.leaves_gb = 0.0  # the memory this process leaves to other programs
         self.client = secrets.token_hex(8)
         self.url = f"http://127.0.0.1:{ENGINE_PORT}/api"
@@ -109,11 +110,17 @@ class Engine:
     def running(self) -> bool:
         return self.process is not None and self.process.returncode is None
 
+    def holds_gb(self) -> float:
+        """Ordinary memory of the process, about all that one without a video yet takes."""
+        with contextlib.suppress(OSError, StopIteration), open(f"/proc/{self.process.pid}/status") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("RssAnon:")) / 2**20
+        return 0.0
+
     async def start(self) -> None:
         """Starts the engine unless it runs; refuses when the machine has too little memory for a video."""
         async with self.changing:
             free_gb = await asyncio.to_thread(available_memory_gb)
-            if self.running and (self.model_id is not None or abs(memory_to_leave(free_gb) - self.leaves_gb) < 2):
+            if self.running and (self.model_id is not None or abs(memory_to_leave(free_gb + self.holds_gb()) - self.leaves_gb) < 2):
                 return  # one that has done nothing yet starts anew when the machine's free memory has changed since
             await self.end()
             if free_gb < ENGINE_GB + LEAST_FREE_GB:
@@ -147,13 +154,19 @@ class Engine:
             await self.end()
             raise JobFailed(f"The video engine did not answer within {ENGINE_READY_SECONDS} seconds")
 
+    async def prepare(self, model: Model) -> None:
+        """Has a fresh engine set up the model that the first video will probably use, 2 seconds that nobody then waits for.  The weights stay on the disk."""
+        if self.model_id is None and not self.prepared and not model.missing(MODEL_ROOT):
+            self.prepared = True
+            await self.post("prompt", {"prompt": preparing_graph(model)})
+
     async def stop(self) -> None:
         self.model_id = None
         async with self.changing:  # a job that begins meanwhile waits here for the end, then starts a new engine
             await self.end()
 
     async def end(self) -> None:
-        self.model_id = None
+        self.model_id, self.prepared = None, False
         if self.http is not None:
             await self.http.close()
             self.http = None
@@ -169,7 +182,9 @@ class Engine:
     async def post(self, path: str, body: dict) -> dict:
         async with self.http.post(f"{self.url}/{path}", json=body) as response:
             text = await response.text()
-            data = json.loads(text) if text else {}
+            data = {}
+            with contextlib.suppress(json.JSONDecodeError):
+                data = json.loads(text)
             if response.status != 200:
                 log.error("engine %s: %s", path, text[:4000])
                 raise JobFailed(f"The video engine refused the job: {engine_error(data)}")
@@ -275,6 +290,16 @@ class Service:
         self.jobs = collections.OrderedDict()
         self.wake = asyncio.Event()
         self.expected = False  # a video will probably be asked for soon
+        self.usual = self.last_used()  # the model it will probably be made with
+
+    @staticmethod
+    def last_used() -> Model:
+        """The model of the newest video, or the first in the list."""
+        with contextlib.suppress(OSError):
+            for day in sorted(OUTPUT_ROOT.glob("*-*-*"), reverse=True):
+                if names := sorted(path.stem for path in day.glob("*.mp4")):  # numbered in the order they were made
+                    return next((model for model in MODELS.values() if names[-1].endswith(f"-{model.id}")), next(iter(MODELS.values())))
+        return next(iter(MODELS.values()))
 
     def expect(self) -> None:
         """Has the engine started before the first job needs it, 4 seconds that nobody then waits for."""
@@ -292,8 +317,9 @@ class Service:
             if job is None and expected:
                 try:
                     await self.engine.start()
-                except (JobFailed, OSError) as exc:
-                    log.info("the engine was not started ahead of a job: %s", exc)
+                    await self.engine.prepare(self.usual)
+                except (JobFailed, OSError, aiohttp.ClientError) as exc:
+                    log.info("the engine was not made ready ahead of a job: %s", exc)
                     await self.engine.stop()
             elif job is None:
                 try:
@@ -307,8 +333,6 @@ class Service:
     async def run(self, job: Job) -> None:
         job.state, job.phase, job.started = "running", "Starting the video engine", time.time()
         try:
-            if self.engine.model_id not in (None, job.request.model.id):
-                await self.engine.stop()  # drops the other model's files
             await self.engine.start()
             if job.cancel_requested:
                 raise Cancelled
@@ -321,6 +345,7 @@ class Service:
                 name = f"{hashlib.sha256(image.tobytes() + str(image.size).encode()).hexdigest()[:32]}.png"
                 await asyncio.to_thread(image.save, RUN_ROOT / "input" / name, compress_level=1)
                 names.append(name)
+            self.usual = job.request.model
             self.engine.model_id = job.request.model.id
             video = await self.engine.run(build_graph(job.request, *names, prefix=job.id), job)
             job.phase = PHASES["save"]
@@ -449,4 +474,4 @@ def build_app() -> web.Application:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    web.run_app(build_app(), host="0.0.0.0", port=PORT, access_log=None)
+    web.run_app(build_app(), host="127.0.0.1", port=PORT, access_log=None)

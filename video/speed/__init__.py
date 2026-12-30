@@ -12,4 +12,17 @@ for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "read
 
 from .writer import SpeedVideoFile
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile}
+
+class SpeedReady:
+    """Has the engine run the loaders linked to it, whose results it then keeps for the next graph that contains them.  That takes no GPU memory."""
+    RETURN_TYPES, OUTPUT_NODE, FUNCTION, CATEGORY = (), True, "ready", "gb10"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    def ready(self, **_):
+        return {}
+
+
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady}

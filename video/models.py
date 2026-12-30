@@ -359,5 +359,15 @@ def ltx_graph(request: VideoRequest, start_image: str, end_image: str | None, pr
 GRAPHS = {"minimax-h3": h3_graph, "ltx-2.5": ltx_graph}
 
 
+LOADERS = {"UNETLoader", "CLIPLoader", "VAELoader", "LatentUpscaleModelLoader", "LoraLoaderModelOnly"}
+
+
+def preparing_graph(model: Model) -> dict:
+    """The part of the model's usual graph that needs nothing from the user: the engine sets the models up and keeps them for the first video."""
+    request = VideoRequest.parse({"model": model.id, "prompt": "-", "width": 512, "height": 512}, random_seed=0)
+    loaders = {name: node for name, node in build_graph(request, "-", None, "-").items() if node["class_type"] in LOADERS}
+    return loaders | {"ready": _node("SpeedReady", **{name: [name, 0] for name in loaders})}
+
+
 def build_graph(request: VideoRequest, start_image: str, end_image: str | None, prefix: str) -> dict:
     return GRAPHS[request.model.id](request, start_image, end_image, prefix)

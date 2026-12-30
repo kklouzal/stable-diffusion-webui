@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 STAND_IN = r'''
-import asyncio, os, sys
+import asyncio, json, os, sys
 from aiohttp import web
 option = lambda name: sys.argv[sys.argv.index(name) + 1]
 sockets, running, interrupted = {}, [], set()
@@ -56,6 +56,10 @@ async def execute(job, client, graph):
 async def prompt(request):
     body = await request.json()
     job = f"p{id(body)}"
+    if "ready" in body["prompt"]:
+        with open(os.path.join(option("--temp-directory"), "prepared.json"), "w") as f:
+            json.dump(body["prompt"], f)
+        return web.json_response({"prompt_id": job})
     asyncio.create_task(execute(job, body["client_id"], body["prompt"]))
     return web.json_response({"prompt_id": job})
 
@@ -163,6 +167,37 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
         self.assertIsNot(service.engine.process, early)
         self.assertEqual(service.engine.leaves_gb, 12.0)
+
+    async def prepared(self):
+        """The loaders an engine started early was asked for."""
+        await self.client.get("/video/v1/models")
+        path, deadline = self.root / "run" / "temp" / "prepared.json", time.monotonic() + 15
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            if path.is_file() and (text := path.read_text()):
+                graph = json.loads(text)
+                self.assertEqual(set(graph.pop("ready")["inputs"]), set(graph))
+                return graph
+        self.fail("the engine was not asked to set anything up")
+
+    async def test_an_engine_started_early_sets_up_the_model_used_last(self):
+        import models
+        self.assertIn(models.H3_MODEL, str(await self.prepared()))  # no video yet: the first model of the list
+        await self.until(await self.make(), "done")
+        await self.client.post("/video/v1/unload")
+        graph = await self.prepared()
+        request = models.VideoRequest.parse({"model": "ltx-2.5", "prompt": "waves", "width": 640, "height": 512}, random_seed=1)
+        job = models.build_graph(request, "a.png", None, "x")
+        self.assertEqual(graph, {name: job[name] for name in graph})  # the engine finds the job's own loaders done
+        self.assertEqual({node["class_type"] for node in job.values()} & models.LOADERS, {node["class_type"] for node in graph.values()})
+        self.assertEqual(self.app[self.key].last_used().id, "ltx-2.5")  # from the files, for a service that has just started
+
+    async def test_changing_the_model_keeps_the_engine(self):
+        self.assertEqual((await self.until(await self.make(), "done", "failed"))["state"], "done")
+        engine = self.app[self.key].engine.process
+        self.assertEqual((await self.until(await self.make(model="minimax-h3"), "done", "failed"))["state"], "done")
+        self.assertIs(self.app[self.key].engine.process, engine)
+        self.assertEqual((await self.status())["loaded_model"], "minimax-h3")
 
     async def test_cancel_stops_only_that_job(self):
         running, waiting, last = await self.make("slow"), await self.make(), await self.make()

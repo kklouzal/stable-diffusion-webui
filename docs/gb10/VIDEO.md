@@ -1,27 +1,28 @@
 # Image to video
 
-A separate service turns one picture and a prompt into a short video with sound. It belongs to this project but runs in
-its own container (`gb10-a1111-video`), so building, starting or crashing it never touches the running webui. The
-controller's **img2vid** tab is its only client.
+A service beside the webui turns one picture and a prompt into a short video with sound. It runs in the webui's container
+as processes of its own: a crash or a restart of one never stops the other. The controller's **img2vid** tab is its only
+client.
 
 ## Parts
 
 | File | Purpose |
 | --- | --- |
 | `video/models.py` | What each model can do, checks of a request, and the engine graph made of it |
-| `video/service.py` | The queue and JSON API on port 7861; starts and stops the engine |
-| `video/Dockerfile`, `requirements.txt`, `check-base.py` | The image: the NGC base of the webui plus ComfyUI at a pinned commit, used only as a headless engine. The check fails the build if a package of the base was replaced |
-| `gb10/video-build.sh`, `gb10/video-run.sh` | Build and start; a start that fails brings the previous container back |
+| `video/service.py` | The queue and JSON API on 127.0.0.1:7861; starts and stops the engine |
+| `video/speed/` | The engine's one custom node: GPU kernels and other replacements for its slow parts, see [Speed](#speed) |
+| `video/requirements.txt`, `check-packages.py` | The packages only the engine needs. They live in `/opt/video/packages`, which the webui never sees; the check fails the build when they do not fit the rest of the image |
+| `docker/launch-video.sh` | Started by the entrypoint; runs the service and starts it again when it ends |
 
-The engine runs only while videos are made. It is stopped ten minutes after the last one (`VIDEO_IDLE_SECONDS`), which
-returns all of its memory; the service alone needs about 30 MB.
+The engine is ComfyUI at the commit pinned in the `Dockerfile`, used without its web page. It runs only while videos are
+made: it starts when someone opens the tab, and stops ten minutes after the last video (`VIDEO_IDLE_SECONDS`), which returns
+all of its memory. The service alone needs about 30 MB. When the machine runs out of memory the system ends the engine
+first, not the webui.
 
 ## Run
 
-```bash
-gb10/video-build.sh                                  # prints the image tag
-IMAGE_TAG=local/gb10-a1111-video:<rev> gb10/video-run.sh
-```
+`gb10/build.sh` and `gb10/run.sh` build and start it together with the webui; their settings are listed in
+[launch/README.md](launch/README.md). `VIDEO_SERVICE=0` in a container's environment leaves it out.
 
 Videos go to `Outputs/img2vid-videos/<day>/` as H.264 MP4 with AAC sound, each with a `.json` of the settings that made it.
 

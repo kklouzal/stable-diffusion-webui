@@ -12,6 +12,8 @@ ARG BLIP_REPO=https://github.com/salesforce/BLIP.git
 ARG BLIP_COMMIT=056a169437371659074aa2732649d5de3bffb4a8
 ARG DCTORCH_VERSION=0.1.2
 ARG CLIP_PACKAGE_URL=https://github.com/openai/CLIP/archive/d05afc436d78f1c48dc0dbf8e5980a9d471f35f6.zip
+ARG COMFYUI_REPO=https://github.com/Comfy-Org/ComfyUI.git
+ARG COMFYUI_COMMIT=908b255d84823bcd8449ce149bdd1ef3706a6490
 
 FROM ${BASE_IMAGE} AS torch-base
 
@@ -112,12 +114,38 @@ RUN mkdir -p repositories \
     && python /opt/build/apply-local-patches.py \
     && rm -r */.git stable-diffusion-stability-ai/assets generative-models/assets BLIP/BLIP.gif BLIP/demo.ipynb
 
+# The video service (video/, docs/gb10/VIDEO.md): ComfyUI's model code as a headless engine, the packages that only it
+# needs, and its GPU kernels.
+FROM torch-base AS video-engine
+
+ARG COMFYUI_REPO
+ARG COMFYUI_COMMIT
+
+RUN git init -q engine \
+    && cd engine \
+    && git fetch -q --depth 1 "${COMFYUI_REPO}" "${COMFYUI_COMMIT}" \
+    && git -c advice.detachedHead=false checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${COMFYUI_COMMIT}" \
+    && rm -rf .git tests tests-unit script_examples blueprints docs custom_nodes/* models input output
+
+FROM torch-base AS video-packages
+
+COPY video/requirements.txt /opt/build/video-requirements.txt
+RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked \
+    python -m pip install --no-deps --only-binary :all: --target /opt/build/packages -r /opt/build/video-requirements.txt
+
+FROM torch-base AS video-kernels
+
+COPY video/speed/build.sh video/speed/
+COPY video/speed/kernels video/speed/kernels
+RUN PATH="${CUDA_HOME}/bin:${PATH}" video/speed/build.sh /opt/build/kernels.so
+
 FROM torch-base AS source
 
 # The build context is an allowlist (.dockerignore), so the app tree holds tracked runtime sources only.
-# docker/ and patches/ are build inputs that explicit COPY steps take; drop them from the app tree.
+# docker/, patches/ and video/ are what explicit COPY steps take; drop them from the app tree.
 COPY . /opt/build/stable-diffusion-webui
-RUN rm -r stable-diffusion-webui/docker stable-diffusion-webui/patches
+RUN rm -r stable-diffusion-webui/docker stable-diffusion-webui/patches stable-diffusion-webui/video
 
 FROM torch-base AS wheelbuilder
 
@@ -246,6 +274,22 @@ RUN --mount=type=cache,id=gb10-global-pip,target=/root/.cache/pip,sharing=locked
     && /usr/local/bin/gb10-a1111-patch-controlnet-aux-compat-v2 \
     && /usr/local/bin/gb10-a1111-patch-kornia-torch-jit-compat
 RUN /usr/local/bin/gb10-a1111-check-protected-stack --compare /opt/protected-packages-before.json --released-floors /opt/build/base-python-released-floors.txt --out /opt/stable-diffusion-webui/PROTECTED_PACKAGES.json
+
+# The video service runs beside A1111 as processes of its own. Only they see /opt/video/packages (docker/launch-video.sh),
+# so its newer transformers and huggingface-hub never reach the app; the check fails the build when a package there
+# needs something that this image does not have.
+COPY --from=video-packages /opt/build/packages /opt/video/packages
+COPY --from=video-engine /opt/build/engine /opt/video/engine
+COPY --from=video-kernels /opt/build/kernels.so /opt/video/engine/custom_nodes/gb10_speed/
+COPY video/speed/*.py /opt/video/engine/custom_nodes/gb10_speed/
+COPY video/models.py video/service.py video/check-packages.py /opt/video/
+COPY docker/launch-video.sh /usr/local/bin/gb10-a1111-launch-video
+RUN chmod +x /usr/local/bin/gb10-a1111-launch-video \
+    && PYTHONPATH=/opt/video/packages python /opt/video/check-packages.py /opt/video/packages \
+    && install -d -o a1111 -g a1111 /opt/video/run \
+    && install -d /opt/video/no-web-page \
+    && echo 'No web page here.' > /opt/video/no-web-page/index.html \
+    && python -m compileall -q -j 0 --invalidation-mode timestamp /opt/video
 
 COPY docker/requirements-sd-webui-controlnet-image.txt /opt/build/requirements-sd-webui-controlnet-image.txt
 COPY docker/render-build-manifest.py /usr/local/bin/gb10-a1111-render-build-manifest

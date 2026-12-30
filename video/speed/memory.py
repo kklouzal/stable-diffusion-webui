@@ -9,6 +9,7 @@ engine throws out models that would have fitted.
 import dataclasses
 
 import comfy.model_management
+import comfy.sd
 import comfy.sd1_clip
 import comfy.system_memory
 import torch
@@ -107,7 +108,20 @@ def copy_from(self, src, non_blocking=False):
             object.__setattr__(self, field.name, getattr(src, field.name))
 
 
+_load_clip = comfy.sd.load_clip
+
+
+def load_clip(*args, **options):
+    """A prompt needs a thousand rows of its model's word table, not the 0.7 to 1.9 GB of all of them.  The engine can take single rows, but only does so elsewhere."""
+    clip = _load_clip(*args, **options)
+    for module in clip.cond_stage_model.modules():
+        if isinstance(module, torch.nn.Embedding) and module.num_embeddings > 2**16 and hasattr(module, "host_rows"):
+            module.forward = module.host_rows
+    return clip
+
+
 def install():
+    comfy.sd.load_clip = load_clip
     comfy.model_management.get_free_memory = get_free_memory
     comfy.model_management.load_models_gpu = load_models_gpu
     comfy.model_management.vae_offload_device = comfy.model_management.get_torch_device
