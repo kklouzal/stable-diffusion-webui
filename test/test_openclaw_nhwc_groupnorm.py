@@ -63,8 +63,10 @@ def kernel(monkeypatch, switch, default_runtime):
     assert nhwc._is_torch_group_norm_forward(torch.nn.GroupNorm.forward), "an earlier test left GroupNorm.forward patched"
     calls = []
 
-    def launch(kernels, x, groups, weight, bias, eps, silu):
+    def launch(kernels, x, groups, weight, bias, eps, silu, conv_bias=None, embedding=None):
         assert kernels is sentinel and nhwc.is_nhwc(x)
+        for addend in (conv_bias, embedding):
+            x = x if addend is None else x + addend.view(-1, x.shape[1], 1, 1)
         calls.append(SimpleNamespace(channels=x.shape[1], act="silu" if silu else "", eps=eps, bias=bias))
         y = F.group_norm(x, groups, weight, bias, eps)
         return F.silu(y) if silu else y
@@ -230,7 +232,11 @@ def test_group_norm_declines_unsupported_calls(kernel):
         assert nhwc.group_norm(_bf16_cl(torch.nn.GroupNorm(32, 64, affine=False)), x) is None
         assert nhwc.group_norm(norm, _input((2, 64, 1, 1))) is None  # NHWC and NCHW at once: torch copies nothing
         assert nhwc.group_norm(norm, x) is not None
-    assert nhwc.status()["fallbacks"] == {"unsupported_call": 2, "unsupported_shape_or_dtype": 2, "not_nhwc": 1}
+        embedding = _input((2, 64), torch.contiguous_format)
+        assert nhwc.group_norm(norm, x, conv_bias=norm.bias[:32]) is None
+        assert nhwc.group_norm(norm, x, embedding=embedding[:1]) is None  # would broadcast over the batch
+        assert nhwc.group_norm(norm, x, embedding=embedding.float()) is None
+    assert nhwc.status()["fallbacks"] == {"unsupported_call": 2, "unsupported_shape_or_dtype": 2, "not_nhwc": 1, "unsupported_addend": 3}
     assert len(kernel) == 1
 
 
@@ -490,8 +496,9 @@ def test_kernels_compile_for_sm121_without_atomics():
 
     stats = _ptx(
         kernels.channel_stats_kernel,
-        {"x_ptr": "*bf16", "mean_ptr": "*fp32", "m2_ptr": "*fp32", "HW": "i32", "C": "i32", "T": "i32", "TILE_HW": "constexpr", "BLOCK_HW": "constexpr", "BLOCK_C": "constexpr"},
-        {"TILE_HW": 512, "BLOCK_HW": 32, "BLOCK_C": 64},
+        {"x_ptr": "*bf16", "bias_ptr": "*bf16", "embedding_ptr": "*bf16", "mean_ptr": "*fp32", "m2_ptr": "*fp32", "HW": "i32", "C": "i32", "T": "i32",
+         "BIAS": "constexpr", "EMBEDDING": "constexpr", "TILE_HW": "constexpr", "BLOCK_HW": "constexpr", "BLOCK_C": "constexpr"},
+        {"BIAS": True, "EMBEDDING": True, "TILE_HW": 512, "BLOCK_HW": 32, "BLOCK_C": 64},
         4,
     )
     combine = _ptx(
@@ -502,14 +509,16 @@ def test_kernels_compile_for_sm121_without_atomics():
     )
     apply = _ptx(
         kernels.apply_kernel,
-        {"x_ptr": "*bf16", "y_ptr": "*bf16", "w_ptr": "*bf16", "b_ptr": "*bf16", "stats_ptr": "*fp32", "HW": "i32", "C": "i32", "CPG": "i32", "G": "i32", "BLOCK_HW": "constexpr", "BLOCK_C": "constexpr", "SILU": "constexpr"},
-        {"BLOCK_HW": 64, "BLOCK_C": 64, "SILU": True},
+        {"x_ptr": "*bf16", "bias_ptr": "*bf16", "embedding_ptr": "*bf16", "y_ptr": "*bf16", "w_ptr": "*bf16", "b_ptr": "*bf16", "stats_ptr": "*fp32", "HW": "i32", "C": "i32", "CPG": "i32", "G": "i32",
+         "BIAS": "constexpr", "EMBEDDING": "constexpr", "BLOCK_HW": "constexpr", "BLOCK_C": "constexpr", "SILU": "constexpr"},
+        {"BIAS": True, "EMBEDDING": True, "BLOCK_HW": 64, "BLOCK_C": 64, "SILU": True},
         8,
     )
     for body in (stats, combine, apply):
         assert not re.search(r"\b(atom|red)\.", body)
     assert "ld.global.v4" in stats and "ld.global.v4" in apply and "st.global.v4" in apply
     assert "sqrt.rn.f32" in combine
+    assert ".ftz" not in stats and ".ftz" not in apply  # subnormal activations survive the fused adds, as in ATen
     assert "cvt.rn.bf16.f32" in apply or "cvt.rn.bf16x2.f32" in apply
 
 
@@ -544,6 +553,24 @@ def test_cuda_vae_norm_reads_noncontiguous_affine_values(kernels_on):
         x = torch.ones((2, 64, 3, 4), device="cuda", dtype=BF16).contiguous(memory_format=CL)
         actual = norm(x)
         assert torch.equal(actual, norm.bias[None, :, None, None].expand_as(x))
+
+
+@needs_cuda
+@pytest.mark.parametrize("channels,size,batch", [(320, 128, 2), (1280, 40, 3), (128, 1024, 1), (64, 7, 2)])
+@pytest.mark.parametrize("with_bias,with_embedding", [(True, False), (False, True), (True, True)])
+def test_cuda_fused_addends_match_separate_rounded_adds(kernels_on, channels, size, batch, with_bias, with_embedding):
+    norm = _cuda_norm(channels, 1e-5)
+    x = random_activations((batch, channels, size, size), CL)
+    generator = torch.Generator("cuda").manual_seed(3)
+    bias = torch.randn(channels, device="cuda", generator=generator).to(BF16) if with_bias else None
+    embedding = torch.randn((batch, channels), device="cuda", generator=generator).to(BF16) if with_embedding else None
+    with torch.inference_mode():
+        added = x
+        for addend in (bias, embedding):
+            added = added if addend is None else added + addend.view(-1, channels, 1, 1)
+        for act in (None, "silu"):
+            fused = nhwc.group_norm(norm, x, act=act, conv_bias=bias, embedding=embedding)
+            assert fused is not None and torch.equal(fused, nhwc.group_norm(norm, added, act=act))
 
 
 @needs_cuda

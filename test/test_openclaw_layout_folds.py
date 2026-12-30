@@ -341,13 +341,14 @@ def _cuda_input(shape, seed=0, memory_format=CL):
 
 
 @needs_cuda
+@pytest.mark.parametrize("residual_format", [torch.contiguous_format, CL])
 @pytest.mark.parametrize("n,rows,cols,left_format,skip_format", [
     (2, 40, 40, torch.contiguous_format, torch.contiguous_format),
     (1, 40, 41, CL, torch.contiguous_format),
     (1, 41, 40, torch.contiguous_format, CL),
     (2, 80, 80, CL, CL),
 ])
-def test_cuda_controlnet_decoder_join_preserves_raw_bits_and_layout(n, rows, cols, left_format, skip_format):
+def test_cuda_controlnet_decoder_join_preserves_raw_bits_and_layout(n, rows, cols, left_format, skip_format, residual_format):
     if (not folds.openclaw_gb10_triton.torch_build_supported()
             or torch.cuda.get_device_capability() != (12, 1)):
         pytest.skip("Requires the qualified GB10 specialization")
@@ -358,7 +359,7 @@ def test_cuda_controlnet_decoder_join_preserves_raw_bits_and_layout(n, rows, col
 
     left = raw_values(640, 3, left_format)
     skip = raw_values(320, 1, skip_format)
-    residual = raw_values(320, 419, torch.contiguous_format)
+    residual = raw_values(320, 419, residual_format)
     with torch.inference_mode(), torch.autocast("cuda", dtype=BF16):
         expected = torch.cat([left, skip + residual], dim=1)
         actual = folds.controlnet_decoder_join(left, skip, residual)
@@ -378,7 +379,7 @@ def test_cuda_controlnet_decoder_join_defers_to_aten_for_unqualified_inputs(monk
     assert folds.controlnet_decoder_join(left, skip, residual) is None  # Autograd enabled.
     with torch.inference_mode():
         assert folds.controlnet_decoder_join(left, skip, residual[:, :, :1, :1]) is None
-        assert folds.controlnet_decoder_join(left, skip, residual.to(memory_format=CL)) is None
+        assert folds.controlnet_decoder_join(left, skip, residual.transpose(2, 3)) is None
         assert folds.controlnet_decoder_join(left, skip, residual.float()) is None
         with monkeypatch.context() as patch:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -559,7 +560,7 @@ def test_cuda_vae_resnet_block_is_bitwise_unchanged(upstream, channels, out_chan
 
 
 @needs_cuda
-@pytest.mark.parametrize("kind", ["bias", "bias, embedding", "bias, NHWC skip", "bias, NCHW skip"])
+@pytest.mark.parametrize("kind", ["bias", "bias, embedding", "bias, NHWC skip", "bias, NCHW skip", "bias, NHWC skip with bias", "bias, NCHW skip with bias"])
 def test_cuda_tiled_bias_folds_match_aten_bits(kind):
     """The convolution's bias is added first and rounded, as ATen does, over an odd spatial tail and every finite bf16 value."""
     if not folds.openclaw_gb10_triton.torch_build_supported() or torch.cuda.get_device_capability() != (12, 1) or folds._layout_fold_kernels() is None:
@@ -577,7 +578,9 @@ def test_cuda_tiled_bias_folds_match_aten_bits(kind):
         biased = h + bias.view(1, -1, 1, 1)
         if "skip" in kind:
             skip = tensor(shape, 104729, CL if "NHWC" in kind else torch.contiguous_format)
-            expected, actual = skip + biased, folds._tiled_bias_and_skip(skip, h, bias)
+            skip_bias = tensor((1280,), 15485863) if "with bias" in kind else None
+            expected = (skip if skip_bias is None else skip + skip_bias.view(1, -1, 1, 1)) + biased
+            actual = folds._tiled_bias_and_skip(skip, h, bias, skip_bias)
         else:
             other = tensor((2, 1280, 1, 1), 15485863) if "embedding" in kind else None
             expected, actual = (biased if other is None else biased + other).contiguous(), folds._tiled_group_norm_add(h, other, bias)
@@ -607,6 +610,19 @@ def test_cuda_conv_defers_its_bias_only_when_nothing_else_reads_the_output(defau
         monkeypatch.setattr(folds.shared.opts, "lora_functional", True)
         assert folds.conv_deferring_bias(conv, x)[1] is None
     assert folds.conv_deferring_bias(conv, x)[1] is None  # autograd records the stock convolution
+
+
+@needs_cuda
+def test_cuda_1x1_skip_conv_defers_its_bias(default_runtime):
+    if not folds.openclaw_gb10_triton.torch_build_supported():
+        pytest.skip("requires the validated GB10 build")
+    conv = _cuda(torch.nn.Conv2d(640, 320, 1))
+    for memory_format in (CL, torch.contiguous_format):
+        x = _cuda_input((2, 640, 32, 32), memory_format=memory_format)
+        with torch.inference_mode():
+            y, bias = folds.conv_deferring_bias(conv, x)
+            expected = conv(x)
+            assert bias is conv.bias and y.stride() == expected.stride() and torch.equal(folds.add_bias(y, bias), expected)
 
 
 def test_cpu_conv_keeps_its_bias():

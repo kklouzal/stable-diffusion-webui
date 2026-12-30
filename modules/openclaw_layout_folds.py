@@ -103,7 +103,7 @@ def controlnet_decoder_join(left, skip, residual):
         return None
 
     left_nhwc, skip_nhwc = _decoder_nhwc(left), _decoder_nhwc(skip)
-    if left_nhwc is None or skip_nhwc is None or _decoder_nhwc(residual) is not False:
+    if left_nhwc is None or skip_nhwc is None or _decoder_nhwc(residual) is None:
         return None
     if device.index != torch.cuda.current_device() or not openclaw_gb10_triton.device_supported(device.index):
         return None
