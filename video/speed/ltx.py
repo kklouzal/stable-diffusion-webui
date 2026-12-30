@@ -6,6 +6,8 @@ matrix product that ends a sub-block adds its gated result to the stream itself.
 """
 import comfy.model_management
 import torch
+from comfy.model_patcher import ModelPatcher
+from comfy.model_prefetch import pause_malloc_graph
 from comfy.ldm.common_dit import rms_norm
 from comfy.ldm.lightricks import av_model
 from comfy.ldm.lightricks.model import apply_rotary_emb
@@ -174,5 +176,30 @@ def forward(self, x, v_context=None, a_context=None, attention_mask=None, v_time
     return stream[None], ax
 
 
+_rotations, _cleanup = av_model.LTXAVModel._prepare_positional_embeddings, ModelPatcher.cleanup
+
+
+def rotations(self, coords, frame_rate, dtype):
+    """The rotation of every token.  It is the same in all steps of a pass, so the first step's serves the others; it lives outside the memory plan of one step."""
+    with pause_malloc_graph():
+        kept = self.__dict__.get("_speed_rotations")
+        if kept is None or kept[1:3] != (frame_rate, dtype) or not all(a.dtype == b.dtype and torch.equal(a, b) for a, b in zip(kept[0], coords)):
+            own = [c.clone() for c in coords]  # the engine scales the given ones in place
+            kept = self._speed_rotations = None  # room for the new ones
+            made = _rotations(self, coords, frame_rate, dtype)
+            for pe in made[0]:
+                if pe[1]:  # the layout that this file's block takes
+                    Rotary.of(pe)
+            self._speed_rotations = kept = (own, frame_rate, dtype, made)
+        return kept[3]
+
+
+def cleanup(self):
+    _cleanup(self)
+    getattr(self.model, "diffusion_model", self).__dict__.pop("_speed_rotations", None)
+
+
 def install():
     Block.forward = forward
+    av_model.LTXAVModel._prepare_positional_embeddings = rotations
+    ModelPatcher.cleanup = cleanup

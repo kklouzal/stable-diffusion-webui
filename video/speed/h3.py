@@ -14,6 +14,7 @@ from .weights import project, rotated_int8
 
 Block = model.DiTBlock
 _before = Block.forward
+_run_blocks = model.MiniMaxH3Model._run_blocks
 _rows = {}
 
 
@@ -42,6 +43,14 @@ def fits(block, x, rope_freqs, attention, options):
             and not options.get("torus") and "optimized_attention_override" not in options)
 
 
+def run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+    """The model's end reads only the sound and the picture, which come last.  Its last block hears where they begin: the tokens before are looked at there, but nobody reads what
+    becomes of them."""
+    if not transformer_options.get("patches_replace"):
+        transformer_options["speed_last"] = self.blocks[-1], next(a for a, _, kind in layout.segments if kind in ("audio", "video"))
+    return _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+
+
 def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
     if not fits(self, x, rope_freqs, attention, transformer_options):
         return _before(self, x, t_emb, mod_segments, rope_freqs, transformer_options, attention)
@@ -55,18 +64,21 @@ def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, at
     cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device, dtype=x.dtype)
     q, k, v = project(attn.qkv_proj, q8, s, x, heads=(128, False, cast(attn.q_norm), cast(attn.k_norm), attn.q_norm.eps, turn_of(rope_freqs), native.fold(128))).split(inner, dim=-1)
     del q8, s
-    out = attend(q, k, v, attn.heads)
+    last, start = transformer_options.get("speed_last", (None, 0))
+    read, row = (x[start:], row[start:]) if last is self else (x, row)
+    out = attend(q[-len(read):], k, v, attn.heads)
     del q, k, v
     q8, s = native.quantize(out)
     del out
-    project(attn.out_proj, q8, s, x, residual=x, gate=gate1, row=row)
+    project(attn.out_proj, q8, s, read, residual=read, gate=gate1, row=row)
 
-    with CastBiasWeightContext(self.norm2, x, offloadable=True) as (weight, _):
-        q8, s = native.quantize(x, norm_eps=self.norm2.eps, weight=weight, scale=scale2, shift=shift2, row=row)
-    q8, s = native.quantize(project(self.mlp.fc1, q8, s, x, act="swiglu"))
-    project(self.mlp.fc2, q8, s, x, residual=x, gate=gate2, row=row)
+    with CastBiasWeightContext(self.norm2, read, offloadable=True) as (weight, _):
+        q8, s = native.quantize(read, norm_eps=self.norm2.eps, weight=weight, scale=scale2, shift=shift2, row=row)
+    q8, s = native.quantize(project(self.mlp.fc1, q8, s, read, act="swiglu"))
+    project(self.mlp.fc2, q8, s, read, residual=read, gate=gate2, row=row)
     return x
 
 
 def install():
     Block.forward = forward
+    model.MiniMaxH3Model._run_blocks = run_blocks
