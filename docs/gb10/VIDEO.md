@@ -59,8 +59,8 @@ loading the model.
   The engine's int8 attention is not used: it does not support this H3 file.
 - **Sound** follows the prompt: "quiet room" gave -55 dB, a storm -10 dB.
 - **Memory.** With room to spare the engine keeps the text model loaded and takes about 40 GB. It leaves 20 GB to other programs
-  (`VIDEO_KEEP_FREE_GB`; with its own default of 8 GB the idle webui was pushed into swap). H3 was no slower when only 27 GB was
-  left for it. Below 44 GB free the service leaves less than that, and below 32 GB it refuses the video with a message.
+  (`VIDEO_KEEP_FREE_GB`; with its own default of 8 GB the idle webui was pushed into swap). With 24 to 27 GB
+  left for the engine, H3 was no slower and LTX about a fifth slower. Below 44 GB free the service leaves less than that, and below 32 GB it refuses the video with a message.
 
 ## API
 
