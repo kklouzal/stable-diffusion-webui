@@ -386,3 +386,13 @@ def test_watchdog_is_fed_while_a_generation_waits(monkeypatch):
     fed = len(ticks)
     app.time.sleep(0.1)
     assert fed >= 3 and len(ticks) == fed  # ticks while waiting, none after
+
+
+def test_results_are_found_where_a1111_says_it_saved_them(monkeypatch, tmp_path):
+    """Its configured folders are relative to the webui's; ones set by hand may be absolute."""
+    monkeypatch.setattr(app, "WEBUI_ROOT", tmp_path)
+    saved = tmp_path / "outputs" / "img2img-images" / "1.png"
+    saved.parent.mkdir(parents=True)
+    saved.touch()
+    assert app.map_a1111_output_path("outputs/img2img-images/1.png") == app.map_a1111_output_path(str(saved)) == saved
+    assert app.map_a1111_output_path("outputs/img2img-images/2.png") is None and app.map_a1111_output_path(None) is None

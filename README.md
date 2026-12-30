@@ -102,7 +102,7 @@ IMAGE_TAG="$image" gb10/build.sh
 
 app=/opt/stable-diffusion-webui
 mounts=()
-for path in test extensions controller docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
+for path in test extensions docker gb10 tools docs patches README.md pyproject.toml Dockerfile .dockerignore; do
   mounts+=(--mount "type=bind,source=$PWD/$path,target=$app/$path,readonly")
 done
 host_extensions=/opt/gb10/stable-diffusion/Extensions
