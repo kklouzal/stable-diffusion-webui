@@ -17,6 +17,8 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, does not exist: until it does, set
   `IMAGE_TAG`.
 - Branch `latest` is at the deployed commit plus documentation.
+- Image to video: `gb10-a1111-video` runs image `local/gb10-a1111-video:e8c86b3d` since 2026-12-29, on 127.0.0.1:7861
+  ([VIDEO.md](VIDEO.md)). It is independent of the webui: `docker stop gb10-a1111-video` turns it off.
 
 ## October 10 deployment (historical)
 
