@@ -140,11 +140,9 @@ def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual
     With a residual: residual + gate[row] * product, written over the residual.  sums [n, width / 128] receives the sums of the squares of 128 columns each.
     """
     width = weight.shape[0] // (2 if act == "swiglu" else 1)
-    # Rows of tiles that stay in the L2 cache while the weights stream past them; found by trial on the GB10, where 9 x 32 tiles are three full loads of its processors.
-    chunk = 10 if q.shape[1] < 8192 else 9 if width == 4096 else 8
     out = torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
     call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
-                                           int(weight_scale.numel() > 1), chunk, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
+                                           int(weight_scale.numel() > 1), 0, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
                                            *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()), sums=ptr(sums))))
     return out
 

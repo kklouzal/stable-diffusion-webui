@@ -78,15 +78,20 @@ def turned(x, norm, turn, gain=1.0):
         return native.turned(x.shape[1], weight, norm.eps, *(turn.tables, turn.positions, turn.lead) if turn else (), gain=gain)
 
 
-def attend(attn, q, k, v, sums, turn, its_turn):
-    """[tokens, heads * dim] -> the same, from what the matrix products made.  The queries carry the attention's scale."""
-    count, dim = attn.heads, attn.dim_head
+def attend(q, k, v, count):
+    """[tokens, count * dim] -> the same, through the engine's attention entry.  The queries carry native.fold(dim)."""
+    split = lambda t: t.view(1, t.shape[0], count, -1).transpose(1, 2)
+    return av_model.comfy.ops.scaled_dot_product_attention(split(q), split(k), split(v), attn_mask=None, dropout_p=0.0, is_causal=False, scale=native.UNIT)[0].transpose(0, 1).reshape(q.shape[0], -1)
+
+
+def attend_raw(attn, q, k, v, sums, turn, its_turn):
+    """The same for queries and keys as the matrix products made them.  With their sums the attention norms and turns the queries itself."""
+    dim = attn.dim_head
     how = turned(q, attn.q_norm, turn, native.fold(dim))
     native.norm_rope(k, dim, turned(k, attn.k_norm, its_turn))
-    if sums is not None:
-        return native.attention(*(t.view(t.shape[0], count, dim) for t in (q, k, v)), native.UNIT, sums, how).flatten(1)
-    q, k, v = (t.view(1, t.shape[0], count, dim).transpose(1, 2) for t in (native.norm_rope(q, dim, how), k, v))
-    return av_model.comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=native.UNIT)[0].transpose(0, 1).reshape(q.shape[2], -1)
+    if sums is None:
+        return attend(native.norm_rope(q, dim, how), k, v, attn.heads)
+    return native.attention(*(t.view(t.shape[0], -1, dim) for t in (q, k, v)), native.UNIT, sums, how).flatten(1)
 
 
 def attention(attn, stream, how, gate, row, turn=None, other=None, its=None, its_turn=None):
@@ -98,7 +103,7 @@ def attention(attn, stream, how, gate, row, turn=None, other=None, its=None, its
         q8, s = native.quantize(other, **its)
     k, v = project(attn.to_k, q8, s, stream), project(attn.to_v, q8, s, stream)
     del q8, s
-    out = attend(attn, q, k, v, sums, turn, its_turn if other is not None else turn)
+    out = attend_raw(attn, q, k, v, sums, turn, its_turn if other is not None else turn)
     del q, k, v
     q8, s = native.quantize(out, gates=gates)
     project(attn.to_out[0], q8, s, stream, residual=stream, gate=gate, row=row)

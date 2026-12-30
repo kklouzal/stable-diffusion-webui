@@ -2,7 +2,8 @@
 //   out[m, n] = residual[m, n] + gate[row[m], n] * (sum_k a[m, k] w[n, k] * sa[m] * sw[n] + bias[n])      (residual, gate and bias optional)
 // in fp32, rounded once to E, bf16 or fp16.  Or an activation of the product: tanh GELU, or SwiGLU, silu(first half of n) * second half, where a tile holds matching
 // columns of both halves so that only their product is ever written.  Or queries, keys and values in heads of D
-// columns, one or two to a tile, of which the queries and keys are normalised per head and turned by the rotary embedding.  Tiles are visited in chunks of rows that stay in the L2 cache while the weights stream past them.
+// columns, one or two to a tile, of which the queries and keys are normalised per head and turned by the rotary embedding.  Tiles are visited in chunks of rows that stay in the L2 cache while the weights stream past them
+// (chunk: tiles, or 0 for what suits the shape).
 #define FLASH_NAMESPACE vb
 #include "flash_fwd_kernel.h"
 #include "launch.h"
@@ -144,9 +145,16 @@ template<class C, class E, int ACT, int D, int R> __global__ __maxnreg__(R) void
     for (int d = NO / 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
     if (u % (NO / 8) == 0 && r < ml) p.sums[(m0 + r) * NT + n0 / NO] = sum; }
 }
-template<class E, int ACT, int D = 0> int run8(const Gemm8& p, void* stream) {
-  using C = Shape8<128, 128, 64, 3, 2, 2>; if (p.k % C::K || p.n % (ACT == 4 ? 3 * 128 : ACT == 3 ? 16 : 8) || p.m <= 0) return cudaErrorInvalidValue;
+template<class C, class E, int ACT, int D> int tiled8(Gemm8 p, int chunk, void* stream) {
+  if (p.k % C::K || p.n % (ACT == 4 ? 3 * 128 : ACT == 3 ? 16 : 8) || p.m <= 0) return cudaErrorInvalidValue;
+  if (!p.chunk) p.chunk = chunk;
   return launch("gemm8", &gemm8<C, E, ACT, D, 255>, p, dim3(unsigned((p.m + C::M - 1) / C::M * ((p.n + C::N - 1) / C::N))), 32 * C::W, C::bytes, stream);
+}
+// Two blocks per processor with small tiles, which fill each other's gaps, where the weights stay in the L2 cache; one with a tile of twice the size, which reads a
+// quarter less per product, where they do not.  The chunks are found by trial on the GB10.
+template<class E, int ACT, int D = 0> int run8(const Gemm8& p, void* stream) {
+  if ((long)p.n * p.k > 24 << 20 && p.m > 1024) return tiled8<Shape8<256, 128, 64, 4, 4, 2>, E, ACT, D>(p, p.k > 12288 && p.n > 4096 ? 4 : 6, stream);
+  return tiled8<Shape8<128, 128, 64, 3, 2, 2>, E, ACT, D>(p, 10, stream);
 }
 template<class E> int typed8(const Gemm8& p, void* stream) {
   switch (p.act) {
