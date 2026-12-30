@@ -57,10 +57,13 @@ loading the model.
 - **Speed-up** is the engine's sparse attention (`BlockSparseAttention`, `sol-attn`, tau 1.3). The first fifth of the schedule,
   the sound and the start picture stay exact. The clip was as sharp as the exact one, but not identical, so it is off by default.
   The engine's int8 attention is not used: it does not support this H3 file.
+- **Long clips.** One 10-second H3 clip at 1312×800 in 4 steps turned the whole scene on its side, with Speed-up (6 min 15 s) and
+  without it (9 min 23 s) alike. The same prompt and seed at 800×480 stayed level. Other seeds and 8 steps were not tried at that size.
 - **Sound** follows the prompt: "quiet room" gave -55 dB, a storm -10 dB.
 - **Memory.** With room to spare the engine keeps the text model loaded and takes about 40 GB. It leaves 20 GB to other programs
-  (`VIDEO_KEEP_FREE_GB`; with its own default of 8 GB the idle webui was pushed into swap). With 24 to 27 GB
-  left for the engine, H3 was no slower and LTX about a fifth slower. Below 44 GB free the service leaves less than that, and below 32 GB it refuses the video with a message.
+  (`VIDEO_KEEP_FREE_GB`; with its own default of 8 GB the idle webui was pushed into swap). With 24 to 27 GB left
+  for the engine, H3 was no slower and LTX about a fifth slower. Below 44 GB free the service leaves less than that, and below
+  32 GB it refuses the video with a message.
 
 ## API
 
