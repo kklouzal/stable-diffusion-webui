@@ -7,7 +7,8 @@ transpose, a GB10 profile of the img2img 1280² full-stack request had direct_co
 in the VAE decode; torch GroupNorm on a channels_last tensor incl. those copies cost 3.4-4x its NCHW time (perf2 audit
 runs/gn-bench.json). The kernels in modules/openclaw_nhwc_groupnorm_kernel.py read and write channels_last directly and can
 fuse the following SiLU, so a GroupNorm moves the bytes of torch's NCHW kernel (x read twice, y written once) and no layout
-copy.
+copy. They also add what the ResBlocks add between a convolution and its GroupNorm (the convolution's bias, the timestep
+embedding) to x as they read it, which saves one read and write of the activations per addend.
 
 Why not apex.contrib.group_norm (in the NGC image): its two-pass forward, which every SDXL GroupNorm above 32x32 pixels
 and the whole VAE decode would take, adds the per-CTA group sums with float atomicAdd, so outputs change from run to
@@ -34,6 +35,7 @@ Numerical contract when on (not bitwise against the torch paths; the numerically
 - statistics in float32 from the exactly widened inputs: per (tile, channel) mean and centered M2, merged in a fixed
   order (Chan et al.) into the group mean and M2 -- Welford-class accuracy at any mean/std ratio, like torch's kernel;
 - eps added in float32 (the torch bf16-native path rounds eps to bf16 first; the autocast path keeps it float32);
+- fused addends are rounded to the input dtype one by one, so the result is bit for bit that of the separate adds;
 - y = (x - mean) * (rstd * w) + b and the SiLU y / (1 + exp(-y)) in float32, rounded once to the input dtype (torch
   rounds the GroupNorm output before SiLU);
 - deterministic: no atomics, fixed reduction order and tiling for a given shape, so a request reproduces bit for bit.

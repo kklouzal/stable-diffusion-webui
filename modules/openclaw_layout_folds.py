@@ -8,8 +8,8 @@ NCHW on the covered CUDA paths. The folds write each elementwise result in the l
   runs the same call on the same values. Stands aside under functional LoRA (lora_functional; see silu_for_conv).
 - add_for_group_norm: `h + other` written NCHW for the selected CUDA GroupNorm path (see modules/openclaw_gn_transpose.py).
 - conv_deferring_bias: ATen adds a cuDNN convolution's bias in a pass of its own over the whole output. The blocks take
-  the output without it, and the pass that reads the output next (add_for_group_norm, add_skip) adds it first, with the
-  same intermediate rounding.
+  the output without it, and the pass that reads the output next (add_for_group_norm, add_skip, or the NHWC GroupNorm
+  kernels) adds it first, with the same intermediate rounding.
 - controlnet_decoder_join: write the decoder skip sum into the same output layout as the stock concatenation.
 The folded ops keep the ATen values while writing the consumer's layout. For eligible BF16 tensors on the validated
 GB10 build, tiled SiLU and timestep-add kernels replace the strided writes with coalesced loads and stores.

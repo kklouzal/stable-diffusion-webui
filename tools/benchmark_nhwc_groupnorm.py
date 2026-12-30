@@ -3,8 +3,8 @@
 
 Variants per shape (bf16 activations and weights, 32 groups):
   torch_nchw       F.group_norm on an NCHW tensor: torch's floor, no layout copies
-  torch_nhwc       F.group_norm on a channels_last tensor + .contiguous(channels_last) of the result: what a channels_last
-                   UNet pays today (GroupNorm copies its input to NCHW, the next conv copies the output back)
+  torch_nhwc       F.group_norm on a channels_last tensor + .contiguous(channels_last) of the result: torch's own
+                   channels_last kernel since NGC 26.11 (before, GroupNorm copied its input to NCHW and the conv copied back)
   kernel_nhwc      the NHWC kernels, channels_last in and out
   *_silu           the same followed by SiLU (ResBlock in/out layers, VAE ResnetBlock); the kernel fuses it
 Timing: CUDA events around every iteration, enqueued back to back after a warm-up, median over --iters.
