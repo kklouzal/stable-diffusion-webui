@@ -8,14 +8,15 @@ Run AUTOMATIC1111 as a GB10-native, API-only appliance on the NVIDIA NGC PyTorch
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-12-24)
+## Production (checked 2026-12-29)
 
-- `gb10-a1111-latest` runs image `82b098dc413b`, tagged `local/gb10-a1111:renewed-a3087a8a`: source `a3087a8a` on
-  digest-pinned NGC PyTorch 26.11, deployed 2026-12-04. The image inherits NVIDIA's MSLK wheel. The container has 25
-  mounted paths.
-- It is the only `gb10-a1111` image on the host. The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and
-  `gb10/run.sh`, does not exist: until it does, set `IMAGE_TAG`. There is no older image to roll back to.
-- Branch `latest` is at the deployed commit.
+- `gb10-a1111-latest` runs image `29dc164f34e8`, tagged `local/gb10-a1111:nhwc-f5ef3647`: source `f5ef3647` on digest-pinned
+  NGC PyTorch 26.11, deployed 2026-12-29 ([layout retry](notes/layout-retry-2026-12-29.md)).
+- Rollback image: `local/gb10-a1111:finalize-754257fc`. Run `gb10/run.sh` with that `IMAGE_TAG`; the owned extensions are the
+  same in both. To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead.
+- The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, does not exist: until it does, set
+  `IMAGE_TAG`.
+- Branch `latest` is at the deployed commit plus documentation.
 
 ## October 10 deployment (historical)
 

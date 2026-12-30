@@ -28,9 +28,13 @@ Fixed seed, neutral prompts, warm. Repeats were pixel-identical in every row, an
 The plain rows compare the deployed source with this one in 6 pairs, the everyday rows the switch in 4 block pairs. The
 October figure of 21-30% was against an older build; the exact layout folds adopted since then took most of that gain.
 
-**Images change at rounding level**: 39-41 dB PSNR against the old path for plain requests, 33 dB for the everyday request, with
-the same composition and sharpness on inspection. With the switch off the everyday 1024² request has the deployed pixels.
+**Images change at rounding level**: 39-41 dB PSNR against the old path for plain requests, 33 dB (1024²) and
+27 dB (1280²) for the everyday request, with the same composition and sharpness on inspection. TeaCache moves most (21 dB, other
+small details in the same scene), because rounding can flip its skip decisions. With the switch off the everyday 1024² request has the deployed pixels.
 With it on, the everyday requests had the same pixels in two server processes.
+
+Batch 2, tiling, 1032x904, Tiled VAE, only-masked inpainting, TeaCache and DPM adaptive ran with the switch off and on, with identical
+repeats, and none was slower. With `lora_functional` on, GroupNorm falls back to the old path.
 
 ## Host stability
 
