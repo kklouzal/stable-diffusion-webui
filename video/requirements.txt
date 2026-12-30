@@ -1,28 +1,41 @@
 # What ComfyUI v0.50.0 needs on top of the NGC PyTorch image, without its web page, node documentation and templates.
-# Torch, torchvision and every other package NGC ships stay NGC's own: video/Dockerfile fails if one of them changes.
-torchsde==0.2.6
-einops
-transformers>=5.8,<6
-tokenizers>=0.22.2
-sentencepiece
-safetensors>=0.8
-aiohttp>=3.11.8
-yarl>=1.18.0
-pyyaml
-Pillow>=10.1.0
-scipy
-tqdm
-psutil
-alembic
-SQLAlchemy>=2.0.0
-filelock
+# Torch, torchvision and every other package check-base.py names stay NGC's own: the build fails if one of them changes.
+
+# Added to the base, at the tested versions.
+alembic==1.20.1
 av==19.1.0
+blake3==1.0.12
 comfy-aimdo==0.6.2
 comfy-kitchen==0.2.45
-requests
-simpleeval>=1.0.0
-blake3==1.0.12
-kornia>=0.7.1
-spandrel
+kornia==0.10.0
+sentencepiece==0.2.3
+simpleeval==1.0.8
+spandrel==0.4.2
+SQLAlchemy==2.1.10
+torchsde==0.2.6
+transformers==5.27.1
+# Pulled in by the packages above; huggingface-hub replaces the base's older one.
+huggingface-hub==2.8.0
+kernels==0.19.3
+kornia-rs==0.2.1
+Mako==1.4.3
+shellingham==1.5.4
+tomlkit==0.15.3
+trampoline==0.1.2
+typer==0.31.1
+
+# In the base already, which is pinned by digest: these only state what the engine asks for.
+aiohttp>=3.11.8
+einops
+filelock
+Pillow>=10.1.0
+psutil
 pydantic~=2.0
 pydantic-settings~=2.0
+pyyaml
+requests
+safetensors>=0.8
+scipy
+tokenizers>=0.22.2
+tqdm
+yarl>=1.18.0

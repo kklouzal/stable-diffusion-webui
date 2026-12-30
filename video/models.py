@@ -168,7 +168,7 @@ class VideoRequest:
 
     @classmethod
     def parse(cls, body: dict, *, random_seed: int) -> "VideoRequest":
-        model = MODELS.get(body.get("model"))
+        model = MODELS.get(body["model"]) if isinstance(body.get("model"), str) else None
         if model is None:
             raise InvalidRequest("Choose a video model")
         mode_id = body.get("mode") or model.modes[0].id
@@ -180,10 +180,12 @@ class VideoRequest:
             value = body.get(key)
             if value is None or value == "":
                 return default
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (integer and value != int(value)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
                 raise InvalidRequest(f"{label} must be a number")
             if not low <= value <= high:
                 raise InvalidRequest(f"{label} must be between {low:g} and {high:g}")
+            if integer and value != int(value):
+                raise InvalidRequest(f"{label} must be a whole number")
             return int(value) if integer else float(value)
 
         def text(key: str, label: str) -> str:

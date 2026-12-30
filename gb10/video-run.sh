@@ -9,7 +9,8 @@ CONTAINER_NAME="${CONTAINER_NAME:-gb10-a1111-video}"
 HOST_ROOT="${HOST_ROOT:-/opt/gb10/stable-diffusion}"
 VIDEO_MODEL_ROOT="${VIDEO_MODEL_ROOT:-/models/local/stable-diffusion/Video}"
 VIDEO_OUTPUT_ROOT="${VIDEO_OUTPUT_ROOT:-${HOST_ROOT}/Outputs/img2vid-videos}"
-VIDEO_IDLE_SECONDS="${VIDEO_IDLE_SECONDS:-600}"
+VIDEO_IDLE_SECONDS="${VIDEO_IDLE_SECONDS:-600}"  # the engine stops after this long without a video
+VIDEO_KEEP_FREE_GB="${VIDEO_KEEP_FREE_GB:-20}"   # memory the engine leaves to other programs
 PORT="${PORT:-7861}"
 CPUSET_CPUS="${CPUSET_CPUS:-5-9,15-19}"
 READY_TIMEOUT="${READY_TIMEOUT:-60}"
@@ -56,7 +57,8 @@ trap restore ERR
 docker_ run -d --init --name "${CONTAINER_NAME}" --restart unless-stopped --gpus all --ipc host --oom-score-adj 1000 \
   --cpuset-cpus "${CPUSET_CPUS}" -p "127.0.0.1:${PORT}:7861" \
   --log-opt max-size=20m --log-opt max-file=3 \
-  -e "VIDEO_IDLE_SECONDS=${VIDEO_IDLE_SECONDS}" -e "TZ=$(cat /etc/timezone 2>/dev/null || echo UTC)" \
+  -e "VIDEO_IDLE_SECONDS=${VIDEO_IDLE_SECONDS}" -e "VIDEO_KEEP_FREE_GB=${VIDEO_KEEP_FREE_GB}" \
+  -e "TZ=$(cat /etc/timezone 2>/dev/null || echo UTC)" \
   -v "${VIDEO_MODEL_ROOT}:/models:ro" -v "${VIDEO_OUTPUT_ROOT}:/outputs" "${IMAGE_ID}" >/dev/null
 curl -fsS --retry "${READY_TIMEOUT}" --retry-delay 1 --retry-all-errors --max-time 5 -o /dev/null "http://127.0.0.1:${PORT}/video/v1/models" 2>/dev/null
 

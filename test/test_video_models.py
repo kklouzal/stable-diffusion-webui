@@ -51,6 +51,7 @@ def test_settings_repeat_the_request(models):
 
 @pytest.mark.parametrize("model,changes,text", [
     ("wan", {}, "Choose a video model"),
+    (["ltx-2.5"], {}, "Choose a video model"),
     ("minimax-h3", {"mode": "standard"}, "no mode"),
     ("minimax-h3", {"prompt": "  "}, "Write a prompt"),
     ("minimax-h3", {"prompt": ["a"]}, "must be text"),
@@ -60,7 +61,9 @@ def test_settings_repeat_the_request(models):
     ("minimax-h3", {"fps": 30}, "24 frames"),
     ("minimax-h3", {"seconds": 16}, "between 4 and 15"),
     ("minimax-h3", {"steps": 4}, "between 6 and 12"),
-    ("minimax-h3", {"steps": 8.5}, "must be a number"),
+    ("minimax-h3", {"steps": 8.5}, "must be a whole number"),
+    ("minimax-h3", {"seed": 10**400}, "between -1 and"),
+    ("minimax-h3", {"seconds": float("inf")}, "between 4 and 15"),
     ("minimax-h3", {"seed": True}, "must be a number"),
     ("minimax-h3", {"seconds": float("nan")}, "must be a number"),
     ("ltx-2.5", {"width": 1056}, "steps of 64"),

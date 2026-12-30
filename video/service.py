@@ -33,6 +33,7 @@ ENGINE_ROOT = Path(os.environ.get("VIDEO_ENGINE_ROOT", "/opt/video/engine"))
 PORT = int(os.environ.get("VIDEO_PORT", "7861"))
 ENGINE_PORT = int(os.environ.get("VIDEO_ENGINE_PORT", "8188"))
 IDLE_SECONDS = float(os.environ.get("VIDEO_IDLE_SECONDS", "600"))
+KEEP_FREE_GB = float(os.environ.get("VIDEO_KEEP_FREE_GB", "20"))  # the engine drops idle models rather than use this memory
 ENGINE_READY_SECONDS = 180
 CANCEL_SECONDS = 20  # an engine that has not stopped a cancelled job by then is stopped itself
 MAX_WAITING = 10
@@ -56,7 +57,8 @@ def available_memory_gb() -> float:
         return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) / 2**20
 
 
-def decode_image(value, label: str) -> Image.Image:
+def decode_image(value, label: str, size: tuple[int, int]) -> Image.Image:
+    """The picture cropped and scaled to the video's size, so that a waiting job holds no more than that."""
     if not isinstance(value, str) or not value:
         raise InvalidRequest(f"{label} is missing")
     try:
@@ -67,7 +69,7 @@ def decode_image(value, label: str) -> Image.Image:
             if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
                 image = image.convert("RGBA")
                 image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
-            return image.convert("RGB")
+            return ImageOps.fit(image.convert("RGB"), size, Image.Resampling.LANCZOS)
     except (binascii.Error, OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise InvalidRequest(f"{label} is not a picture this service can read") from exc
 
@@ -81,6 +83,7 @@ class Engine:
         self.client = secrets.token_hex(8)
         self.url = f"http://127.0.0.1:{ENGINE_PORT}/api"
         self.http = None
+        self.stopping = asyncio.Lock()
 
     @property
     def running(self) -> bool:
@@ -99,6 +102,7 @@ class Engine:
             "--output-directory", str(RUN_ROOT / "output"), "--temp-directory", str(RUN_ROOT / "temp"),
             "--user-directory", str(RUN_ROOT / "user"), "--front-end-root", "/opt/video/no-web-page",
             "--disable-all-custom-nodes", "--disable-partner-nodes", "--disable-assets", "--disable-product-tips",
+            "--vram-headroom", str(KEEP_FREE_GB),
             "--database-url", "sqlite:///:memory:", cwd=RUN_ROOT, start_new_session=True)
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
         deadline = time.monotonic() + ENGINE_READY_SECONDS
@@ -114,18 +118,19 @@ class Engine:
         raise JobFailed(f"The video engine did not answer within {ENGINE_READY_SECONDS} seconds")
 
     async def stop(self) -> None:
-        if self.http is not None:
-            await self.http.close()
-            self.http = None
-        if self.running:
-            for sig, patience in ((signal.SIGTERM, 15), (signal.SIGKILL, 15)):
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(self.process.pid, sig)
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self.process.wait(), patience)
-                    break
-        self.process = None
-        self.model_id = None
+        self.model_id = None  # at once: a job that begins meanwhile must wait for the end and start a new engine
+        async with self.stopping:
+            if self.http is not None:
+                await self.http.close()
+                self.http = None
+            if self.running:
+                for sig, patience in ((signal.SIGTERM, 15), (signal.SIGKILL, 15)):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(self.process.pid, sig)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self.process.wait(), patience)
+                        break
+            self.process = None
 
     async def post(self, path: str, body: dict) -> dict:
         async with self.http.post(f"{self.url}/{path}", json=body) as response:
@@ -144,8 +149,10 @@ class Engine:
             while True:
                 if job.cancel_requested and cancelled_at is None:
                     cancelled_at = time.monotonic()
-                    await self.post("interrupt", {"prompt_id": prompt_id})
+                    with contextlib.suppress(asyncio.TimeoutError):  # an engine that hangs may not answer
+                        await asyncio.wait_for(self.post("interrupt", {"prompt_id": prompt_id}), CANCEL_SECONDS)
                 if cancelled_at is not None and time.monotonic() - cancelled_at > CANCEL_SECONDS:
+                    await self.stop()
                     raise Cancelled
                 try:
                     message = await ws.receive(timeout=1)
@@ -162,14 +169,14 @@ class Engine:
                 if data.get("prompt_id") != prompt_id:
                     continue
                 if event["type"] == "executing":
-                    job.enter(data.get("node"))
+                    if data.get("node") is None:  # the engine is done with the job; without a result only after an interrupt
+                        raise Cancelled
+                    job.enter(data["node"])
                 elif event["type"] == "progress":
                     job.advance(data.get("node"), data["value"], data["max"])
                 elif event["type"] == "executed" and data.get("node") == "save":
                     saved = data["output"]["images"][0]
                     path = RUN_ROOT / "output" / saved["subfolder"] / saved["filename"]
-                elif event["type"] == "execution_interrupted":
-                    raise Cancelled
                 elif event["type"] == "execution_error":
                     log.error("engine error in %s: %s\n%s", data.get("node_id"), data.get("exception_message"), "".join(data.get("traceback") or []))
                     if "out of memory" in str(data.get("exception_message")).lower() or "OutOfMemory" in str(data.get("exception_type")):
@@ -203,8 +210,8 @@ class Job:
     def active(self) -> bool:
         return self.state in ("waiting", "running")
 
-    def enter(self, node: str | None) -> None:
-        if node in PHASES:
+    def enter(self, node: str) -> None:
+        if node in PHASES and not self.cancel_requested:
             self.phase = PHASES[node]
             self.step = self.steps = 0
 
@@ -226,7 +233,6 @@ class Service:
         self.engine = Engine()
         self.jobs = collections.OrderedDict()
         self.wake = asyncio.Event()
-        self.saving = asyncio.Lock()
 
     def waiting(self) -> list[Job]:
         return [job for job in self.jobs.values() if job.state == "waiting"]
@@ -257,37 +263,25 @@ class Service:
                     names.append(None)
                     continue
                 name = f"{job.id}-{index}.png"
-                await asyncio.to_thread(self.write_input, image, (job.request.width, job.request.height), name)
+                await asyncio.to_thread(image.save, RUN_ROOT / "input" / name, compress_level=1)
                 names.append(name)
             self.engine.model_id = job.request.model.id
             video = await self.engine.run(build_graph(job.request, *names, prefix=job.id), job)
             job.phase = PHASES["save"]
-            job.file = await self.keep(video, job)
+            job.file = await asyncio.to_thread(self.keep, video, job)
             job.state, job.phase = "done", "Done"
         except Cancelled:
             job.state, job.phase = "cancelled", "Cancelled"
-            if self.engine.running and not await self.engine_is_free():
-                await self.engine.stop()
-        except (JobFailed, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-            log.exception("job %s failed", job.id)
-            job.state, job.phase = "failed", "Failed"
-            job.error = str(exc) if isinstance(exc, JobFailed) else f"The video could not be made: {exc or type(exc).__name__}"
-            await self.engine.stop()
         except Exception as exc:
             log.exception("job %s failed", job.id)
-            job.state, job.phase, job.error = "failed", "Failed", f"The video could not be made: {exc or type(exc).__name__}"
-            await self.engine.stop()
+            await self.engine.stop()  # while the job still counts as running, so that its end is the end of the engine too
+            job.state, job.phase = "failed", "Failed"
+            job.error = str(exc) if isinstance(exc, JobFailed) else f"The video could not be made: {str(exc) or type(exc).__name__}"
         finally:
             job.finished = time.time()
             job.images = []
             for path in (RUN_ROOT / "input").glob(f"{job.id}-*"):
                 path.unlink(missing_ok=True)
-
-    async def engine_is_free(self) -> bool:
-        with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
-            async with self.engine.http.get(f"{self.engine.url}/queue") as response:
-                return not (await response.json())["queue_running"]
-        return False
 
     async def make_room(self, model) -> None:
         """Another model's files are dropped first; then the machine must have the memory this one needs."""
@@ -300,25 +294,22 @@ class Service:
                             "Stop another program that holds a lot of memory, then try again.")
 
     @staticmethod
-    def write_input(image: Image.Image, size: tuple[int, int], name: str) -> None:
-        ImageOps.fit(image, size, Image.Resampling.LANCZOS).save(RUN_ROOT / "input" / name, compress_level=1)
-
-    async def keep(self, video: Path, job: Job) -> str:
+    def keep(video: Path, job: Job) -> str:
         """Moves a finished video into today's output folder, with its settings beside it; returns "<day>/<name>.mp4"."""
-        async with self.saving:
-            return await asyncio.to_thread(self._keep, video, job)
-
-    @staticmethod
-    def _keep(video: Path, job: Job) -> str:
         day = OUTPUT_ROOT / datetime.date.today().isoformat()
         day.mkdir(parents=True, exist_ok=True)
         numbers = [int(match[1]) for path in day.iterdir() if (match := re.match(r"(\d{5,})-", path.name))]
         target = day / f"{max(numbers, default=-1) + 1:05}-{job.request.seed}-{job.request.model.id}.mp4"
-        partial = target.with_suffix(".part")
-        shutil.copyfile(video, partial)
+        partial, settings = target.with_suffix(".part"), target.with_suffix(".json")
         record = job.request.settings() | {"made_in_seconds": round(time.time() - job.started, 1), "created": time.time()}
-        target.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False, indent=1))
-        partial.rename(target)
+        try:
+            shutil.copyfile(video, partial)
+            settings.write_text(json.dumps(record, ensure_ascii=False, indent=1))
+            partial.rename(target)
+        except OSError:  # most likely a full disk: leave nothing behind
+            partial.unlink(missing_ok=True)
+            settings.unlink(missing_ok=True)
+            raise
         video.unlink()
         return f"{day.name}/{target.name}"
 
@@ -365,8 +356,9 @@ def build_app() -> web.Application:
             raise InvalidRequest(f"{wanted.model.label.split(' ·')[0]} is not downloaded yet ({len(missing)} of {len(wanted.model.files)} files missing)")
         if len(service.waiting()) >= MAX_WAITING:
             raise InvalidRequest(f"{MAX_WAITING} videos are already waiting: let some finish first")
-        start = await asyncio.to_thread(decode_image, body.get("start_image"), "The start picture")
-        end = await asyncio.to_thread(decode_image, body["end_image"], "The end picture") if body.get("end_image") else None
+        size = (wanted.width, wanted.height)
+        start = await asyncio.to_thread(decode_image, body.get("start_image"), "The start picture", size)
+        end = await asyncio.to_thread(decode_image, body["end_image"], "The end picture", size) if body.get("end_image") else None
         job = Job(wanted, start, end)
         service.jobs[job.id] = job
         for old in [old.id for old in service.jobs.values() if not old.active][:max(0, len(service.jobs) - MAX_JOBS_KEPT)]:
@@ -401,7 +393,6 @@ def build_app() -> web.Application:
     app = web.Application(client_max_size=MAX_BODY_BYTES, middlewares=[json_errors])
     app.add_routes(routes)
     app.cleanup_ctx.append(lifespan)
-    app["service"] = service
     return app
 
 
