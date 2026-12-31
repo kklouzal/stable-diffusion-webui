@@ -21,9 +21,10 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
   `systemctl --user enable --now a1111-controller.service`; the old page starts with its data of 2026-12-30. The owned extensions
   are the same in both. Older: `local/gb10-a1111:nhwc-f5ef3647`, without video too; the old page's img2vid tab does not work with it.
 - To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead ([layout retry](notes/layout-retry-2026-12-29.md)).
-- The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, does not exist: until it does, set
-  `IMAGE_TAG`.
-- Branch `latest` is at the deployed commit plus documentation.
+- The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, names the deployed image.
+- Branch `latest` is ahead of the deployed commit by `1e4a2ce8` (gallery thumbnails stay valid after a restart of the machine)
+  and `4ad0383e` (the page waits whenever A1111 is loading). Their image `local/gb10-a1111:controller-4ad0383e` is built and
+  tested, not deployed.
 - **After a restart** the first two or three videos take longer (65 s, then 50 s, then 38 s for LTX at 1024×1024): loading the
   webui breaks up the machine's memory, and the system needs a while to put it together again.
 
