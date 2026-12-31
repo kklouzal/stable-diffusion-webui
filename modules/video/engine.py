@@ -183,7 +183,7 @@ class Engine:
         return "The video engine stopped unexpectedly" + (", most likely because memory ran out" if code == -signal.SIGKILL else "; the server's log says why")
 
     def run(self, graph: dict, job) -> Path:
-        """Runs a graph to its end and returns the file its "save" node wrote. job hears of the progress (enter, advance) and may
+        """Runs a graph to its end and returns the file its "save" node wrote. job hears of the progress (enter, advance, skip) and may
         ask for the end (cancel_requested)."""
         with connect(f"ws://{self.address}/api/ws?clientId={self.client}", max_size=None, close_timeout=5, proxy=None) as events:
             prompt_id = self.post("prompt", {"prompt": graph, "client_id": self.client})["prompt_id"]
@@ -214,6 +214,8 @@ class Engine:
                     if data.get("node") is None:  # the engine is done with the job; without a result only after an interrupt
                         raise Cancelled
                     job.enter(data["node"])
+                elif event["type"] == "speed_skipped":  # by modules/video/speed/steps.py
+                    job.skip()
                 elif event["type"] == "progress":
                     job.advance(data.get("node"), data["value"], data["max"])
                 elif event["type"] == "executed" and data.get("node") == "save":

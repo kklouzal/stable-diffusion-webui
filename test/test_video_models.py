@@ -1,4 +1,5 @@
 """modules/video/models.py: what the video API accepts, and the engine graphs it makes of it."""
+import ast
 import importlib.util
 from pathlib import Path
 
@@ -43,10 +44,11 @@ def test_defaults_and_random_seed(models):
 
 
 def test_settings_repeat_the_request(models):
-    parsed = request(models, "ltx-2.5", seconds=3, fps=30, guidance=2.5, image_strength=0.5, negative_prompt="blur", sound="wind", keep_sound=False, seed=9)
-    settings = parsed.settings()
-    settings.pop("frames")
-    assert models.VideoRequest.parse(settings, random_seed=1) == parsed
+    for parsed in (request(models, "ltx-2.5", seconds=3, fps=30, guidance=2.5, image_strength=0.5, negative_prompt="blur", sound="wind", keep_sound=False, seed=9),
+                   request(models, "minimax-h3", mode="best", sparse=True, easycache=True, seed=9)):
+        settings = parsed.settings()
+        settings.pop("frames")
+        assert models.VideoRequest.parse(settings, random_seed=1) == parsed
 
 
 @pytest.mark.parametrize("model,changes,text", [
@@ -99,6 +101,29 @@ def test_the_negative_prompt_is_read_only_when_it_counts(models):
         graph = models.build_graph(request(models, "ltx-2.5", guidance=guidance, negative_prompt="blurry"), "start.png", None, "clip")
         return [node["inputs"]["text"] == "blurry" for node in graph.values() if node["class_type"] == "CLIPTextEncode"]
     assert (texts(1), texts(1.5)) == ([False], [False, True])
+
+
+def test_easycache_is_the_last_thing_done_to_the_model_that_has_it(models):
+    def way(model, **changes):
+        graph = models.build_graph(request(models, model, **changes), "start.png", None, "clip")
+        node, seen = graph["guider" if "guider" in graph else "sample_guider"], []
+        while "model" in node["inputs"]:
+            node = graph[node["inputs"]["model"][0]]
+            seen.append(node["class_type"])
+        return seen
+    assert way("minimax-h3", easycache=True, sparse=True)[:2] == ["SpeedSteps", "BlockSparseAttention"]
+    assert way("minimax-h3", easycache=True)[0] == "SpeedSteps"
+    assert "SpeedSteps" not in way("minimax-h3") + way("ltx-2.5", easycache=True)
+    assert request(models, "ltx-2.5", easycache=True).easycache is False
+    assert all(mode.easycache_limit for model in models.MODELS.values() if model.easycache_hint for mode in model.modes)
+
+
+def test_the_engine_is_given_every_node_of_our_own(models):
+    tree = ast.parse(SOURCE.with_name("speed").joinpath("__init__.py").read_text())
+    given = next(ast.unparse(node.value) for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "NODE_CLASS_MAPPINGS")
+    graphs = [models.build_graph(request(models, model, easycache=True), "start.png", None, "clip") for model in models.MODELS] + [models.preparing_graph(model) for model in models.MODELS.values()]
+    used = {node["class_type"] for graph in graphs for node in graph.values() if node["class_type"].startswith("Speed")}
+    assert used == {"SpeedVideoFile", "SpeedReady", "SpeedSteps"} and all(f"'{name}': {name}" in given for name in used)
 
 
 def test_each_fast_mode_uses_its_own_adapter(models):

@@ -61,7 +61,7 @@ licence for commercial use.
 
 `modules/video/speed` replaces the slow parts of the engine's model code. A replacement is only in when its result is the same bit
 for bit, or when it differs from exact maths (fp32, no int8 rounding) by no more than the engine's own version does. The number
-of steps, the resolution and the models are untouched. `SPEED_OFF=attention,ltx` in the engine's environment leaves parts out,
+of steps, the resolution and the models are untouched, unless [EasyCache](#easycache) is on. `SPEED_OFF=attention,ltx` in the engine's environment leaves parts out,
 for comparisons.
 
 | Part | What it does |
@@ -72,11 +72,45 @@ for comparisons.
 | `h3_decoder.py`, `sound.py` | H3's video decoder with exact instead of int8 attention, and the activation of both sound decoders |
 | `memory.py`, `reader.py` | Model files go from disk to the GPU at the disk's full speed; copies avoid page faults; the free memory counts the file cache |
 | `writer.py` | The file is written while the clip is still being decoded |
+| `steps.py` | EasyCache, only when a request asks for it |
 
 The kernels are CUDA sources in `modules/video/speed/kernels`, built by the image's `video-kernels` stage into `kernels.so`.
 
 When less memory is left for the engine than LTX's decoder needs in one piece, it decodes in the engine's tiles. The same seed then
 gives slightly different pictures.
+
+## EasyCache
+
+`"easycache": true` (the **EasyCache** switch, MiniMax-H3 only, off by default) leaves out sampling steps. Which and how many is
+decided at every step of every video, in `modules/video/speed/steps.py`; there is nothing to set.
+
+- **The rule.** At each step the model predicts the finished clip. A step is left out while the change expected since the last
+  prediction made, for the pictures and for the sound, stays within the mode's limit (`easycache_limit`: 0.2 in Fast and Fastest, 0.15
+  in Best). The first two steps and the last are always made. The sound counts for more the fewer steps are left.
+- **What takes the step's place** is the last prediction, moved on by the part of its last change that has been carrying on.
+- **Why this rule.** Clips made without one chosen step differed from the full clip by about the change that step would have brought.
+  Early steps move the picture most; leaving out late ones costs movement and makes the sound quieter.
+
+Measured on 2026-12-30 with 5-second clips from two photos. The time is that of all steps together. The yardstick is what a few steps
+more or fewer change anyway: likeness is the mean SSIM of the frames (1 is identical) to the clip with all steps.
+
+| MiniMax-H3 | Left out | Time | Without | Likeness | Likeness of another number of steps |
+| --- | --- | --- | --- | --- | --- |
+| Fast, 640×640, three clips | 1, 1 and 2 of 8 | 53, 54 and 47 s | 61 s | 0.97, 0.95, 0.93 | 7 steps: 0.83, 0.78, 0.90; 9 steps: 0.76, 0.81, 0.92 |
+| Fast, 1024×1024 | 2 of 8 | 196 s | 262 s | 0.98 | not run |
+| Fast with Speed-up, 1024×1024 | 2 of 8 | 146 s | 182 s | 0.98 | 6 steps, 146 s: 0.95 |
+| Fast, 12 steps, 640×640 | 3 of 12 | 68 s | 93 s | 0.94 | 8 steps: 0.71 |
+| Best, 640×640, three clips | 7 of 20 | 98 to 99 s | 151 s | 0.95, 0.91, 0.96 | 22 steps: 0.85, 0.90, 0.94 |
+| Best, 12 steps, 640×640, two clips | 2 and 1 of 12 | 76 and 84 s | 90 s | 0.97, 0.97 | not run |
+| Best, 50 steps, 640×640 | 30 of 50 | 151 s | 375 s | 0.95 | 46 steps: 0.96 |
+
+- The clips were as sharp as the full ones (within 1.5 %). Movement was within about 3 %, except in two Fast clips: 9 % less in the one
+  at 640×640 with two steps left out, as with 7 steps, and 14 % less with Speed-up, in a clip in which little moves. The sound came out up to 1.2 dB quieter, and 2 dB in the clip with 12 Fast steps.
+- 50 steps with EasyCache take as long as 20 without, and that clip was sharper and moved more. Only one clip was tried.
+- Fastest keeps its 4 steps: tried on a recorded run, the rule left none of them out.
+- LTX-2.5 has no such switch: 8 of its 11 steps are cheap, and leaving out one of the 3 large ones cost sharpness and movement.
+- The engine's own `EasyCache` node looks only at how much the picture changes, for one fixed threshold; it was not used because it
+  does not protect the late steps, on which the sound depends.
 
 ## Measured on this GB10
 
@@ -100,7 +134,8 @@ What the clips look like was judged on 2026-12-29:
 - **Pictures.** H3 kept reflections and small details right and moved more of the scene (clouds, light). LTX followed the
   prompt as well, is softer close up, and lost the reflection in a window.
 - **Speed-up** is the engine's sparse attention (`BlockSparseAttention`, `sol-attn`, tau 1.3). The first fifth of the schedule,
-  the sound and the start picture stay exact. The clip was as sharp as the exact one, but not identical, so it is off by default.
+  the sound and the start picture stay exact. The clip was as sharp as the exact one, but not identical, so it is off by default. It pays at large sizes:
+  8 steps took 182 s instead of 262 s at 1024×1024, but 71 s instead of 62 s at 640×640.
 - **Long clips.** One 10-second H3 clip at 1312×800 in 4 steps turned the whole scene on its side, with Speed-up (6 min 15 s) and
   without it (9 min 23 s) alike. The same prompt and seed at 800×480 stayed level. Other seeds and 8 steps were not tried at that size.
 - **Sound** follows the prompt: "quiet room" gave -55 dB, a storm -10 dB.

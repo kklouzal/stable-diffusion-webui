@@ -1285,6 +1285,10 @@
             <span class="setting-pill-label">Speed-up</span>
             <input id="videoSparseInput" type="checkbox">
           </label>
+          <label id="videoEasycacheRow" class="setting-pill checkbox-row">
+            <span class="setting-pill-label">EasyCache</span>
+            <input id="videoEasycacheInput" type="checkbox">
+          </label>
           <label id="videoFpsRow" class="setting-pill" title="Frames per second: more is smoother and takes longer">
             <span class="setting-pill-label">Frames per second</span>
             <select id="videoFpsInput"></select>
@@ -8216,7 +8220,7 @@
     multiSamplerSaveBtn?.addEventListener('click', saveMultiSamplerCustom);
 
     // ---- img2vid: A1111's video models, its queue and the finished videos ----
-    const video = Object.fromEntries(['Model', 'Mode', 'Seconds', 'Size', 'Width', 'Height', 'Steps', 'Fps', 'Strength', 'Guidance', 'Seed', 'KeepSound', 'Sparse', 'Prompt', 'Negative', 'Sound', 'EndFile']
+    const video = Object.fromEntries(['Model', 'Mode', 'Seconds', 'Size', 'Width', 'Height', 'Steps', 'Fps', 'Strength', 'Guidance', 'Seed', 'KeepSound', 'Sparse', 'Easycache', 'Prompt', 'Negative', 'Sound', 'EndFile']
       .map(name => [name[0].toLowerCase() + name.slice(1), document.getElementById(`video${name}Input`)]));
     const videoContent = document.getElementById('videoContent');
     const videoHistory = document.getElementById('videoHistory');
@@ -8298,6 +8302,10 @@
       sparseRow.hidden = !model.sparse_hint;
       sparseRow.title = model.sparse_hint || '';
       video.sparse.checked = saved.sparse ?? false;
+      const easycacheRow = document.getElementById('videoEasycacheRow');
+      easycacheRow.hidden = !model.easycache_hint;
+      easycacheRow.title = model.easycache_hint || '';
+      video.easycache.checked = saved.easycache ?? false;
       const negative = model.negative_prompt != null;
       document.getElementById('videoNegativeLabel').hidden = !negative;
       document.getElementById('videoPrompts').classList.toggle('no-negative', !negative);
@@ -8348,6 +8356,7 @@
         ...(model.guidance ? { guidance: video.guidance.valueAsNumber } : {}),
         ...(model.image_strength ? { image_strength: video.strength.valueAsNumber } : {}),
         ...(model.sparse_hint ? { sparse: video.sparse.checked } : {}),
+        ...(model.easycache_hint ? { easycache: video.easycache.checked } : {}),
       };
     }
 
@@ -8399,7 +8408,7 @@
       videoContent.dataset.previewUrl = entry.url;
       const settings = entry.settings || {};
       const details = [videoModelName(settings.model), settings.width ? `${settings.width}×${settings.height}` : '', settings.frames ? `${(settings.frames / settings.fps).toFixed(1)} s` : '',
-        settings.steps ? `${settings.steps} steps${settings.sparse ? ' with speed-up' : ''}` : '', settings.seed != null ? `seed ${settings.seed}` : '', settings.made_in_seconds ? `made in ${formatVideoTime(settings.made_in_seconds)}` : ''];
+        settings.steps ? `${settings.steps} steps${settings.skipped_steps ? ` (${settings.skipped_steps} skipped)` : ''}${settings.sparse ? ' with speed-up' : ''}` : '', settings.seed != null ? `seed ${settings.seed}` : '', settings.made_in_seconds ? `made in ${formatVideoTime(settings.made_in_seconds)}` : ''];
       document.getElementById('videoTitle').textContent = details.filter(Boolean).join(' · ') || entry.name;
       videoFrameBtn.disabled = videoDeleteBtn.disabled = false;
       videoSettingsBtn.disabled = !settings.model;
@@ -8490,7 +8499,7 @@
       setHtmlKeepingFocus(videoJobs, shown.map(job => {
         const name = `${videoModelName(job.settings.model)} · ${job.settings.width}×${job.settings.height} · ${job.settings.seconds} s`;
         if (job.state === 'failed') return `<div class="video-job failed" data-id="${job.id}"><span>${escapeHtml(name)}: ${escapeHtml(job.error || 'failed')}</span><button type="button" data-dismiss="${job.id}" title="Hide this message">Hide</button></div>`;
-        const progress = job.steps ? ` · step ${job.step} of ${job.steps}` : '';
+        const progress = job.steps ? ` · step ${job.step} of ${job.steps}${job.skipped ? `, ${job.skipped} skipped` : ''}` : '';
         const time = job.state === 'running' ? ` · ${formatVideoTime(job.seconds)}` : '';
         const percent = job.steps ? Math.round(100 * job.step / job.steps) : 0;
         return `<div class="video-job" data-id="${job.id}"><span>${escapeHtml(name)} · ${escapeHtml(job.phase)}${progress}${time}</span><button type="button" data-cancel="${job.id}" ${job.cancel_requested ? 'disabled' : ''} title="Stop making this video">Cancel</button>${job.state === 'running' ? `<div class="progress-track"><div class="progress-fill" style="width:${percent}%"></div></div>` : ''}</div>`;

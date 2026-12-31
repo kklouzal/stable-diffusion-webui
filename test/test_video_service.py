@@ -39,7 +39,10 @@ async def execute(job, client, graph):
         if job in interrupted:
             await send(client, "execution_interrupted", prompt_id=job, node_id="sample")
             break
-        await send(client, "progress", node="sample", value=step + 1, max=8, prompt_id=job)
+        if step and "SpeedSteps" in text:
+            await send(client, "speed_skipped", prompt_id=job)  # and no progress: it would come too soon after the last
+        else:
+            await send(client, "progress", node="sample", value=step + 1, max=8, prompt_id=job)
         await asyncio.sleep(0.05)
     else:
         name = graph["save"]["inputs"]["filename_prefix"] + "_00001_.mp4"
@@ -178,6 +181,14 @@ def test_a_video_is_kept_with_its_settings_and_the_engine_stops_when_idle(video)
     assert video.get("jobs")["engine_running"]
     eventually(lambda: not video.get("jobs")["engine_running"], "the idle engine to stop")
     assert video.end(video.make())["state"] == "done"  # and it starts again
+
+
+def test_the_steps_easycache_left_out_are_counted_and_kept(video):
+    jobs = [video.end(video.make(model="minimax-h3", easycache=wanted)) for wanted in (True, False)]
+    records = [json.loads((video.root / "outputs" / job["file"]).with_suffix(".json").read_text()) for job in jobs]
+    assert [job["skipped"] for job in jobs] == [record["skipped_steps"] for record in records] == [1, 0]
+    assert [record["easycache"] for record in records] == [True, False]
+    assert [job["step"] for job in jobs] == [2, 2]
 
 
 def test_asking_for_the_models_starts_the_engine_for_the_first_job(video):

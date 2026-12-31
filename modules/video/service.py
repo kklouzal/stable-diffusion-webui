@@ -65,7 +65,7 @@ class Job:
         self.images = [start_image, end_image]
         self.state = "waiting"  # running, done, failed, cancelled
         self.phase = "Waiting for its turn"
-        self.step = self.steps = 0
+        self.step = self.steps = self.skipped = 0
         self.error = None
         self.file = None
         self.created = time.time()
@@ -85,10 +85,15 @@ class Job:
         if node in ("sample", "sample2"):
             self.step, self.steps = int(value), int(total)
 
+    def skip(self) -> None:
+        """A step was left out. It counts as done here: the engine tells of its progress at most every tenth of a second, too seldom for such a step."""
+        self.skipped += 1
+        self.step += 1
+
     def describe(self) -> dict:
         end = self.finished or time.time()
         return {
-            "id": self.id, "state": self.state, "phase": self.phase, "step": self.step, "steps": self.steps, "error": self.error,
+            "id": self.id, "state": self.state, "phase": self.phase, "step": self.step, "steps": self.steps, "skipped": self.skipped, "error": self.error,
             "file": self.file, "created": self.created, "seconds": round(end - self.started, 1) if self.started else 0,
             "settings": self.request.settings(), "cancel_requested": self.cancel_requested,
         }
@@ -212,7 +217,7 @@ class VideoService:
         numbers = [int(match[1]) for path in day.iterdir() if (match := re.match(r"(\d{5,})-", path.name))]
         target = day / f"{max(numbers, default=-1) + 1:05}-{job.request.seed}-{job.request.model.id}.mp4"
         partial, settings = target.with_suffix(".part"), target.with_suffix(".json")
-        record = job.request.settings() | {"made_in_seconds": round(time.time() - job.started, 1), "created": time.time()}
+        record = job.request.settings() | {"skipped_steps": job.skipped, "made_in_seconds": round(time.time() - job.started, 1), "created": time.time()}
         try:
             shutil.copyfile(video, partial)
             settings.write_text(json.dumps(record, ensure_ascii=False, indent=1))

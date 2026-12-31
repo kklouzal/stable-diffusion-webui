@@ -10,23 +10,24 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
 
 ## Production (checked 2026-12-30)
 
-- `gb10-a1111-latest` runs image `2c2521af899f`, tagged `local/gb10-a1111:controller-4ad0383e`: source `4ad0383e` on
+- `gb10-a1111-latest` runs image `13c234f3ba11`, tagged `local/gb10-a1111:controller-ee82df8c`: source `ee82df8c` on
   digest-pinned NGC PyTorch 26.11, deployed 2026-12-30. It makes pictures and videos behind one API and one queue
-  ([VIDEO.md](VIDEO.md)), and since the deployment before, of the same day, it also runs the page people use them with
+  ([VIDEO.md](VIDEO.md)), and since an earlier deployment of the same day it also runs the page people use them with
   ([CONTROLLER.md](CONTROLLER.md)).
 - The page was a project of its own before, run by the host's user service `a1111-controller.service`. The service is
   disabled; its checkout and its saved data are still there. The data was copied to `/opt/gb10/stable-diffusion/Controller`, and
   its thumbnails to `/opt/gb10/stable-diffusion/GalleryThumbnails`. `/opt/gb10/stable-diffusion/Gallery` is a link to the pictures,
   mounted read-only.
-- Rollback image: `local/gb10-a1111:controller-532dcf29`; run `gb10/run.sh` with that `IMAGE_TAG`. Its page does not wait for a
-  loading A1111, and it makes the gallery thumbnails again.
+- Rollback image: `local/gb10-a1111:controller-4ad0383e`; run `gb10/run.sh` with that `IMAGE_TAG`. Its page cannot delete finished
+  videos.
+- Before it: `local/gb10-a1111:controller-532dcf29`. Its page does not wait for a loading A1111, and it makes the gallery thumbnails again.
 - Before it: `local/gb10-a1111:video-2a71370e`, without the page. After `gb10/run.sh`, run
   `systemctl --user enable --now a1111-controller.service`; the old page starts with its data of 2026-12-30. The owned extensions
-  are the same in all three. Older: `local/gb10-a1111:nhwc-f5ef3647`, without video too; the old page's img2vid tab does not work
+  are the same in all of them. Older: `local/gb10-a1111:nhwc-f5ef3647`, without video too; the old page's img2vid tab does not work
   with it.
 - To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead ([layout retry](notes/layout-retry-2026-12-29.md)).
 - The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, names the deployed image.
-- Branch `latest` is at the deployed commit plus documentation.
+- Branch `latest` is at the deployed commit plus [EasyCache](VIDEO.md#easycache) for videos, which is not deployed yet.
 - **After a restart** the first two or three videos take longer (65 s, then 50 s, then 38 s for LTX at 1024×1024): loading the
   webui breaks up the machine's memory, and the system needs a while to put it together again.
 

@@ -10,7 +10,8 @@ for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "read
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .writer import SpeedVideoFile  # noqa: E402  (the parts come first)
+from .steps import SpeedSteps  # noqa: E402  (the parts come first)
+from .writer import SpeedVideoFile  # noqa: E402
 
 
 class SpeedReady:
@@ -25,4 +26,4 @@ class SpeedReady:
         return {}
 
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady}
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedSteps": SpeedSteps}

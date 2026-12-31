@@ -34,6 +34,7 @@ class Mode:
     max_steps: int
     hint: str
     lora: str | None = None
+    easycache_limit: float | None = None  # the change EasyCache may leave to be foretold, see speed/steps.py
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,6 +57,7 @@ class Model:
     image_strength: tuple[float, float, float] | None = None
     notice: str = ""
     sparse_hint: str | None = None  # None: the model has no sparse attention
+    easycache_hint: str | None = None  # None: the model has too few steps to leave any out
 
     def missing(self, root: Path) -> list[str]:
         return [name for name in self.files if not (root / name).is_file()]
@@ -79,7 +81,7 @@ class Model:
             "negative_prompt": self.negative_prompt, "negative_note": self.negative_note,
             "guidance": self.guidance and dict(zip(("min", "max", "default"), self.guidance)),
             "image_strength": self.image_strength and dict(zip(("min", "max", "default"), self.image_strength)),
-            "sparse_hint": self.sparse_hint,
+            "sparse_hint": self.sparse_hint, "easycache_hint": self.easycache_hint,
         }
 
 
@@ -105,9 +107,9 @@ MODELS = {model.id: model for model in (
         files=(f"diffusion_models/{H3_MODEL}", f"text_encoders/{H3_TEXT}", f"vae/{H3_VIDEO_VAE}", f"vae/{H3_AUDIO_VAE}",
                f"loras/{H3_TURBO_4}", f"loras/{H3_TURBO_8}"),
         modes=(
-            Mode("fast", "Fast", 8, 6, 12, "Good motion, slightly softer skin, hair and fabric", H3_TURBO_8),
-            Mode("fastest", "Fastest", 4, 4, 8, "For trying out a prompt; sound is weakest", H3_TURBO_4),
-            Mode("best", "Best", 20, 12, 50, "Full detail and the best sound; about 2.5 times the time of Fast"),
+            Mode("fast", "Fast", 8, 6, 12, "Good motion, slightly softer skin, hair and fabric", H3_TURBO_8, 0.2),
+            Mode("fastest", "Fastest", 4, 4, 8, "For trying out a prompt; sound is weakest", H3_TURBO_4, 0.2),
+            Mode("best", "Best", 20, 12, 50, "Full detail and the best sound; about 2.5 times the time of Fast", easycache_limit=0.15),
         ),
         sizes=(("Draft", 0.4), ("Medium", 0.65), ("Full", 1.05)),
         default_size=2,
@@ -116,6 +118,7 @@ MODELS = {model.id: model for model in (
         seconds=(4, 15, 5),
         fps=(24,),
         sparse_hint="Takes a little over half the time. Small details can come out differently",
+        easycache_hint="Leaves out the steps that would hardly change the video, chosen anew at every step. Saves an eighth to a quarter of the time in Fast and about a third in Best",
         notice="Its licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission.",
     ),
     Model(
@@ -158,6 +161,7 @@ class VideoRequest:
     image_strength: float
     keep_sound: bool
     sparse: bool
+    easycache: bool
     frames: int
 
     @classmethod
@@ -211,6 +215,7 @@ class VideoRequest:
             image_strength=number("image_strength", "Picture strength", *model.image_strength) if model.image_strength else 1.0,
             keep_sound=body.get("keep_sound", True) is not False,
             sparse=model.sparse_hint is not None and body.get("sparse") is True,
+            easycache=model.easycache_hint is not None and body.get("easycache") is True,
             frames=model.frames(seconds, fps),
         )
 
@@ -221,7 +226,7 @@ class VideoRequest:
             "negative_prompt": self.negative_prompt, "width": self.width, "height": self.height, "seconds": self.seconds,
             "fps": self.fps, "steps": self.steps, "seed": self.seed, "guidance": self.guidance,
             "image_strength": self.image_strength, "keep_sound": self.keep_sound, "sparse": self.sparse,
-            "frames": self.frames,
+            "easycache": self.easycache, "frames": self.frames,
         }
 
 
@@ -275,6 +280,9 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
         graph["sparse"] = _node("BlockSparseAttention", model=model, start_percent=0.2, end_percent=1.0, dense_blocks="", min_tokens=12288,
                                 extra_tokens=256, sink_conditioning="exact_kv_and_rows", verbose=False, **{"selection": "sol-attn", "selection.tau": 1.3})
         model = ["sparse", 0]
+    if request.easycache:
+        graph["easycache"] = _node("SpeedSteps", model=model, limit=request.mode.easycache_limit)
+        model = ["easycache", 0]
     graph |= {
         "guider": _node("BasicGuider", model=model, conditioning=["text", 0]),
         "sigmas": _node("BasicScheduler", model=model, scheduler="simple", steps=request.steps, denoise=1.0),
