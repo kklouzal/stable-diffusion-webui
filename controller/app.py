@@ -27,6 +27,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, BinaryIO
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -313,6 +314,29 @@ def long_runtime_job(label: str, *, detail: Any = None):
             _LONG_RUNTIME_JOB["label"] = previous
 
 
+def a1111_is_loading() -> bool:
+    """It accepts connections once it is loaded. Until then nobody does: the supervisor keeps it running."""
+    address = urlsplit(A1111_URL)
+    try:
+        socket.create_connection((address.hostname, address.port or 80), timeout=5).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        pass  # for the request that follows to report
+    return False
+
+
+def wait_while_a1111_loads() -> None:
+    """After the container's start, a restart or a crash; what needs A1111 would fail at once otherwise."""
+    with _A1111_RESTART_LOCK:  # held during a restart, whose first part is the end of the old one
+        pass
+    if a1111_is_loading():
+        deadline = time.monotonic() + A1111_READY_TIMEOUT_SECONDS
+        while a1111_is_loading() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        invalidate_runtime_caches()
+
+
 def serialized_a1111_runtime(func):
     """Serialize a route with all other work that drives or mutates the A1111 runtime.
 
@@ -328,8 +352,7 @@ def serialized_a1111_runtime(func):
             if label:
                 return jsonify({"ok": False, "error": f"Busy: {label} is running. Abort it or wait for it to finish.", "busy": label}), 409
         try:
-            with _A1111_RESTART_LOCK:  # held while A1111 loads, at the container's start or after a restart
-                pass
+            wait_while_a1111_loads()
             return func(*args, **kwargs)
         finally:
             _A1111_RUNTIME_LOCK.release()
@@ -2899,13 +2922,6 @@ def restart_a1111(*, unless_restarted_since: float) -> bool:
         _A1111_RESTART_STATE["error"] = f"it did not answer within {A1111_READY_TIMEOUT_SECONDS} s"
         app.logger.error("A1111 was restarted, but %s", _A1111_RESTART_STATE["error"])
         return False
-
-
-def await_a1111_start() -> None:
-    """A1111 starts along with this page and takes a while to load: what drives it meanwhile waits for the lock, as during
-    any restart (serialized_a1111_runtime)."""
-    with _A1111_RESTART_LOCK:
-        wait_for_a1111_ready(A1111_READY_TIMEOUT_SECONDS)
 
 
 def _a1111_progress_signature(progress: float, state: dict[str, Any]) -> tuple[Any, ...]:
@@ -6790,6 +6806,7 @@ def api_lora_note():
 
 @app.get("/api/options")
 def api_options():
+    wait_while_a1111_loads()  # a page opened meanwhile would keep empty lists until it is loaded again
     state = load_state()
     fetched, errors = _parallel_fetch({
         "models": (fetch_model_choices, []),
@@ -7870,6 +7887,7 @@ def video_history(limit: int = VIDEO_HISTORY_LIMIT) -> list[dict[str, Any]]:
 
 @app.get("/api/video/options")
 def api_video_options():
+    wait_while_a1111_loads()
     return jsonify({"ok": True, **a1111_video("GET", "models")})
 
 
@@ -7943,7 +7961,6 @@ class RequestLog(WSGIRequestHandler):
 if __name__ == "__main__":
     load_gallery_index_cache_file()
     _schedule_gallery_index_refresh()
-    threading.Thread(target=await_a1111_start, daemon=True, name="a1111-start").start()
     threading.Thread(target=_startup_maintenance, daemon=True, name="startup-maintenance").start()
     # Threaded serving keeps gallery/thumbnail/status requests responsive while a
     # generation waits on A1111; runtime-mutating work is serialized by

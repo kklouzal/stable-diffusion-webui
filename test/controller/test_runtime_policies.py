@@ -125,19 +125,33 @@ def test_restart_is_deduplicated_after_a_completed_restart(monkeypatch):
     assert calls == []
 
 
-def test_a_generation_during_the_start_waits_for_a1111(monkeypatch):
-    loading, loaded, was_loaded = app.threading.Event(), app.threading.Event(), []
-    monkeypatch.setattr(app, "wait_for_a1111_ready", lambda timeout: loading.set() or loaded.wait(10))
+@pytest.mark.parametrize("method, route, asks", [("post", "/api/txt2img", "prepare_generation"), ("get", "/api/options", "_parallel_fetch"), ("get", "/api/video/options", "a1111_video")])
+def test_what_needs_a1111_waits_while_it_loads(monkeypatch, really_loading, method, route, asks):
+    with app.socket.create_server(("127.0.0.1", 0)) as free_port:
+        port = free_port.getsockname()[1]
+    monkeypatch.setattr(app, "A1111_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(app, "a1111_is_loading", really_loading)
+    listening, dropped = [], []
+    monkeypatch.setattr(app, "invalidate_runtime_caches", lambda: dropped.append(1))
 
-    def prepare(*args, **kwargs):  # the first step, which may already ask A1111 for its LoRAs
-        was_loaded.append(loaded.is_set())
+    def ask(*args, **kwargs):  # the first step that asks A1111 for something
+        assert listening
         raise app.ApiError(400, "far enough")
-    monkeypatch.setattr(app, "prepare_generation", prepare)
-    app.threading.Thread(target=app.await_a1111_start, daemon=True).start()
-    assert loading.wait(10)
-    app.threading.Timer(.1, loaded.set).start()
-    assert app.app.test_client().post("/api/txt2img").json["error"] == "far enough"
-    assert was_loaded == [True]
+    monkeypatch.setattr(app, asks, ask)
+    app.threading.Timer(.2, lambda: listening.append(app.socket.create_server(("127.0.0.1", port)))).start()
+    for _ in range(2):  # the second time it is there already
+        assert getattr(app.app.test_client(), method)(route).json["error"] == "far enough"
+    assert dropped == [1]  # what the page knew of the one before
+    listening[0].close()
+
+
+def test_an_a1111_that_accepts_connections_or_cannot_be_reached_is_not_loading(monkeypatch, really_loading):
+    with app.socket.create_server(("127.0.0.1", 0)) as hung:
+        monkeypatch.setattr(app, "A1111_URL", f"http://127.0.0.1:{hung.getsockname()[1]}")
+        assert really_loading() is False
+    assert really_loading() is True
+    monkeypatch.setattr(app.socket, "create_connection", lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError()))
+    assert really_loading() is False
 
 
 @pytest.mark.parametrize("answer, error", [("ok", None), ("A1111 did not end, not even when killed", "not even when killed"), ("", "the container is stopping"), (None, "No such file")])
