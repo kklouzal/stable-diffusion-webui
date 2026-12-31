@@ -107,7 +107,8 @@ more or fewer change anyway: likeness is the mean SSIM of the frames (1 is ident
 - The clips were as sharp as the full ones (within 1.5 %). Movement was within about 3 %, except in two Fast clips: 9 % less in the one
   at 640×640 with two steps left out, as with 7 steps, and 14 % less with Speed-up, in a clip in which little moves. The sound came out up to 1.2 dB quieter, and 2 dB in the clip with 12 Fast steps.
 - 50 steps with EasyCache take as long as 20 without, and that clip was sharper and moved more. Only one clip was tried.
-- Fastest keeps its 4 steps: tried on a recorded run, the rule left none of them out.
+- With few steps there is little to leave out: none of the 4 steps of Fastest, and of 6 steps in Fast none at 640×640 and one at
+  1024×1024 with Speed-up (one clip each).
 - LTX-2.5 has no such switch: 8 of its 11 steps are cheap, and leaving out one of the 3 large ones cost sharpness and movement.
 - The engine's own `EasyCache` node looks only at how much the picture changes, for one fixed threshold; it was not used because it
   does not protect the late steps, on which the sound depends.
