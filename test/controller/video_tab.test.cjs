@@ -30,7 +30,15 @@ async function withTab(server, run) {
         last_input_original_url: '/files/last-input-original?t=A', last_input_url: '/files/last-input?t=A' } });
       if (url.pathname === '/api/video/options') return server.options ? route.fulfill(server.options) : route.fulfill({ json: { ok: true, models: MODELS } });
       if (url.pathname === '/api/video/status') return route.fulfill({ json: { ok: true, jobs: server.jobs || [], engine_running: true, loaded_model: null, available_memory_gb: 58.2 } });
-      if (url.pathname === '/api/video/history') return route.fulfill({ json: { ok: true, videos: server.videos || [] } });
+      if (url.pathname === '/api/video/history') {
+        const videos = server.videos || [];
+        return route.fulfill({ json: { ok: true, videos: videos.slice(0, Number(url.searchParams.get('limit'))), total: videos.length, bytes: videos.length * 3 * 1024 * 1024 } });
+      }
+      if (url.pathname === '/api/video/delete') {
+        if (server.refuse) return route.fulfill({ status: 500, json: { ok: false, error: server.refuse } });
+        server.videos = server.videos.filter(video => video.url !== JSON.parse(request.postData()).url);
+        return route.fulfill({ json: { ok: true } });
+      }
       if (url.pathname === '/api/video/generate') { server.jobs = [JOB]; return route.fulfill({ json: { ok: true, job: JOB } }); }
       if (url.pathname === '/api/video/cancel') { server.jobs = [{ ...JOB, state: 'cancelled' }]; return route.fulfill({ json: { ok: true, job: server.jobs[0] } }); }
       if (url.pathname.startsWith('/files/video/')) return route.fulfill({ contentType: 'video/mp4', body: 'clip', headers: { 'Content-Disposition': `inline; filename=${path.basename(url.pathname)}` } });
@@ -151,7 +159,7 @@ test('a video plays only when it is chosen or finished in sight', () => {
       HTMLMediaElement.prototype.play = async function () { this.dataset.playing = 'yes'; };
       HTMLMediaElement.prototype.pause = function () { this.dataset.playing = 'no'; };
     });
-    await page.locator('.video-card').click();
+    await page.locator('.video-open').click();
     assert.equal(await playing(), true);
     await page.locator('[data-tab="img2img"]').click();
     assert.equal(await playing(), false);
@@ -182,4 +190,65 @@ test('the end picture can become the start picture, and a random seed replaces a
   assert.equal(await page.locator('#generateBtn').isDisabled(), true);
   await page.locator('#videoSeedRandomBtn').click();
   assert.equal(await page.locator('#generateBtn').isEnabled(), true);
+}));
+
+const videosNamed = (...numbers) => numbers.map(number => ({ ...VIDEO, url: VIDEO.url.replace('00000', number), name: VIDEO.name.replace('00000', number) }));
+
+test('a finished video can be deleted, from the strip and from the player', () => {
+  const server = { videos: videosNamed('00003', '00002', '00001') };
+  return withTab(server, async (page, sent) => {
+    const names = () => page.locator('.video-card').evaluateAll(cards => cards.map(card => card.dataset.url.match(/(\d{5})-/)[1]));
+    const shown = () => page.locator('#videoContent video').getAttribute('src');
+    const deleted = () => sent.filter(item => item.path === '/api/video/delete').map(item => JSON.parse(item.body).url.match(/(\d{5})-/)[1]);
+    const questions = [];
+    let answer = false;
+    page.on('dialog', dialog => { questions.push(dialog.message()); return answer ? dialog.accept() : dialog.dismiss(); });
+    await page.locator('#videoStorage', { hasText: '3 videos · 9.0 MB' }).waitFor();
+    assert.match(await shown(), /00003/);
+
+    await page.locator('.video-delete').nth(1).click(); // the question is answered with no
+    assert.match(questions[0], /00002-5-minimax-h3\.mp4.*cannot be undone/);
+    assert.deepEqual([deleted(), await names()], [[], ['00003', '00002', '00001']]);
+
+    answer = true;
+    await page.evaluate(() => { document.querySelectorAll('.video-card').forEach(card => { card.dataset.before = 'yes'; }); });
+    await page.locator('.video-delete').nth(1).click();
+    await page.locator('#videoStorage', { hasText: '2 videos' }).waitFor();
+    assert.deepEqual([deleted(), await names()], [['00002'], ['00003', '00001']]);
+    assert.match(await shown(), /00003/); // the one shown stays
+    assert.equal(await page.locator('.video-card[data-before="yes"]').count(), 2); // and so do the other cards
+    await page.waitForFunction(() => document.activeElement?.closest('.video-card')?.dataset.url.includes('00001'));
+
+    await page.locator('#videoDeleteBtn').click(); // the one shown: the next one takes its place
+    await page.waitForFunction(() => document.querySelector('#videoContent video')?.getAttribute('src').includes('00001'));
+    assert.equal(await page.locator('.video-card.active').count(), 1);
+
+    server.refuse = 'The video could not be deleted';
+    await page.locator('#videoDeleteBtn').click();
+    await page.locator('#status', { hasText: 'could not be deleted' }).waitFor();
+    await page.waitForFunction(() => !document.getElementById('videoDeleteBtn').disabled);
+    assert.match(await shown(), /00001/);
+
+    server.refuse = null;
+    await page.locator('#videoDeleteBtn').click();
+    await page.locator('#videoContent', { hasText: 'No video yet' }).waitFor();
+    assert.equal(await page.locator('#videoHistory').textContent(), 'No videos yet');
+    assert.equal(await page.locator('#videoStorage').textContent(), '');
+    for (const button of ['#videoDeleteBtn', '#videoFrameBtn', '#videoSettingsBtn', '[data-save-image="videoContent"]']) assert.equal(await page.locator(button).isDisabled(), true, button);
+
+    server.videos = videosNamed('00001'); // a new video with the name of a deleted one
+    server.jobs = [JOB];
+    await page.locator('[data-tab="img2img"]').click();
+    await page.locator('[data-tab="img2vid"]').click();
+    await page.locator('.video-card.active').waitFor();
+    assert.equal(await page.locator('#videoDeleteBtn').isEnabled(), true);
+  });
+});
+
+test('older videos can be listed too', () => withTab({ videos: videosNamed(...Array.from({ length: 45 }, (_, index) => String(10045 - index))) }, async page => {
+  await page.locator('#videoStorage', { hasText: '45 videos' }).waitFor();
+  assert.equal(await page.locator('.video-card').count(), 40);
+  await page.locator('#videoOlderBtn').click();
+  await page.waitForFunction(() => document.querySelectorAll('.video-card').length === 45);
+  assert.equal(await page.locator('#videoOlderBtn').isVisible(), false);
 }));

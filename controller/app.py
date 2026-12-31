@@ -7840,7 +7840,7 @@ def get_last_input_original():
     return _send_state_file("last_input_original", "No input yet", fallback_stem="last_input")
 
 
-VIDEO_HISTORY_LIMIT = 40
+VIDEO_HISTORY_PAGE = 40
 _VIDEO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -7866,23 +7866,34 @@ def video_job_payload(job: dict[str, Any]) -> dict[str, Any]:
     return {**job, "url": video_url(job["file"]) if job.get("file") else None}
 
 
-def video_history(limit: int = VIDEO_HISTORY_LIMIT) -> list[dict[str, Any]]:
-    """The newest saved videos with the settings A1111 wrote beside each one."""
-    found: list[dict[str, Any]] = []
-    try:
-        days = sorted((path for path in VIDEO_OUTPUT_ROOT.iterdir() if _VIDEO_DAY_RE.fullmatch(path.name)), reverse=True)
-    except FileNotFoundError:
-        return found
-    for day in days:
-        for path in sorted(day.glob("*.mp4"), reverse=True):
-            if len(found) >= limit:
-                return found
-            try:
-                settings = json.loads(path.with_suffix(".json").read_text())
-            except (OSError, ValueError):
-                settings = None  # the video itself can still be shown
-            found.append({"url": video_url(f"{day.name}/{path.name}"), "name": path.name, "settings": settings if isinstance(settings, dict) else {}})
-    return found
+def video_history(limit: int) -> dict[str, Any]:
+    """The newest saved videos with the settings A1111 wrote beside each one, and what all saved videos take on the disk."""
+    names, size = [], 0
+    with contextlib.suppress(FileNotFoundError):  # nothing was made yet
+        for day in VIDEO_OUTPUT_ROOT.iterdir():
+            if not _VIDEO_DAY_RE.fullmatch(day.name):
+                continue
+            for entry in os.scandir(day):
+                if entry.name.endswith(".mp4"):
+                    with contextlib.suppress(FileNotFoundError):  # deleted meanwhile
+                        size += entry.stat().st_size
+                        names.append(f"{day.name}/{entry.name}")
+    videos = []
+    for name in sorted(names, reverse=True)[:limit]:
+        path = VIDEO_OUTPUT_ROOT / name
+        try:
+            settings = json.loads(path.with_suffix(".json").read_text())
+        except (OSError, ValueError):
+            settings = None  # the video itself can still be shown
+        videos.append({"url": video_url(name), "name": path.name, "settings": settings if isinstance(settings, dict) else {}})
+    return {"videos": videos, "total": len(names), "bytes": size}
+
+
+def saved_video(day: str, name: str) -> Path:
+    path = contained_file_path(VIDEO_OUTPUT_ROOT, day, name, suffix=".mp4") if _VIDEO_DAY_RE.fullmatch(day) else None
+    if path is None:
+        raise ApiError(404, "This video is no longer in the output folder")
+    return path
 
 
 @app.get("/api/video/options")
@@ -7899,7 +7910,8 @@ def api_video_status():
 
 @app.get("/api/video/history")
 def api_video_history():
-    return jsonify({"ok": True, "videos": video_history()})
+    limit = request.args.get("limit", VIDEO_HISTORY_PAGE, type=int)
+    return jsonify({"ok": True, **video_history(max(1, limit))})
 
 
 @app.post("/api/video/generate")
@@ -7933,11 +7945,22 @@ def api_video_unload():
     return jsonify({"ok": True, **a1111_video("POST", "unload", {}, timeout=60)})
 
 
+@app.post("/api/video/delete")
+def api_video_delete():
+    """Deletes one saved video, named by its URL, and the settings beside it."""
+    day, _, name = str(json_object_body().get("url") or "").removeprefix(video_url("")).partition("/")
+    path = saved_video(day, name)
+    try:
+        path.unlink()
+        path.with_suffix(".json").unlink(missing_ok=True)
+    except OSError as exc:
+        raise ApiError(500, "The video could not be deleted", str(exc)) from exc
+    return jsonify({"ok": True})
+
+
 @app.get("/files/video/<day>/<name>")
 def get_video(day: str, name: str):
-    path = contained_file_path(VIDEO_OUTPUT_ROOT, day, name, suffix=".mp4") if _VIDEO_DAY_RE.fullmatch(day) else None
-    if path is None:
-        raise ApiError(404, "This video is no longer in the output folder")
+    path = saved_video(day, name)
     return send_file(path, mimetype="video/mp4", download_name=path.name, conditional=True)
 
 

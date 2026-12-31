@@ -275,9 +275,13 @@
     .video-prompts textarea { width: 100%; min-height: 76px; color: var(--text); }
     .video-prompts .setting-help { grid-column: 1 / -1; }
     .video-history { display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px; min-height: 40px; align-items: center; }
-    .video-card { position: relative; flex: 0 0 auto; padding: 0; overflow: hidden; border-radius: 6px; background: var(--bg-inset); }
+    #videoStorage { align-self: center; margin: 0; font-weight: 400; }
+    .video-card { position: relative; flex: 0 0 auto; }
+    .video-open { display: block; position: relative; padding: 0; overflow: hidden; border-radius: 6px; background: var(--bg-inset); }
+    .video-delete { position: absolute; top: 3px; right: 3px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 6px; background: rgba(12,15,20,.78); }
+    .video-delete svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .video-card video { display: block; height: 92px; width: auto; min-width: 60px; max-width: 170px; pointer-events: none; }
-    .video-card.active { border-color: var(--accent); }
+    .video-card.active .video-open { border-color: var(--accent); }
     .video-card span { position: absolute; left: 0; right: 0; bottom: 0; padding: 1px 4px; font-size: 11px; background: rgba(12,15,20,.78); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     @media (max-width: 1099px) { .video-shell { grid-template-columns: 1fr; grid-template-rows: none; } .video-prompts, .video-prompts.no-negative { grid-template-columns: 1fr; } .video-pictures { grid-template-columns: 1fr 1fr; grid-template-rows: 280px; } .video-shell > .video-result { height: 420px; } }
     .settings-list { display: flex; flex-direction: column; }
@@ -664,7 +668,7 @@
             </div>
           </div>
           <div class="workflow-card video-result">
-            <div class="pane-header"><span id="videoTitle">Video</span><span class="pane-actions"><button id="videoSettingsBtn" class="pane-action" type="button" title="Put this video's prompt, seed and settings back into the controls" disabled>Load settings</button><button id="videoFrameBtn" class="pane-action" type="button" aria-label="Use this frame as the input" title="Make the frame shown now the input image: stop at the end to continue the video from there" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H5m0 0 6-6m-6 6 6 6"/></svg><span class="action-label">Use frame as input</span></button><button type="button" class="pane-action" data-save-image="videoContent" data-save-what="video" aria-label="Save the video" title="Download this video" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14"/></svg><span class="action-label">Save</span></button></span></div>
+            <div class="pane-header"><span id="videoTitle">Video</span><span class="pane-actions"><button id="videoSettingsBtn" class="pane-action" type="button" title="Put this video's prompt, seed and settings back into the controls" disabled>Load settings</button><button id="videoFrameBtn" class="pane-action" type="button" aria-label="Use this frame as the input" title="Make the frame shown now the input image: stop at the end to continue the video from there" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H5m0 0 6-6m-6 6 6 6"/></svg><span class="action-label">Use frame as input</span></button><button type="button" class="pane-action" data-save-image="videoContent" data-save-what="video" aria-label="Save the video" title="Download this video" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14"/></svg><span class="action-label">Save</span></button><button id="videoDeleteBtn" class="pane-action danger-lite" type="button" title="Delete this video and its settings from the disk" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v5M14 11v5"/></svg><span class="action-label">Delete</span></button></span></div>
             <div class="pane-body"><div id="videoContent" class="media-slot empty">No video yet</div></div>
             <div id="videoJobs" class="video-jobs" aria-live="polite"></div>
           </div>
@@ -678,7 +682,7 @@
             </div>
           </div>
           <div class="workflow-card video-wide">
-            <div class="pane-header"><span>Finished videos</span></div>
+            <div class="pane-header"><span>Finished videos</span><span class="pane-actions"><span id="videoStorage" class="setting-help" title="All finished videos and the space they take on the disk"></span><button id="videoOlderBtn" class="pane-action" type="button" title="List older videos too" hidden>Show older</button></span></div>
             <div id="videoHistory" class="video-history empty">No videos yet</div>
           </div>
         </div>
@@ -8223,10 +8227,14 @@
     const videoFrameBtn = document.getElementById('videoFrameBtn');
     const videoSettingsBtn = document.getElementById('videoSettingsBtn');
     const videoUnloadBtn = document.getElementById('videoUnloadBtn');
+    const videoDeleteBtn = document.getElementById('videoDeleteBtn');
+    const videoOlderBtn = document.getElementById('videoOlderBtn');
     const VIDEO_FORM_KEY = 'a1111-controller.video';
     const VIDEO_CUSTOM_SIZE = 'custom';
     let videoModels = [];
     let videoFinished = []; // the strip, newest first
+    let videoHistoryLimit = 40; // how many of them are listed
+    let videoHistoryLoad = Promise.resolve();
     let videoShown = null; // its entry in the player
     let videoEndUrl = null;
     let videoEndFile = null;
@@ -8393,9 +8401,9 @@
       const details = [videoModelName(settings.model), settings.width ? `${settings.width}×${settings.height}` : '', settings.frames ? `${(settings.frames / settings.fps).toFixed(1)} s` : '',
         settings.steps ? `${settings.steps} steps${settings.sparse ? ' with speed-up' : ''}` : '', settings.seed != null ? `seed ${settings.seed}` : '', settings.made_in_seconds ? `made in ${formatVideoTime(settings.made_in_seconds)}` : ''];
       document.getElementById('videoTitle').textContent = details.filter(Boolean).join(' · ') || entry.name;
-      videoFrameBtn.disabled = false;
+      videoFrameBtn.disabled = videoDeleteBtn.disabled = false;
       videoSettingsBtn.disabled = !settings.model;
-      videoHistory.querySelectorAll('.video-card').forEach(card => card.classList.toggle('active', card.dataset.url === entry.url));
+      markShownVideo();
       refreshImageActions();
       if (play) player.play().catch(() => {}); // a browser may insist on a click first
     }
@@ -8403,14 +8411,77 @@
     const videoModelName = id => (videoModels.find(model => model.id === id)?.label || id || '').split(' ·')[0];
     const formatVideoTime = seconds => (seconds < 90 ? `${Math.round(seconds)} s` : `${Math.floor(Math.round(seconds) / 60)} min ${Math.round(seconds) % 60} s`);
 
-    async function loadVideoHistory({ show = null } = {}) {
-      const data = await getJson('/api/video/history', 'Could not list the finished videos');
+    // One request after the other: an earlier answer must not bring a deleted video back.
+    function loadVideoHistory(options) {
+      videoHistoryLoad = videoHistoryLoad.catch(() => {}).then(() => fetchVideoHistory(options));
+      return videoHistoryLoad;
+    }
+
+    async function fetchVideoHistory({ show = null } = {}) {
+      const data = await getJson(`/api/video/history?limit=${videoHistoryLimit}`, 'Could not list the finished videos');
       videoFinished = data.videos;
-      videoHistory.classList.toggle('empty', !videoFinished.length);
-      setHtmlKeepingFocus(videoHistory, videoFinished.map(entry => `<button class="video-card" type="button" data-url="${escapeHtml(entry.url)}" title="${escapeHtml((entry.settings.prompt || entry.name).slice(0, 300))}"><video src="${escapeHtml(entry.url)}#t=0.1" preload="metadata" muted></video><span>${escapeHtml(videoModelName(entry.settings.model) || entry.name)}</span></button>`).join('') || 'No videos yet', '.video-card', 'data-url');
+      document.getElementById('videoStorage').textContent = data.total ? `${data.total} ${data.total === 1 ? 'video' : 'videos'} · ${formatBytes(data.bytes)}` : '';
+      videoOlderBtn.hidden = data.total <= videoFinished.length;
+      renderVideoCards();
       const entry = videoFinished.find(item => item.url === show) || (videoShown ? null : videoFinished[0]);
       if (entry) showVideo(entry, { play: entry.url === show && activeTab === 'img2vid' });
-      else videoHistory.querySelectorAll('.video-card').forEach(card => card.classList.toggle('active', card.dataset.url === videoShown?.url));
+      else markShownVideo();
+    }
+
+    // Cards that stay are left alone, so that their videos do not load again.
+    function renderVideoCards() {
+      videoHistory.classList.toggle('empty', !videoFinished.length);
+      if (!videoFinished.length) { videoHistory.textContent = 'No videos yet'; return; }
+      const cards = new Map(Array.from(videoHistory.querySelectorAll('.video-card'), card => [card.dataset.url, card]));
+      const listed = new Set(videoFinished.map(entry => entry.url));
+      for (const node of Array.from(videoHistory.childNodes)) if (!listed.has(node.dataset?.url)) node.remove();
+      let place = videoHistory.firstChild;
+      for (const entry of videoFinished) {
+        const card = cards.get(entry.url) || newVideoCard(entry);
+        card.querySelector('span').textContent = videoModelName(entry.settings.model) || entry.name;
+        if (card === place) place = place.nextSibling; else videoHistory.insertBefore(card, place);
+      }
+    }
+
+    function newVideoCard(entry) {
+      const card = document.createElement('div');
+      card.className = 'video-card';
+      card.dataset.url = entry.url;
+      card.innerHTML = `<button class="video-open" type="button" title="${escapeHtml((entry.settings.prompt || entry.name).slice(0, 300))}"><video src="${escapeHtml(entry.url)}#t=0.1" preload="metadata" muted></video><span></span></button><button class="video-delete danger-lite" type="button" aria-label="Delete ${escapeHtml(entry.name)}" title="Delete this video and its settings from the disk"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v5M14 11v5"/></svg></button>`;
+      return card;
+    }
+
+    function markShownVideo() {
+      videoHistory.querySelectorAll('.video-card').forEach(card => card.classList.toggle('active', card.dataset.url === videoShown?.url));
+    }
+
+    function showNoVideo() {
+      videoShown = null;
+      videoContent.textContent = 'No video yet';
+      videoContent.classList.add('empty');
+      delete videoContent.dataset.previewUrl;
+      document.getElementById('videoTitle').textContent = 'Video';
+      videoFrameBtn.disabled = videoSettingsBtn.disabled = videoDeleteBtn.disabled = true;
+      refreshImageActions();
+    }
+
+    async function deleteVideo(entry) {
+      if (!confirm(`Delete the video “${entry.name}” and its settings from the disk? This cannot be undone.`)) return -1;
+      const place = videoFinished.findIndex(item => item.url === entry.url);
+      try {
+        await postJson('/api/video/delete', { url: entry.url }, 'The video could not be deleted');
+        savedImageUrls.delete(entry.url); // a later video may get the same name
+        setStatus(`${entry.name} was deleted.`);
+      } catch (err) {
+        setStatus(errorText(err), true);
+      }
+      await loadVideoHistory(); // after a failure too: it may be gone already
+      if (videoFinished.some(item => item.url === entry.url)) return place;
+      const next = Math.min(Math.max(place, 0), videoFinished.length - 1);
+      if (videoShown?.url === entry.url) {
+        if (videoFinished.length) showVideo(videoFinished[next], { play: false }); else showNoVideo();
+      }
+      return next;
     }
 
     // Unfinished jobs, and the ones that failed while this page watched.
@@ -8554,7 +8625,17 @@
     });
     videoHistory.addEventListener('click', event => {
       const entry = videoFinished.find(item => item.url === event.target.closest('.video-card')?.dataset.url);
-      if (entry) showVideo(entry);
+      if (!entry) return;
+      const button = event.target.closest('.video-delete');
+      if (!button) return showVideo(entry);
+      withBusy(button, () => deleteVideo(entry))
+        .then(next => { if (document.activeElement === document.body) videoHistory.querySelectorAll('.video-delete')[next]?.focus({ preventScroll: true }); }) // for the keyboard
+        .catch(err => setStatus(errorText(err), true));
+    });
+    videoDeleteBtn.addEventListener('click', () => { if (videoShown) withBusy(videoDeleteBtn, () => deleteVideo(videoShown), { restore: () => { videoDeleteBtn.disabled = !videoShown; } }).catch(err => setStatus(errorText(err), true)); });
+    videoOlderBtn.addEventListener('click', () => {
+      videoHistoryLimit += 40;
+      withBusy(videoOlderBtn, () => loadVideoHistory()).catch(err => setStatus(errorText(err), true));
     });
     videoJobs.addEventListener('click', event => {
       const { cancel, dismiss } = event.target.dataset;
