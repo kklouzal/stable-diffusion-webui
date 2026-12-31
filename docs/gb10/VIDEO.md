@@ -48,11 +48,33 @@ Files are read from `models/Video`, on the host `/models/local/stable-diffusion/
 
 | Model | Source | Files (GiB) |
 | --- | --- | --- |
-| MiniMax-H3 | `Comfy-Org/MiniMax-H3` at `7361244d` | transformer int8 19.5, text model nvfp4 14.6, video VAE 2.6, audio VAE 0.6, two Turbo adapters 1.8 each |
+| MiniMax-H3 | `Comfy-Org/MiniMax-H3` at `7361244d` | transformer int8 19.5, [text model](#minimax-h3s-text-model) nvfp4 15.1, video VAE 2.6, audio VAE 0.6, two Turbo adapters 1.8 each |
 | LTX-2.5 distilled | `Lightricks/LTX-2.5` at `69ecadd4` (terms must be accepted on Hugging Face) | transformer int8 20.0, text model int8 14.3, video VAE 1.4, audio VAE 0.3, 2x upscaler 0.9 |
 
 The file names are the constants at the top of `modules/video/models.py`, below `diffusion_models`, `text_encoders`, `vae`,
 `loras` and `latent_upscale_models`.
+
+### MiniMax-H3's text model
+
+MiniMax-H3 reads the prompt and the pictures with the first 50 layers of an unmodified Qwen3-VL-32B-Instruct. Here they are
+those of an uncensored one, `llmfan46/Qwen3-VL-32B-Instruct-ultra-uncensored-heretic` at `c44b949b` (Apache-2.0), which is also
+what the GGUF files of `webmp3/Sakura-MiniMax-H3-Uncensored-GGUF` hold; the engine cannot read those. The two models differ in nine
+of 1,058 tensors, the attention outputs of layers 31 to 39. `gb10/h3-text-encoder.py` fetches these nine and puts them, not
+quantized, into Comfy-Org's file `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, which is not needed afterwards:
+
+```bash
+gb10/h3-text-encoder.py qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors qwen3vl_32b_minimax_h3_uncensored_nvfp4_awq.safetensors
+```
+
+Compared on 2026-12-31 with Comfy-Org's file, eight pairs of clips (640×640, 4 s, Fast, two pictures, four prompts, two seeds):
+
+- The clips are other takes of the same scene, closer to each other than two seeds are (likeness 0.62 to 0.98 against 0.46 to 0.58).
+  Sharpness, movement, sound, faithfulness to the start picture and time are the same within what a seed changes.
+- What the video model gets to read does change: by 5 to 8 % for the words and 9 to 13 % for the picture (median per token), where the
+  quantization changes 1 %. Single tokens change a lot, one of the boat picture to 52 times its size. No clip showed it. If a
+  picture ever comes out strangely, compare with Comfy-Org's file first.
+- That the first file refused or toned down anything was not seen, here or by the makers of the GGUF files: what a clip can show
+  is up to the video model. Clips of people were not compared.
 
 MiniMax-H3's licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission, and asks for a paid
 licence for commercial use.

@@ -86,7 +86,7 @@ class Model:
 
 
 H3_MODEL = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-H3_TEXT = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_TEXT = "qwen3vl_32b_minimax_h3_uncensored_nvfp4_awq.safetensors"  # made by gb10/h3-text-encoder.py
 H3_VIDEO_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 H3_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 H3_TURBO_4 = "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
