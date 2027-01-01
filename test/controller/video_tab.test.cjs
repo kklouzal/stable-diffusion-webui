@@ -62,7 +62,7 @@ test('each model shows its own settings and the size follows the picture', () =>
   assert.equal(await page.locator('#videoGuidanceRow').isVisible(), false);
   assert.equal(await page.locator('#modelSelect').isVisible().catch(() => false), false);
   let now = await values(page);
-  assert.deepEqual([now.Width, now.Height, now.Steps], ['1376', '768', '8']);
+  assert.deepEqual([now.Width, now.Height, now.Steps], ['1376', '768', '6']);
   await page.locator('#videoModeInput').selectOption('best');
   assert.equal((await values(page)).Steps, '20');
   await page.locator('#videoSmallFirstInput').check();
