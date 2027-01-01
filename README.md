@@ -113,7 +113,7 @@ docker run --rm --user 2323:2323 --env HOME=/home/a1111 --entrypoint bash "${mou
   export COMMANDLINE_ARGS="--no-download-sd-model --controlnet-annotator-models-path /tmp/controlnet-annotator-models"
   python -m pytest -p no:cacheprovider test
   PYTHONPATH="$PYTHONPATH:$PWD/repositories/ComfyUI/packages:$PWD/repositories/ComfyUI" \
-    python -m pytest -p no:cacheprovider test/test_video_speed_{grow,decoder,writer,text}.py
+    python -m pytest -p no:cacheprovider test/test_video_speed_{decoder,writer,text}.py
   for suite in extensions/*/tests; do
     python -m pytest -p no:cacheprovider "$suite"
   done

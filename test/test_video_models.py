@@ -121,34 +121,23 @@ def test_easycache_is_the_last_thing_done_to_the_model_that_has_it(models):
 
 def test_a_large_video_can_be_made_small_first(models):
     def graph(**changes):
-        return models.build_graph(request(models, "minimax-h3", small_first=True, **changes), "start.png", None, "clip")
+        return models.build_graph(request(models, "minimax-h3", small_first=True, **changes), "start.png", "end.png", "clip")
     made = graph(steps=10)
     size = lambda node: (made[node]["inputs"]["width"], made[node]["inputs"]["height"])
-    assert (size("text"), size("small_noise"), size("upscaled"), size("pictures")) == ((640, 640), (1024, 1024), (1024, 1024), (1024, 1024))
-    assert made["sample"]["inputs"]["sigmas"] == ["parts", 0] and made["sample2"]["inputs"]["sigmas"] == ["parts", 1]
-    grown = made["grown"]["inputs"]  # output 0 of a sampler is what it held, output 1 its last prediction of the finished clip
-    assert made["upscaled"]["inputs"]["samples"] == grown["clean"] == ["sample", 1] and grown["noisy"] == ["sample", 0]
-    assert (grown["enlarged"], grown["sigmas"], made["sample2"]["inputs"]["latent_image"]) == (["upscaled", 0], ["parts", 0], ["grown", 0])
+    assert (size("text"), size("upscaled"), size("pictures")) == ((640, 640), (1024, 1024), (1024, 1024))
+    assert made["late_sigmas"]["inputs"]["step"] == 6  # the last 4 of 10 steps are made again
+    assert made["sample2_guider"]["inputs"]["conditioning"] == ["pictures", 0]
+    assert all(made["pictures"]["inputs"][name] == made["text"]["inputs"][name] for name in ("first_frame", "last_frame"))
     assert made["save"]["inputs"]["samples"] == made["save"]["inputs"]["sound"] == ["sample2", 0]
-    solvers = [graph(mode="fastest", sparse=sparse)["sample2"]["inputs"]["sampler"] for sparse in (False, True)]
-    assert solvers == [["grown", 1], ["sampler", 0]]  # res_multistep remembers a step, Euler does not
-    assert made["small_noise"]["inputs"]["noise_seed"] == made["grown"]["inputs"]["noise_seed"]  # one noise, so one clip
+    assert made["sample_noise"]["inputs"] != made["sample2_noise"]["inputs"]
     wide = graph(width=1376, height=768)["text"]["inputs"]
     assert (wide["width"], wide["height"]) == (864, 480)
-    assert "small_noise" in graph(width=1024, height=992) and "small_noise" not in graph(width=992, height=992)  # too small for it, and the settings say so
+    for steps, mode in ((4, "fastest"), (6, "fast"), (50, "best")):
+        assert 0 < graph(steps=steps, mode=mode)["late_sigmas"]["inputs"]["step"] < steps
+    assert "upscaled" in graph(width=1024, height=992) and "upscaled" not in graph(width=992, height=992)  # too small for it, and the settings say so
     assert request(models, "minimax-h3", small_first=True, width=992, height=992).settings()["small_first"] is False
     assert request(models, "ltx-2.5", small_first=True).small_first is False
-    assert "small_noise" not in models.build_graph(request(models, "minimax-h3"), "start.png", None, "clip")
-
-
-def test_a_small_first_video_grows_while_there_is_much_noise(models):
-    for mode in models.MODELS["minimax-h3"].modes:
-        for sparse in (False, True):
-            for steps in range(mode.min_steps, mode.max_steps + 1):
-                graph = models.build_graph(request(models, "minimax-h3", mode=mode.id, steps=steps, sparse=sparse, small_first=True), "start.png", None, "clip")
-                small, shift = graph["parts"]["inputs"]["step"], graph["shift"]["inputs"]["shift_video"] if "shift" in graph else 12
-                left = 1 - small / steps
-                assert small > 0 and steps - small >= 3 and shift * left / (1 + (shift - 1) * left) >= 0.92, (mode.id, sparse, steps)
+    assert "upscaled" not in models.build_graph(request(models, "minimax-h3"), "start.png", None, "clip")
 
 
 def test_the_engine_is_given_every_node_of_our_own(models):
@@ -156,7 +145,7 @@ def test_the_engine_is_given_every_node_of_our_own(models):
     given = next(ast.unparse(node.value) for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "NODE_CLASS_MAPPINGS")
     graphs = [models.build_graph(request(models, model, easycache=True, sparse=True, small_first=True), "start.png", None, "clip") for model in models.MODELS] + [models.preparing_graph(model) for model in models.MODELS.values()]
     used = {node["class_type"] for graph in graphs for node in graph.values() if node["class_type"].startswith("Speed")}
-    assert used == {"SpeedVideoFile", "SpeedReady", "SpeedSteps", "SpeedSparse", "SpeedPictures", "SpeedGrow", "SpeedSmallNoise"} and all(f"'{name}': {name}" in given for name in used)
+    assert used == {"SpeedVideoFile", "SpeedReady", "SpeedSteps", "SpeedSparse", "SpeedPictures"} and all(f"'{name}': {name}" in given for name in used)
 
 
 def test_each_fast_mode_uses_its_own_adapter(models):
@@ -166,6 +155,7 @@ def test_each_fast_mode_uses_its_own_adapter(models):
         return {value for node in made.values() for value in node["inputs"].values() if isinstance(value, str) and "turbo" in value}
     assert [adapters(graph(mode)) for mode in ("fast", "fastest", "best")] == [{models.H3_TURBO_8}, {models.H3_TURBO_4}, set()]
     assert [adapters(graph(mode, sparse=True)) for mode in ("fast", "fastest", "best")] == [{models.H3_TURBO_8}, {models.H3_TURBO_4_SPARSE}, set()]
+    assert adapters(graph("fastest", sparse=True, small_first=True)) == {models.H3_TURBO_4}  # in a small clip the other one can lose the start picture
 
 
 def test_the_adapter_trained_with_sparse_attention_runs_as_it_was_trained(models):
@@ -175,7 +165,7 @@ def test_the_adapter_trained_with_sparse_attention_runs_as_it_was_trained(models
         shift = graph["shift"]["inputs"] if "shift" in graph else {}
         return graph["sampler"]["inputs"]["sampler_name"], graph["sparse"]["inputs"]["start"], (shift.get("shift_video"), shift.get("shift_audio")), scheduled is graph["sparse"]
     assert run(mode="fastest") == ("euler", 0, (6, 3), True)  # all steps, and the sampler's schedule knows the shift
-    assert run(mode="fast") == run(mode="best") == ("res_multistep", models.H3_SPARSE_START, (None, None), True)
+    assert run(mode="fast") == run(mode="best") == run(mode="fastest", small_first=True) == ("res_multistep", models.H3_SPARSE_START, (None, None), True)
 
 
 def test_availability_names_the_missing_files(models, tmp_path):

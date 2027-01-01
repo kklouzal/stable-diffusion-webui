@@ -122,7 +122,7 @@ MODELS = {model.id: model for model in (
         max_megapixels=1.7,
         seconds=(4, 15, 5),
         fps=(24,),
-        sparse_hint="Looks closely at only a part of the video in most steps, in Fastest in all of them. Saves about an eighth of the time at 800×800 and a quarter at 1024×1024. Small details can come out differently",
+        sparse_hint="Looks closely at only a part of the video in most steps. Saves about an eighth of the time at 800×800 and a quarter at 1024×1024. Small details can come out differently",
         easycache_hint="Leaves out the steps that would hardly change the video, chosen anew at every step. Saves an eighth to a quarter of the time in Fast and about a third in Best",
         small_first_hint="Makes the video small first, then enlarges it and finishes it at full size. Saves about 30 % of the time in Fast and Best and about 10 % in Fastest, from 1 million pixels on; smaller videos are made as usual. The same seed gives another video, often with a little less movement",
         notice="Its licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission.",
@@ -267,12 +267,10 @@ def _output(request: VideoRequest, video: list, sound: list, prefix: str) -> dic
     return {"save": save}
 
 
-H3_SMALL_FIRST_FROM = 1_000_000  # pixels.  Below about 640 x 640 the model loses the start picture, and at 800 x 800 enlarging the clip takes as long as a small step saves
+H3_SMALL_FIRST_FROM = 1_000_000  # pixels.  Below about 640 x 640 the model loses the start picture, and less than half of the pixels is what saves time
 H3_SPARSE_START = 0.2  # the first fifth of the schedule, which settles the composition, is exact with an adapter that knows nothing of sparse attention
 H3_SMALL = 0.625  # of each side
-H3_FULL_STEPS, H3_FULL_STEPS_TRAINED = 1 / 2, 2 / 3  # of the steps, the last ones, are made at full size. The clip must grow while the noise is still at 0.92 or more, or details stay coarse; with the
-# schedule of the adapter that was trained for sparse attention it is down to that earlier
-H3_FULL_STEPS_LEAST = 3  # with two, much of the start picture's fine detail is lost
+H3_AGAIN = 0.375  # of the steps are made again at full size: from there on only details change
 
 
 def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, prefix: str) -> dict:
@@ -288,7 +286,8 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
         pictures["last_frame"] = ["end_image", 0]
 
     model = ["transformer", 0]
-    trained = request.sparse and request.mode.sparse_lora  # then all steps are sparse, on the schedule and with the solver of the training
+    # Then all steps are sparse, on the schedule and with the solver of the training.  In a small clip this adapter can lose the start picture.
+    trained = request.sparse and not request.small_first and request.mode.sparse_lora
     if request.mode.lora:
         graph["turbo"] = _node("LoraLoaderModelOnly", model=model, lora_name=trained or request.mode.lora, strength_model=1.0)
         model = ["turbo", 0]
@@ -302,10 +301,12 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
         graph["easycache"] = _node("SpeedSteps", model=model, limit=request.mode.easycache_limit)
         model = ["easycache", 0]
 
-    def stage(name: str, noise: list, conditioning: list, sampler: list, sigmas: list, latent: list) -> dict:
+    def stage(name: str, seed: int, conditioning: list, sigmas: list, latent: list) -> dict:
         return {
             f"{name}_guider": _node("BasicGuider", model=model, conditioning=conditioning),
-            name: _node("SamplerCustomAdvanced", noise=noise, guider=[f"{name}_guider", 0], sampler=sampler, sigmas=sigmas, latent_image=latent),
+            f"{name}_noise": _node("RandomNoise", noise_seed=seed),
+            name: _node("SamplerCustomAdvanced", noise=[f"{name}_noise", 0], guider=[f"{name}_guider", 0], sampler=["sampler", 0],
+                        sigmas=sigmas, latent_image=latent),
         }
 
     size = {"width": request.width, "height": request.height}
@@ -314,24 +315,19 @@ def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, pre
         "text": _node("MiniMaxH3ImageToVideo", clip=["clip", 0], vae=["video_vae", 0], prompt=h3_prompt(request, bool(end_image)), **first, length=request.frames, **pictures),
         "sigmas": _node("BasicScheduler", model=model, scheduler="simple", steps=request.steps, denoise=1.0),
         "sampler": _node("KSamplerSelect", sampler_name="euler" if trained else "res_multistep"),
-        "noise": _node("RandomNoise", noise_seed=request.seed),
     }
-    if request.small_first:  # one run of the sampler, but the clip grows before its last steps (speed/grow.py)
-        full_steps = max(H3_FULL_STEPS_LEAST, math.ceil((H3_FULL_STEPS_TRAINED if trained else H3_FULL_STEPS) * request.steps))
+    graph |= stage("sample", request.seed, ["text", 0], ["sigmas", 0], ["text", 1])
+    video = ["sample", 0]
+    if request.small_first:
+        again = math.ceil(H3_AGAIN * request.steps)
         graph |= {
-            "parts": _node("SplitSigmas", sigmas=["sigmas", 0], step=request.steps - full_steps),
-            "small_noise": _node("SpeedSmallNoise", noise_seed=request.seed, **size),
-            **stage("sample", ["small_noise", 0], ["text", 0], ["sampler", 0], ["parts", 0], ["text", 1]),
             "upscaler": _node("LatentUpscaleModelLoader", model_name=H3_UPSCALER),
-            "upscaled": _node("MiniMaxH3LatentUpscaleWithModel", model=["upscaler", 0], samples=["sample", 1], **size),
+            "upscaled": _node("MiniMaxH3LatentUpscaleWithModel", model=["upscaler", 0], samples=video, **size),
             "pictures": _node("SpeedPictures", conditioning=["text", 0], vae=["video_vae", 0], **size, **pictures),
-            "grown": _node("SpeedGrow", model=model, noisy=["sample", 0], clean=["sample", 1], enlarged=["upscaled", 0], sigmas=["parts", 0], noise_seed=request.seed),
-            **stage("sample2", ["noise", 0], ["pictures", 0], ["sampler", 0] if trained else ["grown", 1], ["parts", 1], ["grown", 0]),  # Euler has no memory to take along
+            "late_sigmas": _node("SplitSigmas", sigmas=["sigmas", 0], step=request.steps - again),
+            **stage("sample2", request.seed + 1000, ["pictures", 0], ["late_sigmas", 1], ["upscaled", 0]),
         }
         video = ["sample2", 0]
-    else:
-        graph |= stage("sample", ["noise", 0], ["text", 0], ["sampler", 0], ["sigmas", 0], ["text", 1])
-        video = ["sample", 0]
     if request.keep_sound:
         graph["audio_vae"] = _node("VAELoader", vae_name=H3_AUDIO_VAE)
     return graph | _output(request, video, video, prefix)

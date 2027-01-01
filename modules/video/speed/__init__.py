@@ -13,8 +13,7 @@ for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "read
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .grow import SpeedGrow, SpeedSmallNoise  # noqa: E402  (the parts come first)
-from .sparse import SpeedSparse  # noqa: E402
+from .sparse import SpeedSparse  # noqa: E402  (the parts come first)
 from .steps import SpeedSteps  # noqa: E402
 from .writer import SpeedVideoFile  # noqa: E402
 
@@ -45,4 +44,4 @@ class SpeedPictures:
         return (conditioning_set_values(conditioning, {"minimax_keyframes": frames}),)
 
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedPictures": SpeedPictures, "SpeedSmallNoise": SpeedSmallNoise, "SpeedGrow": SpeedGrow, "SpeedSparse": SpeedSparse, "SpeedSteps": SpeedSteps}
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedPictures": SpeedPictures, "SpeedSparse": SpeedSparse, "SpeedSteps": SpeedSteps}
