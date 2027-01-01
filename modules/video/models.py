@@ -122,9 +122,9 @@ MODELS = {model.id: model for model in (
         max_megapixels=1.7,
         seconds=(4, 15, 5),
         fps=(24,),
-        sparse_hint="Looks closely at only a part of the video in most steps. Saves about an eighth of the time at 800×800 and a quarter at 1024×1024. Small details can come out differently",
+        sparse_hint="Looks closely at only a part of the video in most steps. Saves about a quarter of the time at 800×800 and a third at 1024×1024. Small details can come out differently",
         easycache_hint="Leaves out the steps that would hardly change the video, chosen anew at every step. Saves an eighth to a quarter of the time in Fast and about a third in Best",
-        small_first_hint="Makes the video small first, then enlarges it and finishes it at full size. Saves about 30 % of the time in Fast and Best and about 10 % in Fastest, from 1 million pixels on; smaller videos are made as usual. The same seed gives another video, often with a little less movement",
+        small_first_hint="Makes the video small first, then enlarges it and finishes it at full size. Saves about a third of the time in Fast and Best and a tenth to a quarter in Fastest, from 1 million pixels on; smaller videos are made as usual. The same seed gives another video, often with a little less movement",
         notice="Its licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission.",
     ),
     Model(
