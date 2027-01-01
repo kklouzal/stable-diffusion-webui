@@ -8,10 +8,10 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
 - keep the NGC-tuned framework stack protected
 - keep the host-mounted user-data layout intact
 
-## Production (checked 2026-12-31)
+## Production (checked 2027-01-01)
 
-- `gb10-a1111-latest` runs image `ff9e6d00519c`, tagged `local/gb10-a1111:controller-c3b8d08e`: source `c3b8d08e` on
-  digest-pinned NGC PyTorch 26.11, deployed 2026-12-31. It makes pictures and videos behind one API and one queue
+- `gb10-a1111-latest` runs image `f944bb57e11b`, tagged `local/gb10-a1111:controller-5ba2c269`: source `5ba2c269` on
+  digest-pinned NGC PyTorch 26.11, deployed 2027-01-01. It makes pictures and videos behind one API and one queue
   ([VIDEO.md](VIDEO.md)), and since 2026-12-30 it also runs the page people use them with
   ([CONTROLLER.md](CONTROLLER.md)).
 - The page was a project of its own before, run by the host's user service `a1111-controller.service`. The service is
@@ -19,9 +19,12 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
   its thumbnails to `/opt/gb10/stable-diffusion/GalleryThumbnails`. `/opt/gb10/stable-diffusion/Gallery` is a link to the pictures,
   mounted read-only.
 - MiniMax-H3 needs one more file since 2026-12-31, `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors`, for
-  [Small first](VIDEO.md#small-first).
-- Rollback image: `local/gb10-a1111:controller-28f04ce4`; run `gb10/run.sh` with that `IMAGE_TAG`. Its MiniMax-H3 videos take longer, its
-  Speed-up is the engine's, and it has no Small first.
+  [Small first](VIDEO.md#small-first), and another since 2027-01-01,
+  `loras/minimax_h3_fl2v_turbo_4step_v0.1_768p_sla_comfyui_bf16.safetensors`, for Fastest with [Speed-up](VIDEO.md#speed-up).
+- Rollback image: `local/gb10-a1111:controller-c3b8d08e`; run `gb10/run.sh` with that `IMAGE_TAG`. Its MiniMax-H3 videos take longer
+  ([times](VIDEO.md#measured-on-this-gb10)), and Fast makes 8 steps unless told otherwise.
+- Before it: `local/gb10-a1111:controller-28f04ce4`. Its MiniMax-H3 videos take longer still, its Speed-up is the engine's, and it has no
+  Small first.
 - Before it: `local/gb10-a1111:controller-46616155`. It and all older ones look for
   Comfy-Org's text model of MiniMax-H3, which was deleted on 2026-12-31 for [an uncensored one](VIDEO.md#minimax-h3s-text-model): they
   list MiniMax-H3 as not downloaded until `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` is fetched again.
@@ -34,7 +37,7 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
   with it.
 - To get only the old GroupNorm path, set `OPENCLAW_NHWC_GROUPNORM=off` instead ([layout retry](notes/layout-retry-2026-12-29.md)).
 - The tag `local/gb10-a1111:latest`, the default of `gb10/build.sh` and `gb10/run.sh`, names the deployed image.
-- Branch `latest` is at the deployed commit plus documentation.
+- Branch `latest` is at the deployed commit plus documentation and a corrected page test.
 - **After a restart** the first two or three videos take longer (65 s, then 50 s, then 38 s for LTX at 1024×1024): loading the
   webui breaks up the machine's memory, and the system needs a while to put it together again.
 
