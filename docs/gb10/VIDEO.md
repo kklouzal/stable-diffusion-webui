@@ -101,7 +101,8 @@ of steps, the resolution and the models are untouched, unless one of the three s
 The kernels are CUDA sources in `modules/video/speed/kernels`, built by the image's `video-kernels` stage into `kernels.so`.
 
 When less memory is left for the engine than LTX's decoder needs in one piece, it decodes in the engine's tiles. The same seed then
-gives slightly different pictures.
+gives slightly different pictures. H3's decoder takes one to four tiles at a time, by the free memory. Its pictures differ by 0.05 to 0.15 of
+255 on average between these, also without `modules/video/speed`; what the model draws and the sound are the same bit for bit.
 
 **Int8 attention.** The GB10's GPU multiplies int8 at twice the rate of bf16 and with less energy per number, and energy is what
 limits these kernels: they all run at the chip's 100 W. Queries and keys are first turned by a Hadamard matrix, which leaves

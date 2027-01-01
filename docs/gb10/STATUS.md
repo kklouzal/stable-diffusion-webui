@@ -10,7 +10,7 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
 
 ## Production (checked 2026-12-31)
 
-- `gb10-a1111-latest` runs image `a1341265db6e`, tagged `local/gb10-a1111:controller-28f04ce4`: source `28f04ce4` on
+- `gb10-a1111-latest` runs image `ff9e6d00519c`, tagged `local/gb10-a1111:controller-c3b8d08e`: source `c3b8d08e` on
   digest-pinned NGC PyTorch 26.11, deployed 2026-12-31. It makes pictures and videos behind one API and one queue
   ([VIDEO.md](VIDEO.md)), and since 2026-12-30 it also runs the page people use them with
   ([CONTROLLER.md](CONTROLLER.md)).
@@ -18,7 +18,11 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
   disabled; its checkout and its saved data are still there. The data was copied to `/opt/gb10/stable-diffusion/Controller`, and
   its thumbnails to `/opt/gb10/stable-diffusion/GalleryThumbnails`. `/opt/gb10/stable-diffusion/Gallery` is a link to the pictures,
   mounted read-only.
-- Rollback image: `local/gb10-a1111:controller-46616155`; run `gb10/run.sh` with that `IMAGE_TAG`. It and all older ones look for
+- MiniMax-H3 needs one more file since then, `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors`, for
+  [Small first](VIDEO.md#small-first).
+- Rollback image: `local/gb10-a1111:controller-28f04ce4`; run `gb10/run.sh` with that `IMAGE_TAG`. Its MiniMax-H3 videos take longer, its
+  Speed-up is the engine's, and it has no Small first.
+- Before it: `local/gb10-a1111:controller-46616155`. It and all older ones look for
   Comfy-Org's text model of MiniMax-H3, which was deleted on 2026-12-31 for [an uncensored one](VIDEO.md#minimax-h3s-text-model): they
   list MiniMax-H3 as not downloaded until `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` is fetched again.
 - Before it: `local/gb10-a1111:controller-ee82df8c`, without [EasyCache](VIDEO.md#easycache) for videos.
