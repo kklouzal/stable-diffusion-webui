@@ -38,7 +38,7 @@ def test_clip_lengths_are_the_models_next_valid_frame_count(models, model, secon
 
 def test_defaults_and_random_seed(models):
     parsed = request(models, "minimax-h3")
-    assert (parsed.mode.id, parsed.steps, parsed.seconds, parsed.fps, parsed.seed, parsed.keep_sound) == ("fast", 8, 5, 24, 7, True)
+    assert (parsed.mode.id, parsed.steps, parsed.seconds, parsed.fps, parsed.seed, parsed.keep_sound) == ("fast", 6, 5, 24, 7, True)
     assert request(models, "minimax-h3", seed=3).seed == 3
     assert request(models, "minimax-h3", seed=0).seed == 0
 

@@ -186,7 +186,7 @@ three eighths of the steps again at full size, with new noise. The prompt is rea
 - **Letting the clip grow in the middle of one run** instead, without new noise, was tried on 2026-12-31: 72 s instead of 97 s (Fast, 6 steps, with Speed-up,
   1024×1024), but fine waves came out as a visible grid in one of seven clips.
 
-Measured on 2026-12-31, when the prompt was still read twice; both ways take about 10 seconds less now.
+Measured on 2026-12-31, with 8 steps in Fast and when the prompt was still read twice; both ways take about 10 seconds less now.
 
 | MiniMax-H3, 5 seconds, the same picture, prompt and seed | Time | Without | Sharpness | Without | Movement | Without |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -234,8 +234,8 @@ more or fewer change anyway: likeness is the mean SSIM of the frames (1 is ident
 - The clips were as sharp as the full ones (within 1.5 %). Movement was within about 3 %, except in two Fast clips: 9 % less in the one
   at 640×640 with two steps left out, as with 7 steps, and 14 % less with Speed-up, in a clip in which little moves. The sound came out up to 1.2 dB quieter, and 2 dB in the clip with 12 Fast steps.
 - 50 steps with EasyCache take as long as 20 without, and that clip was sharper and moved more. Only one clip was tried.
-- With few steps there is little to leave out: none of the 4 steps of Fastest, and of 6 steps in Fast none at 640×640 and one at
-  1024×1024 with Speed-up (one clip each).
+- With few steps there is little to leave out: none of the 4 steps of Fastest, and of the 6 steps of Fast one in three clips and none in
+  six (2027-01-01, three scenes each at 800×800, at 1024×1024, and there with the other two switches).
 - LTX-2.5 has no such switch: 8 of its 11 steps are cheap, and leaving out one of the 3 large ones cost sharpness and movement.
 - The engine's own `EasyCache` node looks only at how much the picture changes, for one fixed threshold; it was not used because it
   does not protect the late steps, on which the sound depends.
@@ -258,14 +258,19 @@ longer. 5-second clips unless it says otherwise. "Before" is the image of 2026-1
 
 | MiniMax-H3 | Size | Time | Before |
 | --- | --- | --- | --- |
-| Fast (8 steps) | 1024×1024 | 3 min 19 s | 3 min 26 s to 3 min 44 s |
-| Fast, Speed-up | 1024×1024 | 2 min 20 s | 2 min 36 s |
-| Fast, Small first | 1024×1024 | 2 min 10 s | 2 min 18 s to 2 min 23 s |
-| Fast, all three switches | 1024×1024 | 1 min 23 s | 1 min 42 s |
-| Fast, 6 steps, Speed-up and Small first | 1024×1024 | 1 min 26 s | 1 min 37 s |
-| Fast, 6 steps, Speed-up and Small first, 10 seconds | 832×1248 | 3 min 9 s | 3 min 36 s |
-| Fast | 1280×1280 | 6 min 42 s | 6 min 46 s |
-| Fast, Small first | 1280×1280 | 4 min 10 s | 4 min 35 s |
+| Fast (6 steps) | 1024×1024 | 2 min 33 s | not run |
+| Fast, Speed-up | 1024×1024 | 1 min 55 s | not run |
+| Fast, Small first | 1024×1024 | 1 min 59 s | not run |
+| Fast, Speed-up and Small first | 1024×1024 | 1 min 26 s | 1 min 37 s |
+| Fast, Speed-up and Small first, 10 seconds | 832×1248 | 3 min 9 s | 3 min 36 s |
+| Fast | 800×800 | 1 min 16 s | not run |
+| Fast, Speed-up | 800×800 | 1 min 2 s | not run |
+| Fast, 8 steps | 1024×1024 | 3 min 19 s | 3 min 26 s to 3 min 44 s |
+| Fast, 8 steps, Speed-up | 1024×1024 | 2 min 20 s | 2 min 36 s |
+| Fast, 8 steps, Small first | 1024×1024 | 2 min 10 s | 2 min 18 s to 2 min 23 s |
+| Fast, 8 steps, all three switches | 1024×1024 | 1 min 23 s | 1 min 42 s |
+| Fast, 8 steps | 1280×1280 | 6 min 42 s | 6 min 46 s |
+| Fast, 8 steps, Small first | 1280×1280 | 4 min 10 s | 4 min 35 s |
 | Fastest (4 steps) | 1024×1024 | 1 min 49 s | 1 min 49 s |
 | Fastest, Speed-up | 1024×1024 | 1 min 10 s | not run |
 | Fastest, Small first | 1024×1024 | 1 min 24 s | 1 min 36 s |
@@ -278,6 +283,10 @@ longer. 5-second clips unless it says otherwise. "Before" is the image of 2026-1
 | Best (20 steps) | 1024×1024 | not run | 7 min 57 s |
 | Best, Small first | 1024×1024 | 5 min 16 s | 5 min 29 s |
 | Best, 10 seconds, Speed-up and EasyCache | 1088×608 | 5 min 28 s (6 steps left out) | 4 min 54 s (another picture, 8 steps left out) |
+
+**Fast makes 6 steps, not the 8 its adapter was trained with, since 2027-01-01.** In seven scenes (5 seconds at 800×800 with Speed-up, one seed)
+that took 62 s instead of 77 s. Sharpness was 0.98 ± 0.015 of that with 8 steps, movement 1.00 ± 0.02, the sound 0.2 ± 0.4 dB quieter;
+flicker (1.05 ± 0.10) was within the spread, and the jump where groups of frames meet was 1.20 ± 0.08 times as large, which could not be seen.
 
 What the clips look like was judged on 2026-12-29:
 

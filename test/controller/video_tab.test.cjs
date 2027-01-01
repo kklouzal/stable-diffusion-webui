@@ -102,7 +102,7 @@ test('a video is sent with its own prompt, shows its progress and can be cancell
   await page.locator('.video-job', { hasText: 'step 3 of 8 · 1 min 35 s' }).waitFor();
   const { body } = sent.find(item => item.path === '/api/video/generate');
   const settings = JSON.parse(body.match(/name="settings"\r\n\r\n(.*)\r\n/)[1]);
-  assert.deepEqual(settings, { model: 'minimax-h3', mode: 'fast', prompt: 'The cat yawns', sound: 'a yawn', width: 1376, height: 768, seconds: 5, fps: 24, steps: 8, seed: -1, keep_sound: true, sparse: true, easycache: true, small_first: true });
+  assert.deepEqual(settings, { model: 'minimax-h3', mode: 'fast', prompt: 'The cat yawns', sound: 'a yawn', width: 1376, height: 768, seconds: 5, fps: 24, steps: 6, seed: -1, keep_sound: true, sparse: true, easycache: true, small_first: true });
   assert.match(body, /name="input_revision"\r\n\r\nA/);
   assert.match(body, /name="end_image"; filename="end.svg"/);
   assert.equal(sent.some(item => ['/api/txt2img', '/api/generate'].includes(item.path)), false);
