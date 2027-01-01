@@ -18,7 +18,7 @@ Run AUTOMATIC1111 as a GB10-native appliance, an API and the page to use it with
   disabled; its checkout and its saved data are still there. The data was copied to `/opt/gb10/stable-diffusion/Controller`, and
   its thumbnails to `/opt/gb10/stable-diffusion/GalleryThumbnails`. `/opt/gb10/stable-diffusion/Gallery` is a link to the pictures,
   mounted read-only.
-- MiniMax-H3 needs one more file since then, `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors`, for
+- MiniMax-H3 needs one more file since 2026-12-31, `latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors`, for
   [Small first](VIDEO.md#small-first).
 - Rollback image: `local/gb10-a1111:controller-28f04ce4`; run `gb10/run.sh` with that `IMAGE_TAG`. Its MiniMax-H3 videos take longer, its
   Speed-up is the engine's, and it has no Small first.
