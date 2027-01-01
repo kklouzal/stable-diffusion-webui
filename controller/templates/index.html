@@ -1289,6 +1289,10 @@
             <span class="setting-pill-label">EasyCache</span>
             <input id="videoEasycacheInput" type="checkbox">
           </label>
+          <label id="videoSmallFirstRow" class="setting-pill checkbox-row">
+            <span class="setting-pill-label">Small first</span>
+            <input id="videoSmallFirstInput" type="checkbox">
+          </label>
           <label id="videoFpsRow" class="setting-pill" title="Frames per second: more is smoother and takes longer">
             <span class="setting-pill-label">Frames per second</span>
             <select id="videoFpsInput"></select>
@@ -8220,7 +8224,7 @@
     multiSamplerSaveBtn?.addEventListener('click', saveMultiSamplerCustom);
 
     // ---- img2vid: A1111's video models, its queue and the finished videos ----
-    const video = Object.fromEntries(['Model', 'Mode', 'Seconds', 'Size', 'Width', 'Height', 'Steps', 'Fps', 'Strength', 'Guidance', 'Seed', 'KeepSound', 'Sparse', 'Easycache', 'Prompt', 'Negative', 'Sound', 'EndFile']
+    const video = Object.fromEntries(['Model', 'Mode', 'Seconds', 'Size', 'Width', 'Height', 'Steps', 'Fps', 'Strength', 'Guidance', 'Seed', 'KeepSound', 'Sparse', 'Easycache', 'SmallFirst', 'Prompt', 'Negative', 'Sound', 'EndFile']
       .map(name => [name[0].toLowerCase() + name.slice(1), document.getElementById(`video${name}Input`)]));
     const videoContent = document.getElementById('videoContent');
     const videoHistory = document.getElementById('videoHistory');
@@ -8235,6 +8239,7 @@
     const videoOlderBtn = document.getElementById('videoOlderBtn');
     const VIDEO_FORM_KEY = 'a1111-controller.video';
     const VIDEO_CUSTOM_SIZE = 'custom';
+    const VIDEO_SWITCHES = [['sparse', 'sparse'], ['easycache', 'easycache'], ['smallFirst', 'small_first']]; // the page's name, the API's
     let videoModels = [];
     let videoFinished = []; // the strip, newest first
     let videoHistoryLimit = 40; // how many of them are listed
@@ -8298,14 +8303,12 @@
         document.getElementById(`video${name}Row`).hidden = !limits;
         if (limits) setVideoRange(video[name.toLowerCase()], limits, saved[key] ?? limits.default);
       }
-      const sparseRow = document.getElementById('videoSparseRow');
-      sparseRow.hidden = !model.sparse_hint;
-      sparseRow.title = model.sparse_hint || '';
-      video.sparse.checked = saved.sparse ?? false;
-      const easycacheRow = document.getElementById('videoEasycacheRow');
-      easycacheRow.hidden = !model.easycache_hint;
-      easycacheRow.title = model.easycache_hint || '';
-      video.easycache.checked = saved.easycache ?? false;
+      for (const [name, key] of VIDEO_SWITCHES) {
+        const row = document.getElementById(`video${name[0].toUpperCase()}${name.slice(1)}Row`);
+        row.hidden = !model[`${key}_hint`];
+        row.title = model[`${key}_hint`] || '';
+        video[name].checked = saved[key] ?? false;
+      }
       const negative = model.negative_prompt != null;
       document.getElementById('videoNegativeLabel').hidden = !negative;
       document.getElementById('videoPrompts').classList.toggle('no-negative', !negative);
@@ -8355,8 +8358,7 @@
         steps: video.steps.valueAsNumber, seed: video.seed.value === '' ? -1 : video.seed.valueAsNumber, keep_sound: video.keepSound.checked,
         ...(model.guidance ? { guidance: video.guidance.valueAsNumber } : {}),
         ...(model.image_strength ? { image_strength: video.strength.valueAsNumber } : {}),
-        ...(model.sparse_hint ? { sparse: video.sparse.checked } : {}),
-        ...(model.easycache_hint ? { easycache: video.easycache.checked } : {}),
+        ...Object.fromEntries(VIDEO_SWITCHES.filter(([, key]) => model[`${key}_hint`]).map(([name, key]) => [key, video[name].checked])),
       };
     }
 
@@ -8408,7 +8410,7 @@
       videoContent.dataset.previewUrl = entry.url;
       const settings = entry.settings || {};
       const details = [videoModelName(settings.model), settings.width ? `${settings.width}×${settings.height}` : '', settings.frames ? `${(settings.frames / settings.fps).toFixed(1)} s` : '',
-        settings.steps ? `${settings.steps} steps${settings.skipped_steps ? ` (${settings.skipped_steps} skipped)` : ''}${settings.sparse ? ' with speed-up' : ''}` : '', settings.seed != null ? `seed ${settings.seed}` : '', settings.made_in_seconds ? `made in ${formatVideoTime(settings.made_in_seconds)}` : ''];
+        settings.steps ? `${settings.steps} steps${settings.skipped_steps ? ` (${settings.skipped_steps} skipped)` : ''}${settings.small_first ? ', small first' : ''}${settings.sparse ? ' with speed-up' : ''}` : '', settings.seed != null ? `seed ${settings.seed}` : '', settings.made_in_seconds ? `made in ${formatVideoTime(settings.made_in_seconds)}` : ''];
       document.getElementById('videoTitle').textContent = details.filter(Boolean).join(' · ') || entry.name;
       videoFrameBtn.disabled = videoDeleteBtn.disabled = false;
       videoSettingsBtn.disabled = !settings.model;

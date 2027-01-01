@@ -10,7 +10,8 @@ for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "read
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .steps import SpeedSteps  # noqa: E402  (the parts come first)
+from .sparse import SpeedSparse  # noqa: E402  (the parts come first)
+from .steps import SpeedSteps  # noqa: E402
 from .writer import SpeedVideoFile  # noqa: E402
 
 
@@ -26,4 +27,16 @@ class SpeedReady:
         return {}
 
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedSteps": SpeedSteps}
+class SpeedAfter:
+    """Passes a conditioning on once another one is there too.  The engine picks the order of whatever does not depend on each other."""
+    RETURN_TYPES, FUNCTION, CATEGORY = ("CONDITIONING",), "wait", "gb10"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"conditioning": ("CONDITIONING",), "after": ("CONDITIONING",)}}
+
+    def wait(self, conditioning, after):
+        return (conditioning,)
+
+
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedAfter": SpeedAfter, "SpeedSparse": SpeedSparse, "SpeedSteps": SpeedSteps}

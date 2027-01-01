@@ -45,7 +45,7 @@ def test_defaults_and_random_seed(models):
 
 def test_settings_repeat_the_request(models):
     for parsed in (request(models, "ltx-2.5", seconds=3, fps=30, guidance=2.5, image_strength=0.5, negative_prompt="blur", sound="wind", keep_sound=False, seed=9),
-                   request(models, "minimax-h3", mode="best", sparse=True, easycache=True, seed=9)):
+                   request(models, "minimax-h3", mode="best", sparse=True, easycache=True, small_first=True, seed=9)):
         settings = parsed.settings()
         settings.pop("frames")
         assert models.VideoRequest.parse(settings, random_seed=1) == parsed
@@ -78,6 +78,7 @@ def test_requests_a_model_cannot_do_are_refused(models, model, changes, text):
 
 @pytest.mark.parametrize("model,changes,end_image", [
     ("minimax-h3", {}, None), ("minimax-h3", {"mode": "best"}, "end.png"), ("minimax-h3", {"mode": "fastest", "keep_sound": False}, None),
+    ("minimax-h3", {"small_first": True}, None), ("minimax-h3", {"small_first": True, "mode": "best", "sparse": True, "easycache": True}, "end.png"),
     ("ltx-2.5", {}, None), ("ltx-2.5", {}, "end.png"), ("ltx-2.5", {"guidance": 2, "keep_sound": False}, None),
 ])
 def test_graphs_are_complete(models, model, changes, end_image):
@@ -111,19 +112,38 @@ def test_easycache_is_the_last_thing_done_to_the_model_that_has_it(models):
             node = graph[node["inputs"]["model"][0]]
             seen.append(node["class_type"])
         return seen
-    assert way("minimax-h3", easycache=True, sparse=True)[:2] == ["SpeedSteps", "BlockSparseAttention"]
+    assert way("minimax-h3", easycache=True, sparse=True)[:2] == ["SpeedSteps", "SpeedSparse"]
     assert way("minimax-h3", easycache=True)[0] == "SpeedSteps"
     assert "SpeedSteps" not in way("minimax-h3") + way("ltx-2.5", easycache=True)
     assert request(models, "ltx-2.5", easycache=True).easycache is False
     assert all(mode.easycache_limit for model in models.MODELS.values() if model.easycache_hint for mode in model.modes)
 
 
+def test_a_large_video_can_be_made_small_first(models):
+    def graph(**changes):
+        return models.build_graph(request(models, "minimax-h3", small_first=True, **changes), "start.png", None, "clip")
+    made = graph(steps=10)
+    size = lambda node: (made[node]["inputs"]["width"], made[node]["inputs"]["height"])
+    assert (size("text_small"), size("text"), size("upscaled")) == ((640, 640), (1024, 1024), (1024, 1024))
+    assert made["late_sigmas"]["inputs"]["step"] == 6  # the last 4 of 10 steps are made again
+    assert made["save"]["inputs"]["samples"] == made["save"]["inputs"]["sound"] == ["sample2", 0]
+    assert made["sample_noise"]["inputs"] != made["sample2_noise"]["inputs"]
+    wide = graph(width=1376, height=768)["text_small"]["inputs"]
+    assert (wide["width"], wide["height"]) == (864, 480)
+    for steps, mode in ((4, "fastest"), (6, "fast"), (50, "best")):
+        assert 0 < graph(steps=steps, mode=mode)["late_sigmas"]["inputs"]["step"] < steps
+    assert "text_small" not in graph(width=800, height=800)  # too small for it, and the settings say so
+    assert request(models, "minimax-h3", small_first=True, width=800, height=800).settings()["small_first"] is False
+    assert request(models, "ltx-2.5", small_first=True).small_first is False
+    assert "text_small" not in models.build_graph(request(models, "minimax-h3"), "start.png", None, "clip")
+
+
 def test_the_engine_is_given_every_node_of_our_own(models):
     tree = ast.parse(SOURCE.with_name("speed").joinpath("__init__.py").read_text())
     given = next(ast.unparse(node.value) for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "NODE_CLASS_MAPPINGS")
-    graphs = [models.build_graph(request(models, model, easycache=True), "start.png", None, "clip") for model in models.MODELS] + [models.preparing_graph(model) for model in models.MODELS.values()]
+    graphs = [models.build_graph(request(models, model, easycache=True, sparse=True, small_first=True), "start.png", None, "clip") for model in models.MODELS] + [models.preparing_graph(model) for model in models.MODELS.values()]
     used = {node["class_type"] for graph in graphs for node in graph.values() if node["class_type"].startswith("Speed")}
-    assert used == {"SpeedVideoFile", "SpeedReady", "SpeedSteps"} and all(f"'{name}': {name}" in given for name in used)
+    assert used == {"SpeedVideoFile", "SpeedReady", "SpeedSteps", "SpeedSparse", "SpeedAfter"} and all(f"'{name}': {name}" in given for name in used)
 
 
 def test_each_fast_mode_uses_its_own_adapter(models):

@@ -14,6 +14,7 @@ MAX_PROMPT_CHARS = 8000
 PHASES = {
     "clip": "Loading the text model",
     "text": "Reading the prompt",
+    "text_small": "Reading the prompt",
     "transformer": "Loading the video model",
     "sample": "Drawing the video",
     "sample2": "Adding detail",
@@ -58,6 +59,7 @@ class Model:
     notice: str = ""
     sparse_hint: str | None = None  # None: the model has no sparse attention
     easycache_hint: str | None = None  # None: the model has too few steps to leave any out
+    small_first_hint: str | None = None  # None: the model has no such choice
 
     def missing(self, root: Path) -> list[str]:
         return [name for name in self.files if not (root / name).is_file()]
@@ -81,7 +83,7 @@ class Model:
             "negative_prompt": self.negative_prompt, "negative_note": self.negative_note,
             "guidance": self.guidance and dict(zip(("min", "max", "default"), self.guidance)),
             "image_strength": self.image_strength and dict(zip(("min", "max", "default"), self.image_strength)),
-            "sparse_hint": self.sparse_hint, "easycache_hint": self.easycache_hint,
+            "sparse_hint": self.sparse_hint, "easycache_hint": self.easycache_hint, "small_first_hint": self.small_first_hint,
         }
 
 
@@ -91,6 +93,7 @@ H3_VIDEO_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 H3_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 H3_TURBO_4 = "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
 H3_TURBO_8 = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+H3_UPSCALER = "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors"
 LTX_MODEL = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
 LTX_TEXT = "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
 LTX_VIDEO_VAE = "ltx-2.5-video-vae-bf16.safetensors"
@@ -105,7 +108,7 @@ MODELS = {model.id: model for model in (
         prompt_tip="Say what moves, how the camera moves and how it ends. Name what you want to see: it has no negative "
                    "prompt, and naming unwanted things tends to add them.",
         files=(f"diffusion_models/{H3_MODEL}", f"text_encoders/{H3_TEXT}", f"vae/{H3_VIDEO_VAE}", f"vae/{H3_AUDIO_VAE}",
-               f"loras/{H3_TURBO_4}", f"loras/{H3_TURBO_8}"),
+               f"loras/{H3_TURBO_4}", f"loras/{H3_TURBO_8}", f"latent_upscale_models/{H3_UPSCALER}"),
         modes=(
             Mode("fast", "Fast", 8, 6, 12, "Good motion, slightly softer skin, hair and fabric", H3_TURBO_8, 0.2),
             Mode("fastest", "Fastest", 4, 4, 8, "For trying out a prompt; sound is weakest", H3_TURBO_4, 0.2),
@@ -117,8 +120,9 @@ MODELS = {model.id: model for model in (
         max_megapixels=1.7,
         seconds=(4, 15, 5),
         fps=(24,),
-        sparse_hint="Takes a little over half the time. Small details can come out differently",
+        sparse_hint="Looks closely at only a part of the video in most steps. Saves about an eighth of the time at 800×800 and a quarter at 1024×1024. Small details can come out differently",
         easycache_hint="Leaves out the steps that would hardly change the video, chosen anew at every step. Saves an eighth to a quarter of the time in Fast and about a third in Best",
+        small_first_hint="Makes the video small first, then enlarges it and finishes it at full size. Saves about 30 % of the time in Fast and Best and about 10 % in Fastest, from 1 million pixels on; smaller videos are made as usual. The same seed gives another video, often with a little less movement",
         notice="Its licence leaves out the US, EU, UK and South Korea unless MiniMax gives permission.",
     ),
     Model(
@@ -162,6 +166,7 @@ class VideoRequest:
     keep_sound: bool
     sparse: bool
     easycache: bool
+    small_first: bool
     frames: int
 
     @classmethod
@@ -216,6 +221,7 @@ class VideoRequest:
             keep_sound=body.get("keep_sound", True) is not False,
             sparse=model.sparse_hint is not None and body.get("sparse") is True,
             easycache=model.easycache_hint is not None and body.get("easycache") is True,
+            small_first=model.small_first_hint is not None and body.get("small_first") is True and width * height >= H3_SMALL_FIRST_FROM,
             frames=model.frames(seconds, fps),
         )
 
@@ -226,7 +232,7 @@ class VideoRequest:
             "negative_prompt": self.negative_prompt, "width": self.width, "height": self.height, "seconds": self.seconds,
             "fps": self.fps, "steps": self.steps, "seed": self.seed, "guidance": self.guidance,
             "image_strength": self.image_strength, "keep_sound": self.keep_sound, "sparse": self.sparse,
-            "easycache": self.easycache, "frames": self.frames,
+            "easycache": self.easycache, "small_first": self.small_first, "frames": self.frames,
         }
 
 
@@ -259,41 +265,70 @@ def _output(request: VideoRequest, video: list, sound: list, prefix: str) -> dic
     return {"save": save}
 
 
+H3_SMALL_FIRST_FROM = 1_000_000  # pixels.  Below about 640 x 640 the model loses the start picture, and less than half of the pixels is what saves time
+H3_SMALL = 0.625  # of each side
+H3_AGAIN = 0.375  # of the steps are made again at full size: from there on only details change
+
+
 def h3_graph(request: VideoRequest, start_image: str, end_image: str | None, prefix: str) -> dict:
     graph = {
         "transformer": _node("UNETLoader", unet_name=H3_MODEL, weight_dtype="default"),
         "clip": _node("CLIPLoader", clip_name=H3_TEXT, type="minimax", device="default"),
         "video_vae": _node("VAELoader", vae_name=H3_VIDEO_VAE),
         "start_image": _node("LoadImage", image=start_image),
-        "text": _node("MiniMaxH3ImageToVideo", clip=["clip", 0], vae=["video_vae", 0], prompt=h3_prompt(request, bool(end_image)),
-                      width=request.width, height=request.height, length=request.frames, first_frame=["start_image", 0]),
     }
+    pictures = {"first_frame": ["start_image", 0]}
     if end_image:
         graph["end_image"] = _node("LoadImage", image=end_image)
-        graph["text"]["inputs"]["last_frame"] = ["end_image", 0]
+        pictures["last_frame"] = ["end_image", 0]
+
+    def text(width: int, height: int) -> dict:
+        return _node("MiniMaxH3ImageToVideo", clip=["clip", 0], vae=["video_vae", 0], prompt=h3_prompt(request, bool(end_image)),
+                     width=width, height=height, length=request.frames, **pictures)
+
     model = ["transformer", 0]
     if request.mode.lora:
         graph["turbo"] = _node("LoraLoaderModelOnly", model=model, lora_name=request.mode.lora, strength_model=1.0)
         model = ["turbo", 0]
     if request.sparse:
-        # The first fifth of the schedule, which settles the composition, stays exact; so do the sound and the picture.
-        graph["sparse"] = _node("BlockSparseAttention", model=model, start_percent=0.2, end_percent=1.0, dense_blocks="", min_tokens=12288,
-                                extra_tokens=256, sink_conditioning="exact_kv_and_rows", verbose=False, **{"selection": "sol-attn", "selection.tau": 1.3})
+        graph["sparse"] = _node("SpeedSparse", model=model)
         model = ["sparse", 0]
     if request.easycache:
         graph["easycache"] = _node("SpeedSteps", model=model, limit=request.mode.easycache_limit)
         model = ["easycache", 0]
+
+    def stage(name: str, seed: int, conditioning: list, sigmas: list, latent: list) -> dict:
+        return {
+            f"{name}_noise": _node("RandomNoise", noise_seed=seed),
+            f"{name}_guider": _node("BasicGuider", model=model, conditioning=conditioning),
+            name: _node("SamplerCustomAdvanced", noise=[f"{name}_noise", 0], guider=[f"{name}_guider", 0], sampler=["sampler", 0],
+                        sigmas=sigmas, latent_image=latent),
+        }
+
     graph |= {
-        "guider": _node("BasicGuider", model=model, conditioning=["text", 0]),
+        "text": text(request.width, request.height),
         "sigmas": _node("BasicScheduler", model=model, scheduler="simple", steps=request.steps, denoise=1.0),
         "sampler": _node("KSamplerSelect", sampler_name="res_multistep"),
-        "noise": _node("RandomNoise", noise_seed=request.seed),
-        "sample": _node("SamplerCustomAdvanced", noise=["noise", 0], guider=["guider", 0], sampler=["sampler", 0],
-                        sigmas=["sigmas", 0], latent_image=["text", 1]),
     }
+    video = ["sample", 0]
+    if request.small_first:
+        again = math.ceil(H3_AGAIN * request.steps)
+        graph |= {
+            "text_small": text(*(round(side * H3_SMALL / 32) * 32 for side in (request.width, request.height))),
+            # both texts before the first step, or the text model would push the video model out of memory between the stages
+            "texts": _node("SpeedAfter", conditioning=["text_small", 0], after=["text", 0]),
+            **stage("sample", request.seed, ["texts", 0], ["sigmas", 0], ["text_small", 1]),
+            "upscaler": _node("LatentUpscaleModelLoader", model_name=H3_UPSCALER),
+            "upscaled": _node("MiniMaxH3LatentUpscaleWithModel", model=["upscaler", 0], samples=video, width=request.width, height=request.height),
+            "late_sigmas": _node("SplitSigmas", sigmas=["sigmas", 0], step=request.steps - again),
+            **stage("sample2", request.seed + 1000, ["text", 0], ["late_sigmas", 1], ["upscaled", 0]),
+        }
+        video = ["sample2", 0]
+    else:
+        graph |= stage("sample", request.seed, ["text", 0], ["sigmas", 0], ["text", 1])
     if request.keep_sound:
         graph["audio_vae"] = _node("VAELoader", vae_name=H3_AUDIO_VAE)
-    return graph | _output(request, ["sample", 0], ["sample", 0], prefix)
+    return graph | _output(request, video, video, prefix)
 
 
 LTX_STAGE_1 = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"

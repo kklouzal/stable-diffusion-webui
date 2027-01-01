@@ -18,13 +18,25 @@ class _Attention(ctypes.Structure):
     _fields_ = [(n, _P) for n in "qkvo"] + [(n, _I) for n in ("rows_q", "rows_k", "heads")] + [(n, _L) for n in ("step_q", "step_k", "step_v", "step_o", "step_head")] + [("scale_log2", _F), ("sums", _P), ("turn", _Turned)]
 
 
+class _Packed(ctypes.Structure):
+    _fields_ = [(n, _P) for n in ("q", "kv", "scale_q", "scale_kv")]
+
+
+class _Attention8(ctypes.Structure):
+    _fields_ = [("of", _Packed), ("o", _P), ("rows_q", _I), ("rows_k", _I), ("heads", _I), ("step_head", _L), ("mean", _Packed), ("list", _P), ("open", _P), ("near", _I), ("far", _I)]
+
+
+class _Plan(ctypes.Structure):
+    _fields_ = [("of", _Packed)] + [(n, _P) for n in ("keys", "values", "queries")] + [("mean", _Packed)] + [(n, _P) for n in ("worth", "list", "open")] + [(n, _I) for n in ("tokens", "heads", "chunks", "tiles", "near", "far")]
+
+
 class _Quant(ctypes.Structure):
     _fields_ = [(n, _P) for n in ("x", "weight", "scale", "shift", "heads", "head_bias", "row", "gates", "q", "s")] + [("n", _L), ("width", _I), ("act", _I), ("head", _I), ("eps", _F), ("half", _I)]
 
 
 class _Product(ctypes.Structure):
     _fields_ = [(n, _P) for n in ("a", "w", "scale_a", "scale_w", "bias", "gate", "residual", "row", "out")] + [("m", _L), ("n", _I), ("k", _I), ("step_w", _I), ("chunk", _I), ("act", _I), ("half", _I)]
-    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I), ("gain", _F), ("sums", _P)]
+    _fields_ += [("turn", _P), ("norm", _P * 2), ("eps", _F), ("head", _I), ("weave", _I), ("gain", _F), ("sums", _P), ("to", _Packed)]
 
 
 class _Before(ctypes.Structure):
@@ -88,6 +100,43 @@ def attention(q, k, v, scale=None, sums=None, turn=None):
     return out
 
 
+class Packed:
+    """Room for queries, keys and values of [tokens, heads, 128] as int8 with their scales, laid out for attention8()."""
+
+    def __init__(self, tokens, heads, device):
+        self.tokens, self.heads, chunks = tokens, heads, -(-tokens // 64)
+        self.q, self.kv = (torch.empty(size, dtype=torch.int8, device=device) for size in (tokens * heads * 128, chunks * 32 * heads * 512))
+        self.scale_q, self.scale_kv = torch.empty(heads * tokens, device=device), torch.empty(heads * chunks * 4, device=device)
+
+    def at(self, first=0):
+        """The pointers, with the queries from the first one on."""
+        return _Packed(ptr(self.q) + first * self.heads * 128, ptr(self.kv), ptr(self.scale_q) + first * 4, ptr(self.scale_kv))
+
+
+def attention8(packed, first=0, plan=None):
+    """Attention on what product() has packed, for the queries from `first` on: [queries, heads, 128] fp16.  The queries carry fold(128).
+    plan = (mean, list, open): dense without; with it (for all queries, first = 0) each group of 192 looks at the chunks of 64 keys in its list only, and at the means of the others."""
+    rows, heads = packed.tokens - first, packed.heads
+    out = torch.empty(rows, heads, 128, dtype=torch.float16, device=packed.q.device)
+    call("vb_att8", ctypes.byref(_Attention8(packed.at(first), ptr(out), rows, packed.tokens, heads, packed.tokens, *((plan[0].at(), ptr(plan[1]), ptr(plan[2]), plan[1].shape[2], plan[2].shape[2]) if plan else ()))))
+    return out
+
+
+def plan(packed, share):
+    """What attention8() looks at closely if every group of 192 queries has time for this share of the chunks: the chunks' means, the groups' lists [heads, groups, near], and which means count for them."""
+    heads, chunks, tiles, device = packed.heads, -(-packed.tokens // 64), -(-packed.tokens // 192), packed.q.device
+    near, far = max(1, round(share * chunks)), -(-chunks // 64)
+    half = lambda *size: torch.empty(size, dtype=torch.float16, device=device)
+    keys, values, queries, mean = half(heads, chunks, 256), half(heads, chunks, 128), half(heads, tiles * 8, 256), Packed(far * 64, heads, device)
+    lists, still = torch.empty(heads, tiles, near, dtype=torch.int16, device=device), torch.empty(heads, tiles, far, dtype=torch.int64, device=device)
+    work = _Plan(packed.at(), ptr(keys), ptr(values), ptr(queries), mean.at(), None, ptr(lists), ptr(still), packed.tokens, heads, chunks, tiles, near, far)
+    call("vb_means", ctypes.byref(work))
+    worth = torch.bmm(queries, keys.transpose(1, 2))
+    work.worth = ptr(worth)
+    call("vb_choose", ctypes.byref(work))
+    return mean, lists, still
+
+
 ACT = {None: 1, "gelu_tanh": 2, "swiglu": 3}
 
 
@@ -131,19 +180,19 @@ def norm_rope(x, head, turn):
     return x
 
 
-def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16, sums=None):
+def product(q, s, weight, weight_scale, bias=None, gate=None, row=None, residual=None, act=None, heads=None, dtype=torch.bfloat16, sums=None, packed=False):
     """int8 q @ weight.T with its scales and bias, as bf16 or fp16, optionally through "gelu_tanh" or "swiglu" (which halves the width).
 
     heads = (size 128 or 64, woven, norm weight of q, of k, eps, cosines and sines [n, 2 P], gain of q) says that the result is q, k and v in heads of that size, one after the
-    other or, woven, taking turns head by head, and has q and k normalised per head (weights may be None) and their pairs (i, i + P), P = 3/8 size, rotated.
+    other or, woven, taking turns head by head, and has q and k normalised per head (weights may be None) and their pairs (i, i + P), P = 3/8 size, rotated.  packed: the result is a Packed, for heads of 128 that are not woven.
 
     With a residual: residual + gate[row] * product, written over the residual.  sums [n, width / 128] receives the sums of the squares of 128 columns each.
     """
     width = weight.shape[0] // (2 if act == "swiglu" else 1)
-    out = torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
-    call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), ptr(out), q.shape[0], weight.shape[0], q.shape[1],
-                                           int(weight_scale.numel() > 1), 0, 4 if heads else 0 if act is None else ACT[act], out.dtype == torch.float16,
-                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()), sums=ptr(sums))))
+    out = Packed(q.shape[0], width // 384, q.device) if packed else torch.empty(q.shape[0], width, dtype=dtype, device=q.device) if residual is None else residual
+    call("vb_gemm8", ctypes.byref(_Product(ptr(q), ptr(weight), ptr(s), ptr(weight_scale), ptr(bias), ptr(gate), ptr(residual), ptr(row), None if packed else ptr(out), q.shape[0], weight.shape[0], q.shape[1],
+                                           int(weight_scale.numel() > 1), 0, 5 if packed else 4 if heads else 0 if act is None else ACT[act], (dtype if packed else out.dtype) == torch.float16,
+                                           *((ptr(heads[5]), (_P * 2)(ptr(heads[2]), ptr(heads[3])), heads[4], heads[0], heads[1], heads[6]) if heads else ()), sums=ptr(sums), to=out.at() if packed else _Packed())))
     return out
 
 

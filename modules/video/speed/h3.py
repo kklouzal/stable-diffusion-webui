@@ -3,6 +3,8 @@
 The formulas are those of comfy.ldm.minimax.model.DiTBlock.  Its tokens come in segments (text, start picture, sound, video), each with its own row of the
 modulation table; here a token carries its row's number instead, so one pass covers them all.
 """
+import copy
+
 import comfy.model_management
 import torch
 from comfy.ldm.minimax import model
@@ -10,9 +12,11 @@ from comfy.ops import CastBiasWeightContext
 
 from . import native
 from .ltx import attend
+from .sparse import curve, share
 from .weights import project, rotated_int8
 
 Block = model.DiTBlock
+LONG = 4096  # tokens from which int8 attention is faster
 _before = Block.forward
 _run_blocks = model.MiniMaxH3Model._run_blocks
 _rows = {}
@@ -45,10 +49,23 @@ def fits(block, x, rope_freqs, attention, options):
 
 def run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
     """The model's end reads only the sound and the picture, which come last.  Its last block hears where they begin: the tokens before are looked at there, but nobody reads what
-    becomes of them."""
-    if not transformer_options.get("patches_replace"):
-        transformer_options["speed_last"] = self.blocks[-1], next(a for a, _, kind in layout.segments if kind in ("audio", "video"))
-    return _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+    becomes of them.  In a call with sparse attention the video's tokens, the last of all, lie along a curve while they pass through the blocks."""
+    if transformer_options.get("patches_replace"):
+        return _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+    close = share(len(h), transformer_options)
+    transformer_options["speed_run"] = self.blocks[-1], next(a for a, _, kind in layout.segments if kind in ("audio", "video")), close
+    if not close:
+        return _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+    start = layout.segments[-1][0]
+    _, frames, height, width, _ = layout.signature
+    layout, order = copy.copy(layout), start + curve(frames, height // 2, width // 2)
+    layout.position_ids = torch.cat((layout.position_ids[:start], layout.position_ids[order]))
+    mod_segments = [(a, b, index[order - start] if a == start and isinstance(index, torch.Tensor) else index) for a, b, index in mod_segments]
+    order = order.to(h.device)
+    h[start:] = h[order]
+    h = _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options)
+    h[order] = h[start:].clone()
+    return h
 
 
 def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):  # noqa: B006  (as in the engine)
@@ -61,13 +78,19 @@ def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, at
 
     with CastBiasWeightContext(self.norm1, x, offloadable=True) as (weight, _):
         q8, s = native.quantize(x, norm_eps=self.norm1.eps, weight=weight, scale=scale1, shift=shift1, row=row)
-    cast = lambda norm: comfy.model_management.cast_to(norm.weight, device=x.device, dtype=x.dtype)
-    q, k, v = project(attn.qkv_proj, q8, s, x, heads=(128, False, cast(attn.q_norm), cast(attn.k_norm), attn.q_norm.eps, turn_of(rope_freqs), native.fold(128))).split(inner, dim=-1)
-    del q8, s
-    last, start = transformer_options.get("speed_last", (None, 0))
+    norms = [comfy.model_management.cast_to(norm.weight, device=x.device, dtype=x.dtype) for norm in (attn.q_norm, attn.k_norm)]
+    last, start, close = transformer_options.get("speed_run", (None, 0, None))
     read, row = (x[start:], row[start:]) if last is self else (x, row)
-    out = attend(q[-len(read):], k, v, attn.heads)
-    del q, k, v
+    long = len(x) >= LONG
+    qkv = project(attn.qkv_proj, q8, s, x, heads=(128, False, *norms, attn.q_norm.eps, turn_of(rope_freqs), native.fold(128)), packed=long)
+    del q8, s
+    if long:  # the last block looks for single tokens, which the mean of a part does not show
+        out = native.attention8(qkv, len(x) - len(read), native.plan(qkv, close) if close and last is not self else None).flatten(1)
+    else:
+        q, k, v = qkv.split(inner, dim=-1)
+        out = attend(q[-len(read):], k, v, attn.heads)
+        del q, k, v
+    del qkv
     q8, s = native.quantize(out)
     del out
     project(attn.out_proj, q8, s, read, residual=read, gate=gate1, row=row)

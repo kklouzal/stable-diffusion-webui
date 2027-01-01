@@ -48,7 +48,7 @@ Files are read from `models/Video`, on the host `/models/local/stable-diffusion/
 
 | Model | Source | Files (GiB) |
 | --- | --- | --- |
-| MiniMax-H3 | `Comfy-Org/MiniMax-H3` at `7361244d` | transformer int8 19.5, [text model](#minimax-h3s-text-model) nvfp4 15.1, video VAE 2.6, audio VAE 0.6, two Turbo adapters 1.8 each |
+| MiniMax-H3 | `Comfy-Org/MiniMax-H3` at `7361244d` | transformer int8 19.5, [text model](#minimax-h3s-text-model) nvfp4 15.1, video VAE 2.6, audio VAE 0.6, two Turbo adapters 1.8 each, latent upscaler 0.6 |
 | LTX-2.5 distilled | `Lightricks/LTX-2.5` at `69ecadd4` (terms must be accepted on Hugging Face) | transformer int8 20.0, text model int8 14.3, video VAE 1.4, audio VAE 0.3, 2x upscaler 0.9 |
 
 The file names are the constants at the top of `modules/video/models.py`, below `diffusion_models`, `text_encoders`, `vae`,
@@ -83,23 +83,78 @@ licence for commercial use.
 
 `modules/video/speed` replaces the slow parts of the engine's model code. A replacement is only in when its result is the same bit
 for bit, or when it differs from exact maths (fp32, no int8 rounding) by no more than the engine's own version does. The number
-of steps, the resolution and the models are untouched, unless [EasyCache](#easycache) is on. `SPEED_OFF=attention,ltx` in the engine's environment leaves parts out,
-for comparisons.
+of steps, the resolution and the models are untouched, unless one of the three switches of MiniMax-H3 is on: [Speed-up](#speed-up),
+[EasyCache](#easycache) or [Small first](#small-first). `SPEED_OFF=attention,ltx` in the engine's environment leaves parts out, for comparisons.
 
 | Part | What it does |
 | --- | --- |
 | `ltx.py`, `h3.py`, `weights.py`, `norms.py` | The transformer blocks in fused passes: norm, modulation, rotation and int8 rounding in one, and a matrix product that adds its gated result to the stream itself |
 | `attention.py` | Dense attention for the head size of both models |
+| `kernels/att8.cu`, `packed.h` | H3's attention from 4,096 tokens on, in int8: the product before it writes queries, keys and values the way it reads them |
+| `sparse.py`, `kernels/plan.cu` | [Speed-up](#speed-up), only when a request asks for it |
 | `decoder.py`, `early.py` | LTX's video decoder over the whole clip instead of overlapping tiles: nothing is decoded twice and there are no seams |
 | `h3_decoder.py`, `sound.py` | H3's video decoder with exact instead of int8 attention, and the activation of both sound decoders |
 | `memory.py`, `reader.py` | Model files go from disk to the GPU at the disk's full speed; copies avoid page faults; the free memory counts the file cache |
 | `writer.py` | The file is written while the clip is still being decoded |
-| `steps.py` | EasyCache, only when a request asks for it |
+| `steps.py` | [EasyCache](#easycache), only when a request asks for it |
 
 The kernels are CUDA sources in `modules/video/speed/kernels`, built by the image's `video-kernels` stage into `kernels.so`.
 
 When less memory is left for the engine than LTX's decoder needs in one piece, it decodes in the engine's tiles. The same seed then
 gives slightly different pictures.
+
+**Int8 attention.** The GB10's GPU multiplies int8 at twice the rate of bf16 and with less energy per number, and energy is what
+limits these kernels: they all run at the chip's 100 W. Queries and keys are first turned by a Hadamard matrix, which leaves
+their products as they are and spreads the few large values that would spoil the rounding of the others; each query has a scale of
+its own, and so do 64 keys and 64 values of a head. One step at 800×800 differed from exact maths by 0.166, against 0.152 with the bf16
+attention before and 0.176 with the engine's own code.
+
+## Speed-up
+
+`"sparse": true` (the **Speed-up** switch, MiniMax-H3 only, off by default) lets the attention look closely at only a part of the clip.
+
+- **How.** The video's tokens are put in the order of a Hilbert curve for the call, so that every 64 of them are a compact lump
+  of the clip. For each group of 192 tokens and each head, `kernels/plan.cu` finds the fifth of these lumps that matters most
+  (`SHARE` in `sparse.py`), anew in every block and step; every other lump counts through its mean.
+- **What stays exact.** The first fifth of the schedule, which settles the composition; clips below 12,288 tokens; and the last
+  block, whose heads look for single tokens that a mean does not show.
+- **How much it changes.** One step came out as far from the exact one as with the engine's `sol-attn`, which was used until 2026-12-31, at
+  800×800 (0.38, 0.22 and 0.10 against 0.42, 0.22 and 0.11 in steps 2, 4 and 6 of 6), and a third closer at 1024×1024 (0.16 against
+  0.24), in 16 % and 12 % less time. A larger share is closer and slower: with 0.3 it is 0.33, 0.19 and 0.08 at 800×800, for 9 % more time.
+- **The clips** are other takes of the same scene, as sharp as the exact ones (within 2 %) and with as much movement (within 6 %), in two
+  pairs of a street at 800×800 and 1024×1024.
+
+| A step of MiniMax-H3, 5 seconds | Exact | With Speed-up |
+| --- | --- | --- |
+| 800×800 | 11.0 s | 7.7 s |
+| 1024×1024 | 23.0 s | 14.5 s |
+
+## Small first
+
+`"small_first": true` (the **Small first** switch, MiniMax-H3 only, off by default) makes all steps at 0.625 of each side, enlarges the
+result with a latent upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, Apache-2.0, also in Comfy-Org's repository) and makes the last
+three eighths of the steps again at full size, with new noise.
+
+- **From 1 million pixels on.** The request's `small_first` comes back as `false` for smaller videos, which are made as usual. A small
+  stage of 512×512 lost the start picture in one of five clips; with 640×640 all five kept to it.
+- **The same seed gives another clip** than without the switch.
+
+| MiniMax-H3, 5 seconds, the same picture, prompt and seed | Time | Without | Sharpness | Without | Movement | Without |
+| --- | --- | --- | --- | --- | --- | --- |
+| Fast, 1024×1024, street | 142 s | 224 s | 13.3 | 11.2 | 1.4 | 1.5 |
+| Fast, 1024×1024, portrait | 139 s | 212 s | 5.5 | 5.1 | 4.9 | 6.0 |
+| Fast, 1024×1024, sign | 138 s | 215 s | 4.3 | 3.6 | 9.1 | 10.1 |
+| Fast, 1024×1024, boat | 143 s | 206 s | 6.3 | 7.0 | 6.6 | 10.1 |
+| Fast, 1024×1024, cat | 143 s | 206 s | 5.8 | 4.1 | 5.0 | 0.8 |
+| Fast, 1376×768, street | 147 s | 204 s | 6.4 | 5.3 | 9.4 | 9.8 |
+| Fast, 1280×1280, portrait | 275 s | 406 s | 4.5 | 3.8 | 5.3 | 5.6 |
+| Best, 1024×1024, boat | 329 s | 477 s | 7.6 | 7.1 | 4.5 | 12.0 |
+| Fastest (4 steps), 1024×1024, street | 96 s | 109 s | 13.3 | 11.3 | 1.7 | 1.8 |
+
+- **What changes.** All but one of the clips were sharper, all kept to the start picture as well as without, and lettering stayed legible.
+  Eight of the nine moved less: by 2 to 18 %, the boat by a third in Fast and by two thirds in Best. The sound was between 2 dB quieter and
+  6 dB louder; its highest tones were 3 to 5 dB weaker in four clips and as strong or stronger in five.
+- An end picture works with it, and so do the other two switches.
 
 ## EasyCache
 
@@ -113,7 +168,8 @@ decided at every step of every video, in `modules/video/speed/steps.py`; there i
 - **Why this rule.** Clips made without one chosen step differed from the full clip by about the change that step would have brought.
   Early steps move the picture most; leaving out late ones costs movement and makes the sound quieter.
 
-Measured on 2026-12-30 with 5-second clips from two photos. The time is that of all steps together. The yardstick is what a few steps
+Measured on 2026-12-30 with 5-second clips from two photos, before the int8 attention and with the engine's `sol-attn` as Speed-up; a
+step takes less time now, what is left out is the same. The time is that of all steps together. The yardstick is what a few steps
 more or fewer change anyway: likeness is the mean SSIM of the frames (1 is identical) to the clip with all steps.
 
 | MiniMax-H3 | Left out | Time | Without | Likeness | Likeness of another number of steps |
@@ -137,8 +193,8 @@ more or fewer change anyway: likeness is the mean SSIM of the frames (1 is ident
 
 ## Measured on this GB10
 
-2026-12-30, through this API with a picture model not loaded and 35 GB left to other programs. 5-second clips from two photos.
-"Before" is the engine without `modules/video/speed`, on the same day.
+LTX-2.5 on 2026-12-30, through this API with a picture model not loaded and 35 GB left to other programs; "before" is the engine
+without `modules/video/speed`, on the same day. 5-second clips.
 
 | Model and setting | Size | Time | Before |
 | --- | --- | --- | --- |
@@ -147,18 +203,29 @@ more or fewer change anyway: likeness is the mean SSIM of the frames (1 is ident
 | LTX-2.5 | 1280×1280 | 1 min 42 s | 2 min 38 s |
 | LTX-2.5 with an end picture | 1280×1280 | 3 min 25 s | not run |
 | LTX-2.5, 10 seconds | 1024×1024 | 2 min 16 s | not run |
-| MiniMax-H3 Fast (8 steps), first or next video | 1024×1024 | 4 min 42 s to 4 min 50 s | 6 min 18 s |
-| MiniMax-H3 Fast | 1280×1280 | 9 min 56 s | not run |
-| MiniMax-H3 Fastest (4 steps) with Speed-up and an end picture | 800×800 | 1 min 14 s | not run |
-| MiniMax-H3 Best, 4 seconds | 640×640 | 2 min 15 s | not run |
+
+MiniMax-H3 on 2026-12-31, with the same code outside the webui and the models already read; the first video after a pause takes longer.
+5-second clips. "Before" is the image of 2026-12-30, whose attention is bf16; without `modules/video/speed` the first row took 6 min 18 s.
+
+| MiniMax-H3 | Size | Time | Before |
+| --- | --- | --- | --- |
+| Fast (8 steps) | 1024×1024 | 3 min 26 s to 3 min 44 s | 4 min 42 s to 4 min 50 s |
+| Fast, Speed-up | 1024×1024 | 2 min 36 s | not run |
+| Fast, Small first | 1024×1024 | 2 min 18 s to 2 min 23 s | no such switch |
+| Fast, all three switches | 1024×1024 | 1 min 42 s | no such switch |
+| Fast | 1280×1280 | 6 min 46 s | 9 min 56 s |
+| Fast, Small first | 1280×1280 | 4 min 35 s | no such switch |
+| Fastest (4 steps) | 1024×1024 | 1 min 49 s | not run |
+| Fastest, 6 steps | 800×800 | 1 min 17 s | not run |
+| Fastest, 6 steps, Speed-up | 800×800 | 1 min 7 s to 1 min 9 s | 1 min 28 s |
+| Best (20 steps) | 1024×1024 | 7 min 57 s | not run |
+| Best, Small first | 1024×1024 | 5 min 29 s | no such switch |
+| Best, 10 seconds, Speed-up and EasyCache (8 steps left out) | 1088×608 | 4 min 54 s | not run |
 
 What the clips look like was judged on 2026-12-29:
 
 - **Pictures.** H3 kept reflections and small details right and moved more of the scene (clouds, light). LTX followed the
   prompt as well, is softer close up, and lost the reflection in a window.
-- **Speed-up** is the engine's sparse attention (`BlockSparseAttention`, `sol-attn`, tau 1.3). The first fifth of the schedule,
-  the sound and the start picture stay exact. The clip was as sharp as the exact one, but not identical, so it is off by default. It pays at large sizes:
-  8 steps took 182 s instead of 262 s at 1024×1024, but 71 s instead of 62 s at 640×640.
 - **Long clips.** One 10-second H3 clip at 1312×800 in 4 steps turned the whole scene on its side, with Speed-up (6 min 15 s) and
   without it (9 min 23 s) alike. The same prompt and seed at 800×480 stayed level. Other seeds and 8 steps were not tried at that size.
 - **Sound** follows the prompt: "quiet room" gave -55 dB, a storm -10 dB.

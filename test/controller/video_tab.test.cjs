@@ -65,6 +65,7 @@ test('each model shows its own settings and the size follows the picture', () =>
   assert.deepEqual([now.Width, now.Height, now.Steps], ['1376', '768', '8']);
   await page.locator('#videoModeInput').selectOption('best');
   assert.equal((await values(page)).Steps, '20');
+  await page.locator('#videoSmallFirstInput').check();
 
   await page.locator('#videoModelInput').selectOption('ltx-2.5');
   now = await values(page);
@@ -74,10 +75,11 @@ test('each model shows its own settings and the size follows the picture', () =>
   assert.equal(await page.locator('#videoStepsRow').isVisible(), false);
   assert.equal(await page.locator('#videoSparseRow').isVisible(), false);
   assert.equal(await page.locator('#videoEasycacheRow').isVisible(), false);
+  assert.equal(await page.locator('#videoSmallFirstRow').isVisible(), false);
 
   await page.locator('#videoModelInput').selectOption('minimax-h3'); // its choices came back
   now = await values(page);
-  assert.deepEqual([now.Mode, now.Steps], ['best', '20']);
+  assert.deepEqual([now.Mode, now.Steps, await page.locator('#videoSmallFirstInput').isChecked(), await page.locator('#videoSparseInput').isChecked()], ['best', '20', true, false]);
 
   await page.locator('[data-tab="img2img"]').click();
   assert.equal(await page.locator('#videoSettings').isVisible(), false);
@@ -94,12 +96,13 @@ test('a video is sent with its own prompt, shows its progress and can be cancell
   await page.locator('#videoSoundInput').fill('a yawn');
   await page.locator('#videoSparseInput').check();
   await page.locator('#videoEasycacheInput').check();
+  await page.locator('#videoSmallFirstInput').check();
   await page.locator('#videoEndFileInput').setInputFiles({ name: 'end.svg', mimeType: 'image/svg+xml', buffer: Buffer.from(picture(10, 10)) });
   await generate.click();
   await page.locator('.video-job', { hasText: 'step 3 of 8 · 1 min 35 s' }).waitFor();
   const { body } = sent.find(item => item.path === '/api/video/generate');
   const settings = JSON.parse(body.match(/name="settings"\r\n\r\n(.*)\r\n/)[1]);
-  assert.deepEqual(settings, { model: 'minimax-h3', mode: 'fast', prompt: 'The cat yawns', sound: 'a yawn', width: 1376, height: 768, seconds: 5, fps: 24, steps: 8, seed: -1, keep_sound: true, sparse: true, easycache: true });
+  assert.deepEqual(settings, { model: 'minimax-h3', mode: 'fast', prompt: 'The cat yawns', sound: 'a yawn', width: 1376, height: 768, seconds: 5, fps: 24, steps: 8, seed: -1, keep_sound: true, sparse: true, easycache: true, small_first: true });
   assert.match(body, /name="input_revision"\r\n\r\nA/);
   assert.match(body, /name="end_image"; filename="end.svg"/);
   assert.equal(sent.some(item => ['/api/txt2img', '/api/generate'].includes(item.path)), false);
