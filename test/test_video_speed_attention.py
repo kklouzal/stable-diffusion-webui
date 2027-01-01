@@ -80,9 +80,9 @@ def test_in_sparse_calls_the_video_lies_along_the_curve_and_comes_back_in_order(
         return h3.run_blocks(model, torch.arange(tokens).float()[:, None], None, segments, layout, options), model.order, options["speed_run"]
 
     exact, plain, told = run(0.99)
-    assert plain.equal(torch.arange(tokens)) and told == ("last", 10, None)
+    assert plain.equal(torch.arange(tokens)) and told == ("last", 10, None, (10, video))
     result, order, told = run(0.9)
-    assert order.equal(torch.cat([torch.arange(video), video + sparse.curve(*size)])) and told == ("last", 10, sparse.SHARE)
+    assert order.equal(torch.cat([torch.arange(video), video + sparse.curve(*size)])) and told == ("last", 10, sparse.SHARE, (10, video))
     assert result.equal(exact) and layout.position_ids.equal(before)
 
 
@@ -118,6 +118,7 @@ def test_int8_attention_is_close_to_exact_maths(native, tokens, sharpness):
     dense = native.attention8(packed)
     assert error(dense, exact) < 0.03
     assert native.attention8(packed, 1000).equal(dense[1000:])
+    assert error(native.attention8(packed, 700, last=1113), dense[700:1113].float()) < 1e-3
 
 
 @pytest.mark.parametrize("sharpness", [2, 40, 200])
@@ -138,9 +139,9 @@ def left_over(packed, lists):
     return (wanted.unflatten(2, (-1, 64)) << torch.arange(64, device="cuda")).sum(-1)
 
 
-def check_plan(packed, share, lists, still):
+def check_plan(packed, share, lists, still, more=0):
     parts, groups = -(-packed.tokens // 64), -(-packed.tokens // 192)
-    assert lists.shape == (HEADS, groups, max(1, round(share * parts)))
+    assert lists.shape == (HEADS, groups, min(parts, max(1, round(share * parts)) + more))
     assert (lists.diff(dim=2) > 0).all() and (lists[..., -1] == parts - 1).all()  # ascending, and the last part always looked at closely: it may be short
     assert still.equal(left_over(packed, lists))
 
@@ -172,6 +173,15 @@ def test_the_plan_lists_the_best_parts_and_leaves_the_rest_to_the_means(native, 
         errors.append(error(native.attention8(packed, plan=(mean, lists, still)), exact))
     assert errors == sorted(errors, reverse=True)
     assert abs(errors[-1] - error(native.attention8(packed), exact)) < 1e-3
+
+
+@pytest.mark.parametrize("always", [(700, 1113), (0, 64), (4090, 4100), (0, 4100)])
+def test_everything_looks_at_the_parts_that_are_always_wanted(native, always):
+    packed, _ = example(native, 4100, 2, exact=False)
+    first, last = always[0] // 64, -(-always[1] // 64)
+    _, lists, still = native.plan(packed, 0.2, always)
+    check_plan(packed, 0.2, lists, still, last - first)
+    assert all((lists == part).any(2).all() for part in range(first, last))
 
 
 def test_the_plan_has_room_for_the_longest_clip(native):

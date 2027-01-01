@@ -9,6 +9,7 @@ from fractions import Fraction
 import comfy.model_management
 import folder_paths
 import nodes
+import torch
 from comfy.cli_args import args
 from comfy.ldm.lightricks.vae.audio_vae import AudioVAE
 from comfy_api.latest import InputImpl, Types
@@ -16,6 +17,7 @@ from comfy_extras.nodes_audio import vae_decode_audio
 from comfy_extras.nodes_lt_audio import LTXVAudioVAEDecode
 
 from . import decoder
+from .memory import touched
 
 
 @contextlib.contextmanager
@@ -30,8 +32,27 @@ def pool_kept():
         engine.soft_empty_cache = empty
 
 
+class Ready:
+    """A picture that is in 8 bits already, for the engine's encoder, which takes [..., :3] of a picture and makes (it * 255).clamp(0, 255).byte() of that."""
+
+    def __init__(self, picture):
+        self.picture = picture
+
+    def __getitem__(self, part):
+        return Ready(self.picture[part])
+
+    def __mul__(self, scale):
+        return self
+
+    def clamp(self, least, most):
+        return self
+
+    def byte(self):
+        return self.picture
+
+
 class Arriving:
-    """A clip's pictures [frames, height, width, 3] as the encoder sees them: whoever asks for one waits until it is there."""
+    """A clip's pictures [frames, height, width, 3], from 0 to 1 or in 8 bits, as the encoder sees them: whoever asks for one waits until it is there."""
 
     def __init__(self):
         self.pictures, self.count, self.failed, self.change = None, 0, False, threading.Condition()
@@ -59,7 +80,8 @@ class Arriving:
 
     def __iter__(self):
         for i in range(self.shape[0]):
-            yield self.wait(i + 1)[i]
+            picture = self.wait(i + 1)[i]
+            yield Ready(picture) if picture.dtype == torch.uint8 else picture
 
 
 class Sound:
@@ -134,10 +156,22 @@ class SpeedVideoFile:
         if decoder.is_ltx(vae):  # too large for the free memory in one piece: the engine's tiles
             whole = nodes.VAEDecodeTiled().decode(vae, {"samples": latent}, 512, 64, 64, 16)[0]
         else:
-            vae.first_stage_model.finished_frames = lambda clip, count: have(clip[0].movedim(0, -1), count)
+            pictures, there = None, 0
+
+            def take(part, first, count):  # the GPU has them in 8 bits at once; on the processor that takes as long as the encoder's own work on the clip's last pictures
+                nonlocal pictures, there
+                if pictures is None:
+                    pictures = touched(torch.empty(count, *part.shape[2:], 3, dtype=torch.uint8))
+                there = first + part.shape[1]
+                pictures[first:there].copy_((part * 255).clamp_(0, 255).byte().permute(1, 2, 3, 0).contiguous())
+                have(pictures, there)
+
+            vae.first_stage_model.finished_frames = take
             try:
                 whole = vae.decode(latent)
             finally:
                 del vae.first_stage_model.finished_frames
+            if there and there == len(pictures):
+                return
         whole = whole.reshape(-1, *whole.shape[-3:])
         have(whole, whole.shape[0])

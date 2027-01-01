@@ -1,14 +1,15 @@
 // What a sparse attention (att8.cu) looks at closely: from packed queries, keys and values to a list of chunks for every tile of 192 queries, and the means of all chunks.
 //
 // A tile speaks through 8 mean queries.  To each of them a chunk is worth what its 64 keys would weigh if they were scattered evenly around their mean: 2^(q mean + ln2/2 q^2 variance).
-// The chunks with the largest sums of squares of these weights are on the tile's list.
+// The chunks with the largest sums of squares of these weights are on the tile's list, after those that are on every list: all_from to all_to (not included) and the last one.  `near` counts them too
+// and must leave room for them.
 #include "launch.h"
 #include "packed.h"
 #include <cuda_fp16.h>
 namespace vb {
 constexpr int TILE = 192, SPEAKERS = 8, MOST = 4096;  // MOST: chunks that a tile can tell apart; the longest clip allowed has about 3100
 // keys [H, C, 256]: means and variances.  values [H, C, 128]: means.  queries [H, tiles * 8, 256]: means and ln2 / 2 of their squares.  worth [H, tiles * 8, C]: queries times keys, exponents of two.
-struct Plan { Packed in; __half *keys, *values, *queries; Packed mean; const __half* worth; unsigned short* list; unsigned long long* open; int S, H, C, tiles, near, far; };
+struct Plan { Packed in; __half *keys, *values, *queries; Packed mean; const __half* worth; unsigned short* list; unsigned long long* open; int S, H, C, tiles, near, far, all_from, all_to; };
 
 __global__ void means(__grid_constant__ const Plan p) {
   extern __shared__ char sm[]; int (*const part)[4][128] = (int (*)[4][128])sm;  // sums of the keys, of their squares and of the values
@@ -54,7 +55,7 @@ __global__ void choose(__grid_constant__ const Plan p) {
   for (int c = tidx; c < C; c += 256) UR for (int i = 0; i < SPEAKERS; ++i) sum[i] += exp2f(__half2float(worth[i * C + c]) - top[i]);
   joined(sum, [](float a, float b) { return a + b; });
   // The keys to sort by are the values' bits with the chunk's number in the last ones, so no two are alike and exactly `near` lie above some threshold.
-  for (int c = tidx; c < C; c += 256) { float s = 0; UR for (int i = 0; i < SPEAKERS; ++i) { const float w = exp2f(__half2float(worth[i * C + c]) - top[i]) / sum[i]; s += w * w; } key[c] = c == C - 1 ? 0x7fffffffu : (__float_as_uint(s) & ~unsigned(MOST - 1)) | (MOST - 1 - c); }
+  for (int c = tidx; c < C; c += 256) { float s = 0; UR for (int i = 0; i < SPEAKERS; ++i) { const float w = exp2f(__half2float(worth[i * C + c]) - top[i]) / sum[i]; s += w * w; } key[c] = c == C - 1 || c >= p.all_from && c < p.all_to ? 0x7fffffffu - (C - 1 - c) : (__float_as_uint(s) & ~unsigned(MOST - 1)) | (MOST - 1 - c); }
   __syncthreads(); unsigned low = 0, high = 0x80000000u;  // at least `near` keys from low on, fewer from high on
   while (high - low > 1) { const unsigned middle = low + (high - low) / 2; int n = 0; for (int c = tidx; c < C; c += 256) n += key[c] >= middle; UR for (int z = 1; z < 32; z *= 2) n += __shfl_xor_sync(0xffffffffu, n, z);
     if (lane == 0) counts[warp] = n; __syncthreads(); n = 0; UR for (int w = 0; w < 8; ++w) n += counts[w]; __syncthreads(); if (n >= p.near) low = middle; else high = middle; }

@@ -8,7 +8,6 @@ import functools
 import torch
 
 SHARE = 0.2  # of the parts are looked at closely
-START = 0.2  # the first fifth of the schedule, which settles the composition, stays exact
 SHORT = 12288  # tokens below which it is not worth it
 
 
@@ -36,15 +35,16 @@ def curve(frames, height, width, bits=10):
 
 
 class SpeedSparse:
+    """start: the part of the schedule that stays exact."""
     RETURN_TYPES, FUNCTION, CATEGORY = ("MODEL",), "patch", "gb10"
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"model": ("MODEL",)}}
+        return {"required": {"model": ("MODEL",), "start": ("FLOAT",)}}
 
-    def patch(self, model):
+    def patch(self, model, start):
         model = model.clone()
-        model.model_options["transformer_options"]["speed_sparse"] = model.get_model_object("model_sampling").percent_to_sigma(START)
+        model.model_options["transformer_options"]["speed_sparse"] = model.get_model_object("model_sampling").percent_to_sigma(start)
         return (model,)
 
 

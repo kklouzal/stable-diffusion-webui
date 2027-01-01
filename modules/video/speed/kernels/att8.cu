@@ -46,10 +46,12 @@ template<bool SPARSE> __global__ __maxnreg__(168) void att8(__grid_constant__ co
   UR for (int i = 0; i < M * 8 / (32 * W8); ++i) { const int u = tidx + i * 32 * W8, r = u >> 3, b = u & 7; cp16((unsigned)(r * 128 + swizzled(b, r)), p.in.q + h * 128 + (row0 + min(r, ql - 1)) * next + b * 16); }
   asm volatile("cp.async.commit_group;\n");
   const int m2 = (tidx >> 4) & 15, b16 = tidx & 15, rk = 2 * m2 + (b16 >> 3); const long piece = h * 512 + m2 * 4 * next + b16 * 16; const signed char* from = p.in.kv + piece;
-  const unsigned short* list = p.list + tile * p.near; int coming = SPARSE ? list[0] : 0;  // the chunk to fetch next is known a step ahead: nobody waits for the list
+  constexpr unsigned TABLE = TQ + SLOTS * SLOT + 4 * W8;  // sparse: the chunks in the order in which they are read
+  if constexpr (SPARSE) { const unsigned short* list = p.list + tile * p.near; for (int c = tidx; c < p.near; c += 32 * W8) ((unsigned short*)(sm + TABLE))[c] = list[c]; }  // Steps::start() waits for it
   const unsigned dk = TQ + rk * 128 + swizzled(b16 & 7, rk), dv = TQ + CHUNK * 128 + m2 * 256 + swizzled(b16, m2);
   auto fetch = [&](int c) { if (c < chunks && tidx < 256) { const unsigned at = c % SLOTS * SLOT; const float4* scales = p.in.s + h * all_chunks + c;
-      if constexpr (SPARSE) { if (c < p.far) { from = p.mean.kv + piece + c * (128 * next); scales = p.mean.s + h * p.far + c; } else { from = p.in.kv + piece + coming * (128 * next); scales = p.in.s + h * all_chunks + coming; if (c + 1 < chunks) coming = list[c + 1 - p.far]; } }
+      if constexpr (SPARSE) { const bool m = c < p.far; const int j = m ? c : ((const unsigned short*)(sm + TABLE))[c - p.far]; const long n = p.H * 128l, hh = blockIdx.y; const int w = (threadIdx.x >> 4) & 15, b = threadIdx.x & 15;
+        from = (m ? p.mean.kv : p.in.kv) + hh * 512 + (w * 4 + j * 128l) * n + b * 16; scales = (m ? p.mean.s + hh * p.far : p.in.s + hh * ((p.Sk + CHUNK - 1) / CHUNK)) + j; }
       UR for (int z = 0; z < 2; ++z) { cp16(dk + at + z * 4096, from); cp16(dv + at + z * 4096, from + 256); from += 64 * next; }
       if (tidx == 0) cp16(TQ + CHUNK * 256 + at, scales); } asm volatile("cp.async.commit_group;\n"); };
   // A thread's two rows: the scale of the query, the exponent of the sums' unit, the sum of the weights, what the biases have added to the sums, and the sums.
@@ -65,18 +67,18 @@ template<bool SPARSE> __global__ __maxnreg__(168) void att8(__grid_constant__ co
   auto rest = [&]<int... I>(std::integer_sequence<int, I...>, unsigned at) { (product(NTH(8 + I), at), ...); };
   auto score = [&](int i, int n) { return __int_as_float(x[n / 2][i * 2 + n % 2]); };  // the 16 of 64 keys that a thread has for its row i
   fetch(2); open(0); product(NTH(0), 0u); product(NTH(1), 0u); product(NTH(2), 0u); product(NTH(3), 0u); product(NTH(4), 0u); product(NTH(5), 0u); product(NTH(6), 0u); product(NTH(7), 0u);
-  auto step = [&](auto More, int c) { constexpr bool more = decltype(More)::value; const unsigned at = c % SLOTS * SLOT, to = (c + 1) % SLOTS * SLOT;
+  auto step = [&](auto More, auto Mean, int c) { constexpr bool more = decltype(More)::value, mean = decltype(Mean)::value; const unsigned at = c % SLOTS * SLOT, to = (c + 1) % SLOTS * SLOT;
     asm volatile("" : "+r"(aQ), "+r"(aK), "+r"(aV));  // keeps the compiler from working out all addresses ahead: there are no registers for them
     rest(std::make_integer_sequence<int, 24>{}, at);
     if constexpr (!more) { const int left = p.Sk - (all_chunks - 1) * CHUNK; if (left < CHUNK) UR for (int i = 0; i < R; ++i) UR for (int n = 0; n < 16; ++n) if (n / 2 * 8 + t * 2 + n % 2 >= left) x[n / 2][i * 2 + n % 2] = 0; }  // as a float far below any score
-    if constexpr (SPARSE) if (c < p.far) { const unsigned long long open = p.open[tile * p.far + c] >> (t * 2); UR for (int n = 0; n < 16; ++n) if (!(open >> (n / 2 * 8 + n % 2) & 1)) UR for (int i = 0; i < R; ++i) x[n / 2][i * 2 + n % 2] = 0; }
+    if constexpr (mean) { const unsigned long long open = p.open[tile * p.far + c] >> (t * 2); UR for (int n = 0; n < 16; ++n) if (!(open >> (n / 2 * 8 + n % 2) & 1)) UR for (int i = 0; i < R; ++i) x[n / 2][i * 2 + n % 2] = 0; }
     // Weights: 255 for the best key of a row and chunk.  The exponent of the best is rounded down, or the weight of a row with very large scores could come out as 256, which is 0 in a byte.
     float top[R], T[R], f[R], g[R]; unsigned w[2][4], all[R];
     UR for (int i = 0; i < R; ++i) top[i] = fmaxf(score(i, 0), score(i, 1));
     UR for (int n = 2; n < 16; ++n) UR for (int i = 0; i < R; ++i) top[i] = fmaxf(top[i], score(i, n));
     UR for (int z = 1; z < 4; z *= 2) { float o[R]; UR for (int i = 0; i < R; ++i) o[i] = __shfl_xor_sync(0xffffffffu, top[i], z); UR for (int i = 0; i < R; ++i) top[i] = fmaxf(top[i], o[i]); }
     const float2 s = ld2(TQ + CHUNK * 256 + at);
-    UR for (int i = 0; i < R; ++i) { f[i] = sq[i] * s.x; g[i] = __fmul_rd(-f[i], top[i]); T[i] = fmaf(-f[i], BIAS, -g[i]); if (SPARSE && c < p.far) T[i] += 6; if (c == 0) ref[i] = T[i]; T[i] -= ref[i]; }  // 6: a mean stands for 2^6 keys
+    UR for (int i = 0; i < R; ++i) { f[i] = sq[i] * s.x; g[i] = __fmul_rd(-f[i], top[i]); T[i] = fmaf(-f[i], BIAS, -g[i]); if constexpr (mean) T[i] += 6; if (c == 0) ref[i] = T[i]; T[i] -= ref[i]; }  // 6: a mean stands for 2^6 keys
     UR for (int i = 0; i < R; ++i) all[i] = 0x4B400000u - 16u * 0x4B000000u;
     UR for (int i = 0; i < R; ++i) UR for (int z = 0; z < 2; ++z) UR for (int e = 0; e < 2; ++e) { unsigned u[4];
       UR for (int n = 0; n < 4; ++n) u[n] = __float_as_uint(fmaf(ex2(fmaf(score(i, z * 8 + e * 4 + n), f[i], g[i])), 255.f, 8388608.f));
@@ -98,9 +100,10 @@ template<bool SPARSE> __global__ __maxnreg__(168) void att8(__grid_constant__ co
     add(7);
     if constexpr (more) { product(NTH(4), to); product(NTH(5), to); product(NTH(6), to); product(NTH(7), to); fetch(c + 3); }
     if (c % 4 == 3 || !more) UR for (int i = 0; i < R; ++i) { UR for (int k = 0; k < 32; ++k) acc[i][k] -= owed[i]; owed[i] = 0; } };
-  int c = 0; for (; c + 1 < chunks; ++c) step(std::true_type{}, c); step(std::false_type{}, c);
+  int c = 0; if constexpr (SPARSE) for (; c < p.far; ++c) step(std::true_type{}, std::true_type{}, c);
+  for (; c + 1 < chunks; ++c) step(std::true_type{}, std::false_type{}, c); step(std::false_type{}, std::false_type{}, c);
   UR for (int i = 0; i < R; ++i) { const int r = 16 * warp + 8 * i + (lane >> 2); float all = sum[i]; UR for (int z = 1; z < 4; z *= 2) all += __shfl_xor_sync(0xffffffffu, all, z); const float f = 1.f / all;
     if (r < ql) UR for (int k = 0; k < 16; ++k) *(__half2*)(p.o + h * 128 + (row0 + r) * next + k * 8 + t * 2) = __floats2half2_rn(acc[i][2 * k] * f, acc[i][2 * k + 1] * f); }
 }
 }  // namespace vb
-extern "C" int vb_att8(const vb::Att8* p, void* stream) { constexpr int M = 16 * vb::W8; return vb::launch(p->list ? "att8 sparse" : "att8", p->list ? vb::att8<true> : vb::att8<false>, *p, dim3((p->Sq + M - 1) / M, p->H), 32 * vb::W8, M * 128 + vb::SLOTS * vb::SLOT + 4 * vb::W8, stream); }
+extern "C" int vb_att8(const vb::Att8* p, void* stream) { constexpr int M = 16 * vb::W8; return vb::launch(p->list ? "att8 sparse" : "att8", p->list ? vb::att8<true> : vb::att8<false>, *p, dim3((p->Sq + M - 1) / M, p->H), 32 * vb::W8, M * 128 + vb::SLOTS * vb::SLOT + 4 * vb::W8 + (p->list ? 2 * p->near : 0), stream); }

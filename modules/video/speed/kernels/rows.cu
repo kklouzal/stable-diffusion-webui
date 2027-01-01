@@ -13,8 +13,8 @@ namespace vb {
 constexpr int TH = 128;
 __device__ __forceinline__ float f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float f32(__half v) { return __half2float(v); }
-struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; };  // half: fp16 instead of bf16; eps below 0: the row keeps its size
-// act: 0 norm + modulation, 1 as is, 2 tanh GELU, 3 SwiGLU
+struct Quant { const void *x, *weight, *scale, *shift, *heads, *head_bias; const int* row; float* gates; int8_t* q; float* s; long n; int K, act, D; float eps; int half; const int* from; const float* share; int places; };  // half: fp16 instead of bf16; eps below 0: the row keeps its size
+// act: 0 norm + modulation, 1 as is, 2 tanh GELU, 3 SwiGLU, 4 row n is the sum over p < places of share[p, n] x[from[p, n]], where a share of 0 is not read (fp16, at most 4 places)
 using BF = __nv_bfloat16;
 struct Rope { const BF* x; BF* o; long n; Turn turn; int D; };
 
@@ -159,6 +159,18 @@ template<class E, int ACT> __global__ void quant_act(const __grid_constant__ Qua
     first(sm, u, v); }
   finish(p, n, sm, red);
 }
+__global__ void quant_sum(const __grid_constant__ Quant p) { extern __shared__ float sm[]; float* red = sm + room(p.K); constexpr int MOST = 4;
+  const int t = threadIdx.x, units = p.K / 16; const long n = blockIdx.x; const __half* x[MOST]; float share[MOST];
+  #pragma unroll
+  for (int i = 0; i < MOST; ++i) { share[i] = i < p.places ? p.share[i * p.n + n] : 0.f; x[i] = (const __half*)p.x + (i < p.places ? (long)p.from[i * p.n + n] : 0) * p.K; }
+  for (int u = t; u < units; u += TH) { float v[16] = {};
+    #pragma unroll
+    for (int i = 0; i < MOST; ++i) if (share[i] != 0) { float w[16]; take(w, x[i] + 16 * u);
+      #pragma unroll
+      for (int e = 0; e < 16; ++e) v[e] += share[i] * w[e]; }
+    first(sm, u, v); }
+  finish(p, n, sm, red);
+}
 template<int U> __global__ void norm_rope(const __grid_constant__ Rope p) { __shared__ float red[4];  // a thread owns 8 pairs per unit
   const int t = threadIdx.x, K = p.turn.K, half = p.D / 2, units = K / 16; const long n = blockIdx.x; const BF* x = p.x + n * K; BF* o = p.o + n * K; float v[16 * U], sum = 0; Angles angles[U];
   #pragma unroll
@@ -173,7 +185,8 @@ template<int U> __global__ void norm_rope(const __grid_constant__ Rope p) { __sh
 extern "C" int vb_quant(const vb::Quant* p, void* stream) {
   using namespace vb; void (*f)(const Quant) = nullptr; const int units = (p->K + 2047) / 2048; if (p->K <= 0 || p->K % 256) return cudaErrorInvalidValue; if (!p->n) return 0;
   if (p->act == 0 && p->heads) return p->half || p->K > 4096 ? cudaErrorInvalidValue : launch("quant", quant_heads<BF>, *p, dim3((unsigned)((p->n + 7) / 8)), 256, (4 * room(p->K) + 8 * 32 * 8 + 64) * sizeof(float), stream);
-  if (p->half) f = p->act == 1 ? quant_act<__half, 1> : p->act == 0 && units == 1 ? quant_norm<__half, 1> : nullptr;
+  if (p->act == 4) f = p->half && p->from && p->places <= 4 ? quant_sum : nullptr;
+  else if (p->half) f = p->act == 1 ? quant_act<__half, 1> : p->act == 0 && units == 1 ? quant_norm<__half, 1> : nullptr;
   else if (p->act == 0) f = units == 1 ? quant_norm<BF, 1> : units == 2 ? quant_norm<BF, 2> : units == 3 ? quant_norm<BF, 3> : nullptr;
   else f = p->act == 1 ? quant_act<BF, 1> : p->act == 2 ? quant_act<BF, 2> : p->act == 3 ? quant_act<BF, 3> : nullptr;
   return f ? launch("quant", f, *p, dim3((unsigned)p->n), TH, (room(p->K) + 4) * sizeof(float), stream) : cudaErrorInvalidValue;

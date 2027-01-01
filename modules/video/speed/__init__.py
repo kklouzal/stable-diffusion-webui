@@ -6,11 +6,15 @@ SPEED_OFF lists parts to leave out ("attention,ltx"), for comparisons.
 import importlib
 import os
 
-for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "reader", "norms", "sound", "process"):
+from comfy_extras.nodes_minimax_h3 import _resize
+from node_helpers import conditioning_set_values
+
+for _part in ("attention", "ltx", "h3", "h3_decoder", "decoder", "memory", "reader", "norms", "sound", "text", "process"):
     if _part not in os.environ.get("SPEED_OFF", "").split(","):
         importlib.import_module("." + _part, __name__).install()
 
-from .sparse import SpeedSparse  # noqa: E402  (the parts come first)
+from .grow import SpeedGrow, SpeedSmallNoise  # noqa: E402  (the parts come first)
+from .sparse import SpeedSparse  # noqa: E402
 from .steps import SpeedSteps  # noqa: E402
 from .writer import SpeedVideoFile  # noqa: E402
 
@@ -27,16 +31,18 @@ class SpeedReady:
         return {}
 
 
-class SpeedAfter:
-    """Passes a conditioning on once another one is there too.  The engine picks the order of whatever does not depend on each other."""
-    RETURN_TYPES, FUNCTION, CATEGORY = ("CONDITIONING",), "wait", "gb10"
+class SpeedPictures:
+    """A MiniMax-H3 conditioning for another size of the clip: the text stays as it was read beside the pictures of the first size; the start and the end picture are encoded at the new one."""
+    RETURN_TYPES, FUNCTION, CATEGORY = ("CONDITIONING",), "encode", "gb10"
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"conditioning": ("CONDITIONING",), "after": ("CONDITIONING",)}}
+        return {"required": {"conditioning": ("CONDITIONING",), "vae": ("VAE",), "width": ("INT",), "height": ("INT",)}, "optional": {"first_frame": ("IMAGE",), "last_frame": ("IMAGE",)}}
 
-    def wait(self, conditioning, after):
-        return (conditioning,)
+    def encode(self, conditioning, vae, width, height, first_frame=None, last_frame=None):
+        pictures = [_resize(picture[:1], width, height, crop) for picture, crop in ((first_frame, "disabled"), (last_frame, "center")) if picture is not None]  # as MiniMaxH3ImageToVideo fits them
+        frames = [{**frame, "latent": vae.encode(picture)} for frame, picture in zip(conditioning[0][1]["minimax_keyframes"], pictures, strict=True)]
+        return (conditioning_set_values(conditioning, {"minimax_keyframes": frames}),)
 
 
-NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedAfter": SpeedAfter, "SpeedSparse": SpeedSparse, "SpeedSteps": SpeedSteps}
+NODE_CLASS_MAPPINGS = {"SpeedVideoFile": SpeedVideoFile, "SpeedReady": SpeedReady, "SpeedPictures": SpeedPictures, "SpeedSmallNoise": SpeedSmallNoise, "SpeedGrow": SpeedGrow, "SpeedSparse": SpeedSparse, "SpeedSteps": SpeedSteps}

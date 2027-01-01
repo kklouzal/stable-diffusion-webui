@@ -67,22 +67,24 @@ _decode = MiniMaxH3VideoVAE.decode
 
 def decode(self, z, output_buffer=None):
     """The decoder finishes a few frames at a time and copies them into a channels-first clip, each time through a temporary copy.  So it gets a clip without
-    memory, and each channel of the new frames goes from the GPU to its place in the real one in one piece.  The model's attribute finished_frames, if it has
-    one, is then called with the clip [1, 3, frames, height, width] and the number of frames that are there."""
+    memory, and each channel of the new frames goes from the GPU to its place in the real one in one piece.  If the model has an attribute finished_frames, that is
+    called instead, with new frames [3, n, height, width] on the GPU, the number of the first one and the number of frames in the clip, which then stays empty."""
     if output_buffer is None or output_buffer.device == z.device or z.shape[0] != 1 or z.shape[2] == 1:
         return _decode(self, z, output_buffer)
-    touched(output_buffer)
-    done, finalize, tell = 0, self._finalize_pixels, getattr(self, "finished_frames", None)
+    done, finalize, take = 0, self._finalize_pixels, getattr(self, "finished_frames", None)
+    if not take:
+        touched(output_buffer)
 
     def finished(part):
         nonlocal done
         part = finalize(part)
         count = min(part.shape[2], output_buffer.shape[2] - done)
-        for to, source in zip(output_buffer[0], part[0]):
-            to[done:done + count].copy_(source[:count])
+        if take:
+            take(part[0, :, :count], done, output_buffer.shape[2])
+        else:
+            for to, source in zip(output_buffer[0], part[0]):
+                to[done:done + count].copy_(source[:count])
         done += count
-        if tell:
-            tell(output_buffer, done)
         return part
 
     self._finalize_pixels = finished
